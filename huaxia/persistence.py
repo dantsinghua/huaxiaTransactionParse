@@ -399,8 +399,11 @@ class _MySQLCursorAdapter:
         self._cur = cur
 
     def execute(self, sql_qmark: str, params: tuple | list = ()) -> None:
-        sql_pct = sql_qmark.replace('?', '%s')
-        self._cur.execute(sql_pct, tuple(params))
+        if params:
+            sql_pct = sql_qmark.replace('%', '%%').replace('?', '%s')
+            self._cur.execute(sql_pct, tuple(params))
+        else:
+            self._cur.execute(sql_qmark)
 
     def fetchone(self) -> dict | None:
         row = self._cur.fetchone()
@@ -461,8 +464,19 @@ def parse_mysql_options_from_env(environ: dict[str, str] | None = None) -> dict:
 class _MySQLDriver:
     dialect = 'mysql'
 
-    def __init__(self, mysql_options: dict | None = None, *, connection_factory=None, pool_size: int = 12) -> None:
+    def __init__(
+        self,
+        mysql_options: dict | None = None,
+        *,
+        connection_factory=None,
+        pool_size: int = 12,
+        legacy_odku_values: bool | None = None,
+    ) -> None:
         self._opts = dict(mysql_options or {})
+        if legacy_odku_values is None:
+            self._legacy_odku_values = (os.environ.get('MYSQL_LEGACY_ODKU_VALUES') or '').strip().lower() in ('1', 'true', 'yes')
+        else:
+            self._legacy_odku_values = bool(legacy_odku_values)
         self._pool: queue.LifoQueue = queue.LifoQueue(maxsize=max(2, int(pool_size)))
         self._all_conns: list = []
         self._lock = threading.Lock()
@@ -480,16 +494,27 @@ class _MySQLDriver:
             self._factory = lambda: pymysql.connect(**conn_opts)
 
     def _checkout(self):
-        try:
-            conn = self._pool.get_nowait()
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                conn = self._factory()
+                with self._lock:
+                    self._all_conns.append(conn)
+                return conn
             ping_fn = getattr(conn, 'ping', None)
             if callable(ping_fn):
-                ping_fn(reconnect=True)
-            return conn
-        except queue.Empty:
-            conn = self._factory()
-            with self._lock:
-                self._all_conns.append(conn)
+                try:
+                    ping_fn(False)
+                except Exception:
+                    with self._lock:
+                        if conn in self._all_conns:
+                            self._all_conns.remove(conn)
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    continue
             return conn
 
     def _checkin(self, conn) -> None:
@@ -553,8 +578,11 @@ class _MySQLDriver:
         if not update_cols:
             first_pk = pk_cols[0]
             return f'INSERT INTO {table} ({col_list}) VALUES ({phs}) ON DUPLICATE KEY UPDATE {first_pk}={first_pk}'
-        updates = ', '.join(f'{c}=VALUES({c})' for c in update_cols)
-        return f'INSERT INTO {table} ({col_list}) VALUES ({phs}) ON DUPLICATE KEY UPDATE {updates}'
+        if self._legacy_odku_values:
+            updates = ', '.join(f'{c}=VALUES({c})' for c in update_cols)
+            return f'INSERT INTO {table} ({col_list}) VALUES ({phs}) ON DUPLICATE KEY UPDATE {updates}'
+        updates = ', '.join(f'{c}=_new.{c}' for c in update_cols)
+        return f'INSERT INTO {table} ({col_list}) VALUES ({phs}) AS _new ON DUPLICATE KEY UPDATE {updates}'
 
     def for_update_suffix(self) -> str:
         return ' FOR UPDATE'
@@ -621,28 +649,28 @@ def _extract_structured_inquiries(
             inquiries_rows.append({
                 'domain': domain,
                 'session_id': session_id,
-                'inquiry_id': iid,
+                'inquiry_id': iid[:128],
                 'session_epoch': session_epoch,
-                'inquiry_status': str(inq.get('status') or ui_view.get('inquiry_status') or 'active'),
-                'direction': str(inq.get('our_direction') or ui_view.get('our_direction') or ''),
-                'bond_code': str(inq.get('bond_code') or ui_view.get('bond_code') or ''),
-                'market': str(inq.get('market') or ui_view.get('market') or ''),
-                'bond_name': str(inq.get('bond_name') or ui_view.get('bond_name') or ''),
-                'tenor': str(inq.get('remaining_tenor') or ''),
+                'inquiry_status': str(inq.get('status') or ui_view.get('inquiry_status') or 'active')[:64],
+                'direction': str(inq.get('our_direction') or ui_view.get('our_direction') or '')[:64],
+                'bond_code': str(inq.get('bond_code') or ui_view.get('bond_code') or '')[:64],
+                'market': str(inq.get('market') or ui_view.get('market') or '')[:32],
+                'bond_name': str(inq.get('bond_name') or ui_view.get('bond_name') or '')[:250],
+                'tenor': str(inq.get('remaining_tenor') or '')[:64],
                 'rate_or_yield': float(y_val) if isinstance(y_val, (int, float)) else None,
                 'volume_or_amount_wan': float(v_val) if isinstance(v_val, (int, float)) else None,
-                'our_account': str(inq.get('our_account_raw') or ui_view.get('our_account_raw') or ''),
+                'our_account': str(inq.get('our_account_raw') or ui_view.get('our_account_raw') or '')[:250],
                 'counterparty_account': '',
-                'counterparty_institution': str(message.get('counterparty_name') or ''),
+                'counterparty_institution': str(message.get('counterparty_name') or '')[:250],
                 'is_deal': is_d,
                 'version': int(inq.get('version') or 1),
-                'last_message_id': mid,
+                'last_message_id': mid[:255],
                 'payload_json': _json_dumps(inq),
                 'now_s': now_s,
             })
 
         for d_idx, dl in enumerate(deals):
-            did_id = str(dl.get('deal_id') or dl.get('inquiry_id') or f'deal-{mid}-{d_idx + 1}').strip()
+            did_id = str(dl.get('deal_id') or dl.get('inquiry_id') or f'deal-{mid}-{d_idx + 1}').strip()[:128]
             if not did_id or did_id in seen_ids:
                 continue
             seen_ids.add(did_id)
@@ -651,20 +679,20 @@ def _extract_structured_inquiries(
                 'session_id': session_id,
                 'inquiry_id': did_id,
                 'session_epoch': session_epoch,
-                'inquiry_status': str(dl.get('confirmation_stage') or 'formal_ticket'),
-                'direction': str(dl.get('our_direction') or ui_view.get('our_direction') or ''),
-                'bond_code': str(dl.get('bond_code') or ui_view.get('bond_code') or ''),
-                'market': str(dl.get('market') or ui_view.get('market') or ''),
-                'bond_name': str(dl.get('bond_name') or ui_view.get('bond_name') or ''),
-                'tenor': str(dl.get('remaining_tenor') or ''),
+                'inquiry_status': str(dl.get('confirmation_stage') or 'formal_ticket')[:64],
+                'direction': str(dl.get('our_direction') or ui_view.get('our_direction') or '')[:64],
+                'bond_code': str(dl.get('bond_code') or ui_view.get('bond_code') or '')[:64],
+                'market': str(dl.get('market') or ui_view.get('market') or '')[:32],
+                'bond_name': str(dl.get('bond_name') or ui_view.get('bond_name') or '')[:250],
+                'tenor': str(dl.get('remaining_tenor') or '')[:64],
                 'rate_or_yield': float(dl['yield_pct']) if isinstance(dl.get('yield_pct'), (int, float)) else None,
                 'volume_or_amount_wan': float(dl['volume_wan']) if isinstance(dl.get('volume_wan'), (int, float)) else None,
-                'our_account': str(ui_view.get('our_account_raw') or ''),
+                'our_account': str(ui_view.get('our_account_raw') or '')[:250],
                 'counterparty_account': '',
-                'counterparty_institution': str(dl.get('counterparty') or message.get('counterparty_name') or ''),
+                'counterparty_institution': str(dl.get('counterparty') or message.get('counterparty_name') or '')[:250],
                 'is_deal': 1,
                 'version': 1,
-                'last_message_id': mid,
+                'last_message_id': mid[:255],
                 'payload_json': _json_dumps(dl),
                 'now_s': now_s,
             })
@@ -700,22 +728,22 @@ def _extract_structured_inquiries(
             inquiries_rows.append({
                 'domain': domain,
                 'session_id': session_id,
-                'inquiry_id': iid,
+                'inquiry_id': iid[:128],
                 'session_epoch': session_epoch,
-                'inquiry_status': str(m_inq.get('status') or ''),
-                'direction': str(m_inq.get('huaxia_repo_direction') or m_inq.get('funding_direction') or ''),
+                'inquiry_status': str(m_inq.get('status') or '')[:64],
+                'direction': str(m_inq.get('huaxia_repo_direction') or m_inq.get('funding_direction') or '')[:64],
                 'bond_code': '',
                 'market': '',
                 'bond_name': '',
-                'tenor': str(m_inq.get('tenor') or ''),
+                'tenor': str(m_inq.get('tenor') or '')[:64],
                 'rate_or_yield': float(r_val) if isinstance(r_val, (int, float)) else None,
                 'volume_or_amount_wan': float(a_val) if isinstance(a_val, (int, float)) else None,
-                'our_account': str(m_inq.get('our_account_raw') or ''),
-                'counterparty_account': str(m_inq.get('counterparty_account_raw') or ''),
-                'counterparty_institution': str(m_inq.get('counterparty_institution_raw') or message.get('counterparty_name') or ''),
+                'our_account': str(m_inq.get('our_account_raw') or '')[:250],
+                'counterparty_account': str(m_inq.get('counterparty_account_raw') or '')[:250],
+                'counterparty_institution': str(m_inq.get('counterparty_institution_raw') or message.get('counterparty_name') or '')[:250],
                 'is_deal': 1 if m_inq.get('status') == 'confirmed' else 0,
                 'version': int(m_inq.get('version') or 1),
-                'last_message_id': mid,
+                'last_message_id': mid[:255],
                 'payload_json': _json_dumps(m_inq),
                 'now_s': now_s,
             })

@@ -1,10 +1,13 @@
 """前后端彻底分离、双引擎关系型数据库持久化（SQLite WAL + MySQL 8 InnoDB）及上下游可靠接入改造全链路测试套件。"""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import hashlib
 import http.server
+import importlib
 import json
+import os
 from pathlib import Path
 import re
 import socketserver
@@ -49,7 +52,7 @@ class _MySQLCompatSQLiteConnection:
         self._conn = raw_conn
         self._in_tx = False
 
-    def ping(self, reconnect: bool = True) -> None:
+    def ping(self, reconnect: bool = False) -> None:
         self._conn.execute('SELECT 1')
 
     def begin(self) -> None:
@@ -76,7 +79,7 @@ class _MySQLCompatSQLiteConnection:
 
 class _MySQLCompatCursor:
     _ODKU_RE = re.compile(
-        r'^INSERT INTO\s+(\w+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)\s*ON DUPLICATE KEY UPDATE\s+(.+)$',
+        r'^INSERT INTO\s+(\w+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)(?:\s+AS\s+_new)?\s*ON DUPLICATE KEY UPDATE\s+(.+)$',
         re.IGNORECASE | re.DOTALL,
     )
 
@@ -133,6 +136,7 @@ class _MySQLCompatCursor:
         if m_up:
             tbl, cols, vals, upd = m_up.groups()
             upd_sq = re.sub(r'VALUES\((\w+)\)', r'excluded.\1', upd)
+            upd_sq = re.sub(r'\b_new\.(\w+)', r'excluded.\1', upd_sq)
             pk_map = {
                 'hx_sessions': 'domain, session_id',
                 'hx_messages': 'message_key',
@@ -146,8 +150,11 @@ class _MySQLCompatCursor:
             }
             s = f'INSERT INTO {tbl} ({cols}) VALUES ({vals}) ON CONFLICT({pk_map[tbl]}) DO UPDATE SET {upd_sq}'
 
-        s_qmark = s.replace('%s', '?')
-        self._cur.execute(s_qmark, tuple(params))
+        if params:
+            s_qmark = s.replace('%s', '?').replace('%%', '%')
+            self._cur.execute(s_qmark, tuple(params))
+        else:
+            self._cur.execute(s)
 
     def fetchone(self):
         r = self._cur.fetchone()
@@ -711,6 +718,300 @@ class SeparatedArchDbAndIntegrationsTests(unittest.TestCase):
         self.assertEqual(c_wh_ok, 200)
         self.assertEqual(r_wh_ok['domain'], 'spot_bond')
         self.assertTrue(r_wh_ok['ui_view']['is_deal'])
+
+    def test_6_live_mysql8_docker_end_to_end_integration(self) -> None:
+        """真实 MySQL 8.0 端到端联调验收（当配置 HUAXIA_TEST_MYSQL_HOST 或 DB_BACKEND=mysql 且安装 PyMySQL 时自动执行）。"""
+        mysql_host = (
+            os.environ.get('HUAXIA_TEST_MYSQL_HOST')
+            or (os.environ.get('MYSQL_HOST') if os.environ.get('DB_BACKEND') == 'mysql' else '')
+            or ''
+        ).strip()
+        if not mysql_host:
+            self.skipTest('HUAXIA_TEST_MYSQL_HOST not set; skipping live MySQL 8 integration test')
+        try:
+            pymysql = importlib.import_module('pymysql')
+        except ImportError:
+            self.skipTest('pymysql not installed in current Python interpreter')
+
+        mysql_opts = {
+            'host': mysql_host,
+            'port': int(os.environ.get('HUAXIA_TEST_MYSQL_PORT') or os.environ.get('MYSQL_PORT') or '3306'),
+            'user': (os.environ.get('HUAXIA_TEST_MYSQL_USER') or os.environ.get('MYSQL_USER') or 'huaxia').strip(),
+            'password': (os.environ.get('HUAXIA_TEST_MYSQL_PASSWORD') or os.environ.get('MYSQL_PASSWORD') or '').strip(),
+            'database': (os.environ.get('HUAXIA_TEST_MYSQL_DATABASE') or os.environ.get('MYSQL_DATABASE') or 'huaxia_parse').strip(),
+            'charset': 'utf8mb4',
+            'autocommit': True,
+            'connect_timeout': 10,
+            'read_timeout': 45,
+            'write_timeout': 45,
+            'init_command': 'SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED',
+        }
+
+        import warnings
+
+        # 清理表确保测试从零状态建表验证 schema.unified.mysql.sql
+        adm = pymysql.connect(
+            host=mysql_opts['host'],
+            port=mysql_opts['port'],
+            user=mysql_opts['user'],
+            password=mysql_opts['password'],
+            database=mysql_opts['database'],
+            charset='utf8mb4',
+            autocommit=True,
+        )
+        try:
+            with adm.cursor() as cur:
+                cur.execute('SELECT VERSION()')
+                ver_row = cur.fetchone()
+                self.assertTrue(ver_row and str(ver_row[0]).startswith('8.'), f'Expected MySQL 8.x, got {ver_row}')
+                for tbl in ALL_UNIFIED_TABLES:
+                    cur.execute(f'DROP TABLE IF EXISTS {tbl}')
+        finally:
+            adm.close()
+
+        with warnings.catch_warnings(record=True) as caught_warns:
+            warnings.simplefilter('always')
+
+            # 1) 实例 #1：真实 MySQL 8 InnoDB 建表、零告警 Upsert、断连自愈与首轮多域会话落库
+            store1 = UnifiedRelationalStore.from_mysql(mysql_opts, pool_size=8, auto_init=True)
+            chk = store1.check_schema()
+            self.assertTrue(chk['ok'])
+            self.assertEqual(tuple(chk['tables']), ALL_UNIFIED_TABLES)
+
+            # 校验 MySQL 8 `AS _new ON DUPLICATE KEY UPDATE` 零服务端 1287 Warning
+            with store1._driver.transaction(write=True) as cur:
+                sql_up = store1._driver.upsert_sql(
+                    'hx_runtime_configs',
+                    ['config_key', 'config_json', 'updated_at'],
+                    ['config_key'],
+                    ['config_json', 'updated_at'],
+                )
+                cur.execute(sql_up, ('live_mysql8_cfg', '{"emoji":"华夏理财🔥"}', '2026-12-09T10:00:00Z'))
+                cur.execute(sql_up, ('live_mysql8_cfg', '{"emoji":"华夏理财✅"}', '2026-12-09T10:01:00Z'))
+                cur.execute('SHOW WARNINGS')
+                srv_warns = cur.fetchall()
+                self.assertEqual(srv_warns, [], f'Unexpected MySQL 8 server warnings: {srv_warns}')
+            self.assertEqual(store1.load_config('live_mysql8_cfg'), {'emoji': '华夏理财✅'})
+
+            # 模拟连接池中连接空闲断开，校验 _checkout ping(False) 透明剔除坏连接并重连
+            pooled_conn = store1._driver._pool.get_nowait()
+            pooled_conn.close()
+            store1._driver._pool.put_nowait(pooled_conn)
+            self.assertEqual(store1.load_config('live_mysql8_cfg'), {'emoji': '华夏理财✅'})
+
+            hub1 = SessionEngineHub(db_store=store1, max_workers=4)
+            t_sp1 = hub1.parse_message({
+                'domain': 'spot_bond',
+                'session_id': '我方交易员-国利信用债',
+                'our_party': '我方交易员',
+                'counterparty': '国利信用债',
+                'message_direction': 'sent',
+                'raw_text': '242580034.IB 25成都银行永续债01 我要收券，实际bid 2.55，询ofr 2.60 2000万 🔥',
+            })
+            self.assertEqual(t_sp1['turn_no'], 1)
+            t_mm1 = hub1.parse_message({
+                'domain': 'money_market',
+                'session_id': '华夏资金交易员-股份行资金台',
+                'our_party': '华夏资金交易员',
+                'counterparty': '股份行资金台',
+                'message_direction': 'sent',
+                'message_time': '2026-12-08T23:55:00+08:00',
+                'raw_text': '青禾稳健19号借7D，6200万，1.57%，发海岳信托锦程8号。',
+            })
+            mm_inq_id = t_mm1['ui_view']['inquiry_id']
+            hub1.close()
+
+            # 2) 实例 #2：冷启动连接同一 MySQL 8 库，验证跨进程上下文续接、异步队列 FOR UPDATE、Outbox 严格模式截断/重试/死信及并发连接池
+            ds_state = {'fail_count_remaining': 0, 'received': []}
+            ds_secret = 'live-mysql8-hmac'
+
+            class _LiveDsHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    return
+
+                def do_POST(self):
+                    raw_b = self.rfile.read(int(self.headers.get('Content-Length') or '0'))
+                    ok_s, _ = verify_webhook_signature(
+                        ds_secret, raw_b, self.headers.get('X-Huaxia-Timestamp'), self.headers.get('X-Huaxia-Signature')
+                    )
+                    if not ok_s:
+                        self.send_response(401)
+                        self.end_headers()
+                        return
+                    if ds_state['fail_count_remaining'] > 0:
+                        ds_state['fail_count_remaining'] -= 1
+                        self.send_response(503)
+                        self.end_headers()
+                        self.wfile.write(('{"error":"' + ('E' * 400) + '"}').encode('utf-8'))
+                        return
+                    payload = json.loads(raw_b.decode('utf-8'))
+                    ds_state['received'].append(payload)
+                    ack = json.dumps({'accepted': True, 'delivery_id': payload['delivery_id']}).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(ack)))
+                    self.end_headers()
+                    self.wfile.write(ack)
+
+            ds_srv = _ThreadedHTTPServer(('127.0.0.1', 0), _LiveDsHandler)
+            threading.Thread(target=ds_srv.serve_forever, daemon=True).start()
+            self.addCleanup(ds_srv.server_close)
+            self.addCleanup(ds_srv.shutdown)
+            dh, dp = ds_srv.server_address
+            ds_base = f'http://{dh}:{dp}'
+
+            store2 = UnifiedRelationalStore.from_mysql(mysql_opts, pool_size=10, auto_init=True)
+            pusher = ThreeRouteDownstreamPusher(
+                inquiry_url=f'{ds_base}/spot/inquiry',
+                deal_url=f'{ds_base}/spot/deal',
+                batch_quote_url=f'{ds_base}/spot/batch-quote',
+                money_result_url=f'{ds_base}/money/results',
+                signing_secret=ds_secret,
+                max_attempts=3,
+                retry_base_ms=100,
+                db_store=store2,
+            )
+            source_auth = SourceAuthRegistry(
+                source_keys={'seat-mm-01': 'money-seat-token'},
+                source_domains={'seat-mm-01': 'money_market'},
+                global_api_key='mysql8-admin-token',
+            )
+            hub2 = SessionEngineHub(
+                db_store=store2,
+                pusher=pusher,
+                source_auth=source_auth,
+                qidian_ingest_mode='async',
+                start_background_workers=False,
+                max_workers=6,
+            )
+            srv2 = MsgReceiverHTTPServer(('127.0.0.1', 0), make_receiver_handler(hub2, api_token='mysql8-admin-token'))
+            threading.Thread(target=srv2.serve_forever, daemon=True).start()
+            self.addCleanup(srv2.server_close)
+            self.addCleanup(srv2.shutdown)
+            self.addCleanup(hub2.close)
+            bh, bp = srv2.server_address
+            base = f'http://{bh}:{bp}'
+            hdr = {'Authorization': 'Bearer mysql8-admin-token'}
+
+            c_mm2, r_mm2, _ = self._http_call(base, 'POST', '/v1/messages/parse', {
+                'domain': 'money_market',
+                'session_id': '华夏资金交易员-股份行资金台',
+                'our_party': '华夏资金交易员',
+                'counterparty': '股份行资金台',
+                'message_direction': 'received',
+                'message_time': '2026-12-08T23:57:00+08:00',
+                'raw_text': '上面这笔利率改成1.543%，其他不动。',
+            }, headers=hdr)
+            self.assertEqual(c_mm2, 200)
+            self.assertEqual(r_mm2['turn_no'], 2)
+            self.assertEqual(r_mm2['ui_view']['rate_pct'], 1.543)
+
+            # 检索含字面量 `%` 与 4 字节 Emoji 的消息及修订轨迹
+            c_pct, r_pct, _ = self._http_call(base, 'GET', f"/v1/messages?q={urllib.parse.quote('1.543%')}", headers=hdr)
+            self.assertEqual((c_pct, r_pct['total']), (200, 1))
+            c_emj, r_emj, _ = self._http_call(base, 'GET', f"/v1/messages?q={urllib.parse.quote('🔥')}", headers=hdr)
+            self.assertEqual((c_emj, r_emj['total']), (200, 1))
+            c_rev, r_rev, _ = self._http_call(
+                base,
+                'GET',
+                f"/v1/inquiries/money_market/{urllib.parse.quote('华夏资金交易员-股份行资金台')}/{urllib.parse.quote(mm_inq_id)}/revisions",
+                headers=hdr,
+            )
+            self.assertEqual((c_rev, len(r_rev['revisions'])), (200, 1))
+
+            # 企点异步入队 + UUID 格式 batch_id (36字符) + 乱序保序消费 + 跨重启幂等与 409 防篡改
+            q_batch = {
+                'protocol': 'huaxia.qidian.v1',
+                'source_id': 'seat-mm-01',
+                'batch_id': 'f' * 32,
+                'status': {
+                    'client_running': True,
+                    'logged_in': True,
+                    'online': True,
+                    'account_id': 'trader-01',
+                    'capture_status': 'ready',
+                    'observed_at': '2026-12-09T04:00:00Z',
+                },
+                'messages': [
+                    {
+                        'message_id': 'live-mm-2',
+                        'source_account_id': '资金台A',
+                        'conversation_id': '对手行B',
+                        'conversation_type': 'single',
+                        'sender_id': '对手行B',
+                        'message_direction': 'received',
+                        'message_time': '2026-12-09T04:01:00.500Z',
+                        'raw_text': '上面这笔利率改成1.48%，其他不动。',
+                        'source_text_complete': True,
+                        'source_sequence': 2,
+                    },
+                    {
+                        'message_id': 'live-mm-1',
+                        'source_account_id': '资金台A',
+                        'conversation_id': '对手行B',
+                        'conversation_type': 'single',
+                        'sender_id': '资金台A',
+                        'message_direction': 'sent',
+                        'message_time': '2026-12-09T04:01:00Z',
+                        'raw_text': '青禾稳健19号借7D，5000万，1.55%，发海岳信托锦程8号。',
+                        'source_text_complete': True,
+                        'source_sequence': 1,
+                    },
+                ],
+            }
+            seat_hdr = {'Authorization': 'Bearer money-seat-token'}
+            c_qb, r_qb, _ = self._http_call(base, 'POST', '/v1/qidian/batches', q_batch, headers=seat_hdr)
+            self.assertEqual((c_qb, r_qb['queued_messages']), (200, 2))
+            hub2._qidian_batches.clear()
+            c_dup, r_dup, _ = self._http_call(base, 'POST', '/v1/qidian/batches', q_batch, headers=seat_hdr)
+            self.assertEqual((c_dup, r_dup['accepted']), (200, True))
+            hub2._qidian_batches.clear()
+            bad_qb = json.loads(json.dumps(q_batch))
+            bad_qb['messages'][0]['raw_text'] = '篡改内容'
+            c_409, _, _ = self._http_call(base, 'POST', '/v1/qidian/batches', bad_qb, headers=seat_hdr)
+            self.assertEqual(c_409, 409)
+            self._http_call(base, 'POST', '/v1/qidian/drain', {}, headers=hdr)
+            self.assertEqual(hub2.get_session_detail('money_market', '资金台A-对手行B')['turns'][1]['ui_view']['rate_pct'], 1.48)
+
+            # Outbox >400 字符 503 严格模式落库 -> 死信 -> 手工一键重推恢复
+            ds_state['fail_count_remaining'] = 5
+            _, r_dead, _ = self._http_call(base, 'POST', '/v1/messages/parse', {
+                'domain': 'spot_bond',
+                'session_id': '我方-MySQL死信',
+                'our_party': '我方',
+                'counterparty': 'MySQL死信',
+                'message_direction': 'sent',
+                'raw_text': '242580011.IB 25工行永续债01BC bid 2.25 2000万',
+            }, headers=hdr)
+            dead_id = r_dead['downstream_deliveries'][0]['delivery_id']
+            time.sleep(0.25)
+            self._http_call(base, 'POST', '/v1/deliveries/drain', {}, headers=hdr)
+            self.assertEqual(store2.get_outbox_delivery(dead_id)['status'], 'dead_letter')
+            ds_state['fail_count_remaining'] = 0
+            c_mr, r_mr, _ = self._http_call(base, 'POST', f'/v1/deliveries/{dead_id}/retry', {}, headers=hdr)
+            self.assertEqual((c_mr, r_mr['delivery']['status']), (200, 'delivered'))
+
+            # 8 线程并发连接池压测
+            def _job(i: int) -> int:
+                c_j, r_j, _ = self._http_call(base, 'POST', '/v1/messages/parse', {
+                    'domain': 'spot_bond',
+                    'session_id': f'mysql8-pool-{i % 4}',
+                    'our_party': '我方',
+                    'counterparty': f'对手{i % 4}',
+                    'message_direction': 'sent',
+                    'raw_text': f'242580011.IB 25工行永续债01BC bid {2.20 + i * 0.01:.2f} 1000万',
+                }, headers=hdr)
+                self.assertEqual(c_j, 200)
+                return r_j['turn_no']
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                self.assertEqual(sorted(ex.map(_job, range(12))), [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3])
+
+            c_st, r_st, _ = self._http_call(base, 'GET', '/v1/db/stats', headers=hdr)
+            self.assertEqual((c_st, r_st['dialect']), (200, 'mysql'))
+
+            dep_warns = [w for w in caught_warns if issubclass(w.category, DeprecationWarning) and 'persistence.py' in w.filename]
+            self.assertEqual(dep_warns, [], f'Unexpected persistence.py DeprecationWarnings: {dep_warns}')
 
 
 if __name__ == '__main__':

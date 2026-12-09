@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS hx_inquiry_revisions (
 
 CREATE TABLE IF NOT EXISTS hx_qidian_batches (
     source_id VARCHAR(255) NOT NULL,
-    batch_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    batch_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     payload_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     ingest_mode VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'sync',
     message_count INT UNSIGNED NOT NULL DEFAULT 0,
@@ -118,7 +118,7 @@ CREATE TABLE IF NOT EXISTS hx_qidian_batches (
 CREATE TABLE IF NOT EXISTS hx_qidian_messages (
     message_id VARCHAR(255) NOT NULL,
     source_id VARCHAR(255) NOT NULL,
-    batch_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    batch_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     session_id VARCHAR(255) NOT NULL,
     immutable_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
