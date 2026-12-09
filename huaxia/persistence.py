@@ -1,0 +1,1914 @@
+"""华夏理财（现券 + 资金）统一关系型数据库持久化层（MySQL 8 InnoDB + SQLite 3 WAL 双引擎）。
+
+核心职责：
+1. 彻底消除原 `msg_receiver_service` 纯内存 `OrderedDict` 重启丢状态、LRU 淘汰丢上下文及无法多实例共享的问题；
+2. 统一支持生产环境 MySQL 8 / OceanBase MySQL 模式（`DB_BACKEND=mysql`，基于 `PyMySQL` 连接池与 InnoDB 事务）
+   与本地开发/离线测试环境 SQLite 3（`DB_BACKEND=sqlite`，纯标准库 WAL 模式零外部依赖即开即用）；
+3. 单事务原子持久化：
+   - `hx_sessions`：会话元数据、最新 `state`、历史对话窗口、资金跨零点按业务日状态桶 `states_by_date` 与 `session_epoch`；
+   - `hx_messages`：逐轮原始消息、不可变哈希（防篡改 409）、`ui_view` 快照与引擎输出；
+   - `hx_inquiries` / `hx_inquiry_revisions`：结构化询价单/成交单要素落库与每次改价改量版本轨迹；
+   - `hx_qidian_batches` / `hx_qidian_messages` / `hx_collector_sources`：企点/QTrade 批次幂等账本、异步消费队列与席位心跳/域路由；
+   - `hx_downstream_outbox`：多路由（现券三路 + 可选资金路由）事务级 Outbox 投递表，支持指数退避重试、会话级保序投递、死信队列与手工补偿重推；
+   - `hx_runtime_configs`：工作流、下游端点与席位域路由配置的数据库持久化。
+"""
+from __future__ import annotations
+
+from collections import OrderedDict
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import queue
+import sqlite3
+import threading
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+def _resolve_mysql_schema_path(root: Path = ROOT) -> Path:
+    primary = root / 'deploy' / 'intranet' / 'runtime' / 'schema.unified.mysql.sql'
+    if primary.is_file():
+        return primary
+    fallback = root / 'runtime' / 'schema.unified.mysql.sql'
+    if fallback.is_file():
+        return fallback
+    return primary
+
+
+MYSQL_SCHEMA_PATH = _resolve_mysql_schema_path()
+
+
+class StorageConflictError(ValueError):
+    """幂等冲突异常基类（映射 HTTP 409）。"""
+
+
+class BatchIdConflictError(StorageConflictError):
+    """同一 (source_id, batch_id) 提交了不同报文内容。"""
+
+
+class MessageIdConflictError(StorageConflictError):
+    """同一 message_id 提交了被篡改的不可变业务字段。"""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
+
+
+def epoch_ms_now() -> int:
+    return int(time.time() * 1000)
+
+
+def _json_dumps(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def _json_loads(raw: str | None, default=None):
+    if raw is None or raw == '':
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def make_scope_key(domain: str, session_id: str) -> str:
+    return hashlib.sha256(f'{domain}::{session_id}'.encode('utf-8')).hexdigest()
+
+
+def make_message_key(domain: str, session_id: str, session_epoch: str, message_id: str) -> str:
+    return hashlib.sha256(f'{domain}|{session_id}|{session_epoch}|{message_id}'.encode('utf-8')).hexdigest()
+
+
+def compute_immutable_message_sha256(message: dict) -> str:
+    canon = json.dumps(
+        {
+            k: message.get(k)
+            for k in (
+                'message_id',
+                'conversation_id',
+                'source_account_id',
+                'sender_id',
+                'message_direction',
+                'message_time',
+                'raw_text',
+                'reply_to_message_id',
+                'reply_reference',
+            )
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canon.encode('utf-8')).hexdigest()
+
+
+SQLITE_SCHEMA_DDL = """
+CREATE TABLE IF NOT EXISTS hx_sessions (
+    domain TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL UNIQUE,
+    our_party TEXT NOT NULL,
+    counterparty TEXT NOT NULL,
+    session_epoch TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 0,
+    total_turns INTEGER NOT NULL DEFAULT 0,
+    state_json TEXT NULL,
+    history_json TEXT NOT NULL,
+    states_by_date_json TEXT NOT NULL,
+    histories_by_date_json TEXT NOT NULL,
+    lease_id TEXT NULL,
+    lease_until_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (domain, session_id)
+);
+CREATE INDEX IF NOT EXISTS ix_hx_sessions_updated ON hx_sessions(updated_at);
+
+CREATE TABLE IF NOT EXISTS hx_messages (
+    message_key TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    session_epoch TEXT NOT NULL DEFAULT '',
+    turn_no INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    conversation_type TEXT NOT NULL DEFAULT 'single',
+    source_account_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    message_direction TEXT NOT NULL,
+    message_time TEXT NOT NULL,
+    occurred_at_ms INTEGER NOT NULL DEFAULT 0,
+    source_sequence INTEGER NOT NULL DEFAULT 0,
+    content_type TEXT NOT NULL DEFAULT 'text',
+    raw_text TEXT NOT NULL,
+    immutable_sha256 TEXT NOT NULL,
+    source_text_complete INTEGER NOT NULL DEFAULT 1,
+    processing_status TEXT NOT NULL DEFAULT 'ok',
+    execution_engine TEXT NOT NULL DEFAULT '',
+    elapsed_ms REAL NOT NULL DEFAULT 0,
+    message_json TEXT NOT NULL,
+    ui_view_json TEXT NOT NULL,
+    engine_result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_hx_messages_session_turn ON hx_messages(domain, session_id, session_epoch, turn_no);
+CREATE INDEX IF NOT EXISTS ix_hx_messages_status_time ON hx_messages(domain, processing_status, created_at);
+CREATE INDEX IF NOT EXISTS ix_hx_messages_msgid ON hx_messages(message_id);
+
+CREATE TABLE IF NOT EXISTS hx_inquiries (
+    domain TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    inquiry_id TEXT NOT NULL,
+    session_epoch TEXT NOT NULL DEFAULT '',
+    inquiry_status TEXT NOT NULL DEFAULT '',
+    direction TEXT NOT NULL DEFAULT '',
+    bond_code TEXT NOT NULL DEFAULT '',
+    market TEXT NOT NULL DEFAULT '',
+    bond_name TEXT NOT NULL DEFAULT '',
+    tenor TEXT NOT NULL DEFAULT '',
+    rate_or_yield REAL NULL,
+    volume_or_amount_wan REAL NULL,
+    our_account TEXT NOT NULL DEFAULT '',
+    counterparty_account TEXT NOT NULL DEFAULT '',
+    counterparty_institution TEXT NOT NULL DEFAULT '',
+    is_deal INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    last_message_id TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (domain, session_id, inquiry_id, session_epoch)
+);
+CREATE INDEX IF NOT EXISTS ix_hx_inquiries_filter ON hx_inquiries(domain, inquiry_status, is_deal, updated_at);
+CREATE INDEX IF NOT EXISTS ix_hx_inquiries_bond ON hx_inquiries(bond_code, updated_at);
+
+CREATE TABLE IF NOT EXISTS hx_inquiry_revisions (
+    revision_key TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    inquiry_id TEXT NOT NULL,
+    session_epoch TEXT NOT NULL DEFAULT '',
+    version INTEGER NOT NULL DEFAULT 1,
+    turn_no INTEGER NOT NULL DEFAULT 1,
+    message_id TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    operations_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_hx_revisions_lookup ON hx_inquiry_revisions(domain, session_id, inquiry_id, turn_no);
+
+CREATE TABLE IF NOT EXISTS hx_qidian_batches (
+    source_id TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    ingest_mode TEXT NOT NULL DEFAULT 'sync',
+    message_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'processed',
+    last_error TEXT NULL,
+    received_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (source_id, batch_id)
+);
+CREATE INDEX IF NOT EXISTS ix_hx_qidian_batches_status ON hx_qidian_batches(status, received_at);
+
+CREATE TABLE IF NOT EXISTS hx_qidian_messages (
+    message_id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    immutable_sha256 TEXT NOT NULL,
+    occurred_at_ms INTEGER NOT NULL DEFAULT 0,
+    source_sequence INTEGER NOT NULL DEFAULT 0,
+    dispatch_json TEXT NULL,
+    status TEXT NOT NULL DEFAULT 'processed',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    available_at_ms INTEGER NOT NULL DEFAULT 0,
+    lease_id TEXT NULL,
+    last_error TEXT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_hx_qidian_msg_queue ON hx_qidian_messages(status, available_at_ms, occurred_at_ms, source_sequence);
+CREATE INDEX IF NOT EXISTS ix_hx_qidian_msg_session ON hx_qidian_messages(domain, session_id, status, occurred_at_ms, source_sequence);
+
+CREATE TABLE IF NOT EXISTS hx_collector_sources (
+    source_id TEXT PRIMARY KEY,
+    default_domain TEXT NULL,
+    account_id TEXT NULL,
+    client_running INTEGER NULL,
+    logged_in INTEGER NULL,
+    online INTEGER NULL,
+    capture_status TEXT NULL,
+    observed_at TEXT NULL,
+    status_json TEXT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hx_downstream_outbox (
+    delivery_id TEXT PRIMARY KEY,
+    route TEXT NOT NULL,
+    route_cn TEXT NOT NULL DEFAULT '',
+    domain TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    session_epoch TEXT NOT NULL DEFAULT '',
+    turn_no INTEGER NOT NULL DEFAULT 0,
+    message_id TEXT NOT NULL,
+    target_url TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    http_status INTEGER NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 8,
+    next_retry_at_ms INTEGER NOT NULL DEFAULT 0,
+    lease_id TEXT NULL,
+    last_error TEXT NULL,
+    ack_json TEXT NULL,
+    elapsed_ms REAL NOT NULL DEFAULT 0,
+    pushed_at TEXT NOT NULL,
+    delivered_at TEXT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_hx_outbox_due ON hx_downstream_outbox(status, next_retry_at_ms, turn_no);
+CREATE INDEX IF NOT EXISTS ix_hx_outbox_session ON hx_downstream_outbox(domain, session_id, status, turn_no);
+CREATE INDEX IF NOT EXISTS ix_hx_outbox_msg ON hx_downstream_outbox(domain, session_id, session_epoch, message_id);
+
+CREATE TABLE IF NOT EXISTS hx_runtime_configs (
+    config_key TEXT PRIMARY KEY,
+    config_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+ALL_UNIFIED_TABLES: tuple[str, ...] = (
+    'hx_sessions',
+    'hx_messages',
+    'hx_inquiries',
+    'hx_inquiry_revisions',
+    'hx_qidian_batches',
+    'hx_qidian_messages',
+    'hx_collector_sources',
+    'hx_downstream_outbox',
+    'hx_runtime_configs',
+)
+
+
+class _SQLiteCursorAdapter:
+    def __init__(self, cur: sqlite3.Cursor) -> None:
+        self._cur = cur
+
+    def execute(self, sql_qmark: str, params: tuple | list = ()) -> None:
+        self._cur.execute(sql_qmark, tuple(params))
+
+    def fetchone(self) -> dict | None:
+        row = self._cur.fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self) -> list[dict]:
+        return [dict(r) for r in self._cur.fetchall()]
+
+    @property
+    def rowcount(self) -> int:
+        return self._cur.rowcount
+
+
+class _SQLiteDriver:
+    dialect = 'sqlite'
+
+    def __init__(self, db_path: str | Path) -> None:
+        raw_p = str(db_path).strip()
+        self.is_memory = raw_p == ':memory:' or raw_p.startswith('file::memory:')
+        if not self.is_memory:
+            p = Path(raw_p)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self.target = str(p.resolve())
+        else:
+            self.target = ':memory:'
+        self._lock = threading.RLock()
+        self._in_tx = False
+        self._conn = sqlite3.connect(
+            self.target,
+            timeout=30.0,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        self._conn.row_factory = sqlite3.Row
+        if not self.is_memory:
+            self._conn.execute('PRAGMA journal_mode=WAL')
+            self._conn.execute('PRAGMA synchronous=NORMAL')
+        self._conn.execute('PRAGMA foreign_keys=ON')
+        self._conn.execute('PRAGMA busy_timeout=30000')
+
+    def init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(SQLITE_SCHEMA_DDL)
+
+    @contextmanager
+    def transaction(self, *, write: bool = True):
+        with self._lock:
+            outer = not self._in_tx
+            if outer:
+                self._conn.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+                self._in_tx = True
+            cur = self._conn.cursor()
+            try:
+                yield _SQLiteCursorAdapter(cur)
+                if outer:
+                    self._conn.execute('COMMIT')
+            except BaseException:
+                if outer:
+                    try:
+                        self._conn.execute('ROLLBACK')
+                    except Exception:
+                        pass
+                raise
+            finally:
+                cur.close()
+                if outer:
+                    self._in_tx = False
+
+    def upsert_sql(self, table: str, cols: list[str], pk_cols: list[str], update_cols: list[str]) -> str:
+        col_list = ', '.join(cols)
+        phs = ', '.join(['?'] * len(cols))
+        pk_list = ', '.join(pk_cols)
+        if not update_cols:
+            return f'INSERT OR IGNORE INTO {table} ({col_list}) VALUES ({phs})'
+        updates = ', '.join(f'{c}=excluded.{c}' for c in update_cols)
+        return f'INSERT INTO {table} ({col_list}) VALUES ({phs}) ON CONFLICT({pk_list}) DO UPDATE SET {updates}'
+
+    def for_update_suffix(self) -> str:
+        return ''
+
+    def display_target(self) -> str:
+        return f'sqlite:///{self.target}'
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+
+class _MySQLCursorAdapter:
+    def __init__(self, cur) -> None:
+        self._cur = cur
+
+    def execute(self, sql_qmark: str, params: tuple | list = ()) -> None:
+        sql_pct = sql_qmark.replace('?', '%s')
+        self._cur.execute(sql_pct, tuple(params))
+
+    def fetchone(self) -> dict | None:
+        row = self._cur.fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self) -> list[dict]:
+        return [dict(r) for r in (self._cur.fetchall() or ())]
+
+    @property
+    def rowcount(self) -> int:
+        return int(getattr(self._cur, 'rowcount', 0) or 0)
+
+
+def parse_mysql_options_from_env(environ: dict[str, str] | None = None) -> dict:
+    env = environ if environ is not None else os.environ
+
+    def _req(name: str) -> str:
+        val = (env.get(name) or '').strip()
+        if not val:
+            raise ValueError(f'{name}_REQUIRED')
+        return val
+
+    try:
+        port = int(env.get('MYSQL_PORT') or '3306')
+        if not (1 <= port <= 65535):
+            raise ValueError
+    except ValueError:
+        raise ValueError('MYSQL_PORT_INVALID') from None
+
+    opts: dict = {
+        'host': _req('MYSQL_HOST'),
+        'port': port,
+        'user': _req('MYSQL_USER'),
+        'password': _req('MYSQL_PASSWORD'),
+        'database': _req('MYSQL_DATABASE'),
+        'charset': 'utf8mb4',
+        'autocommit': True,
+        'connect_timeout': int(env.get('MYSQL_CONNECT_TIMEOUT') or '10'),
+        'read_timeout': int(env.get('MYSQL_READ_TIMEOUT') or '45'),
+        'write_timeout': int(env.get('MYSQL_WRITE_TIMEOUT') or '45'),
+        'init_command': 'SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED',
+    }
+    ca = (env.get('MYSQL_SSL_CA') or '').strip() or None
+    cert = (env.get('MYSQL_SSL_CERT') or '').strip() or None
+    key = (env.get('MYSQL_SSL_KEY') or '').strip() or None
+    if bool(cert) != bool(key) or (cert and not ca):
+        raise ValueError('MYSQL_TLS_CONFIGURATION_INVALID')
+    for p_str in (ca, cert, key):
+        if p_str and not Path(p_str).is_file():
+            raise ValueError('MYSQL_TLS_FILE_UNAVAILABLE')
+    if ca:
+        opts.update(ssl_ca=ca, ssl_verify_cert=True, ssl_verify_identity=True)
+        if cert:
+            opts.update(ssl_cert=cert, ssl_key=key)
+    return opts
+
+
+class _MySQLDriver:
+    dialect = 'mysql'
+
+    def __init__(self, mysql_options: dict | None = None, *, connection_factory=None, pool_size: int = 12) -> None:
+        self._opts = dict(mysql_options or {})
+        self._pool: queue.LifoQueue = queue.LifoQueue(maxsize=max(2, int(pool_size)))
+        self._all_conns: list = []
+        self._lock = threading.Lock()
+        self._closed = False
+        if connection_factory is not None:
+            self._factory = connection_factory
+        else:
+            pymysql = importlib.import_module('pymysql')
+            pymysql_cursors = importlib.import_module('pymysql.cursors')
+
+            conn_opts = dict(self._opts)
+            conn_opts['cursorclass'] = pymysql_cursors.DictCursor
+            if isinstance(conn_opts.get('password'), str):
+                conn_opts['password'] = conn_opts['password'].encode('utf-8')
+            self._factory = lambda: pymysql.connect(**conn_opts)
+
+    def _checkout(self):
+        try:
+            conn = self._pool.get_nowait()
+            ping_fn = getattr(conn, 'ping', None)
+            if callable(ping_fn):
+                ping_fn(reconnect=True)
+            return conn
+        except queue.Empty:
+            conn = self._factory()
+            with self._lock:
+                self._all_conns.append(conn)
+            return conn
+
+    def _checkin(self, conn) -> None:
+        if self._closed:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        try:
+            self._pool.put_nowait(conn)
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def init_schema(self) -> None:
+        ddl_text = MYSQL_SCHEMA_PATH.read_text(encoding='utf-8')
+        conn = self._checkout()
+        try:
+            with conn.cursor() as cur:
+                for stmt in ddl_text.split(';'):
+                    cleaned = '\n'.join(
+                        ln for ln in stmt.splitlines() if not ln.strip().startswith('--')
+                    ).strip()
+                    if cleaned:
+                        cur.execute(cleaned)
+            commit_fn = getattr(conn, 'commit', None)
+            if callable(commit_fn):
+                commit_fn()
+        finally:
+            self._checkin(conn)
+
+    @contextmanager
+    def transaction(self, *, write: bool = True):
+        conn = self._checkout()
+        begin_fn = getattr(conn, 'begin', None)
+        if callable(begin_fn):
+            begin_fn()
+        cur = conn.cursor()
+        try:
+            yield _MySQLCursorAdapter(cur)
+            conn.commit()
+        except BaseException:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+            self._checkin(conn)
+
+    def upsert_sql(self, table: str, cols: list[str], pk_cols: list[str], update_cols: list[str]) -> str:
+        col_list = ', '.join(cols)
+        phs = ', '.join(['?'] * len(cols))
+        if not update_cols:
+            first_pk = pk_cols[0]
+            return f'INSERT INTO {table} ({col_list}) VALUES ({phs}) ON DUPLICATE KEY UPDATE {first_pk}={first_pk}'
+        updates = ', '.join(f'{c}=VALUES({c})' for c in update_cols)
+        return f'INSERT INTO {table} ({col_list}) VALUES ({phs}) ON DUPLICATE KEY UPDATE {updates}'
+
+    def for_update_suffix(self) -> str:
+        return ' FOR UPDATE'
+
+    def display_target(self) -> str:
+        host = self._opts.get('host', 'mysql')
+        port = self._opts.get('port', 3306)
+        db = self._opts.get('database', 'huaxia')
+        user = self._opts.get('user', 'app')
+        return f'mysql://{user}@{host}:{port}/{db}'
+
+    def close(self) -> None:
+        self._closed = True
+        while True:
+            try:
+                c = self._pool.get_nowait()
+                c.close()
+            except Exception:
+                break
+        with self._lock:
+            for c in self._all_conns:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            self._all_conns.clear()
+
+
+def _extract_structured_inquiries(
+    domain: str,
+    session_id: str,
+    session_epoch: str,
+    turn_no: int,
+    message: dict,
+    ui_view: dict,
+    engine_result: dict,
+) -> tuple[list[dict], list[dict]]:
+    """从单轮解析产出中提取结构化询价单/成交单 (`hx_inquiries`) 与要素修改轨迹 (`hx_inquiry_revisions`)。"""
+    mid = str(message.get('message_id') or '')
+    now_s = utc_now_iso()
+    inquiries_rows: list[dict] = []
+    revisions_rows: list[dict] = []
+
+    if domain == 'spot_bond':
+        cur_inqs = [x for x in (engine_result.get('final_results') or engine_result.get('current_results') or []) if isinstance(x, dict)]
+        deals = [x for x in (engine_result.get('deal_results') or []) if isinstance(x, dict)]
+        deal_by_inq = {d.get('inquiry_id'): d for d in deals if d.get('inquiry_id')}
+        seen_ids: set[str] = set()
+
+        for inq in cur_inqs:
+            iid = str(inq.get('inquiry_id') or '').strip()
+            if not iid or iid in seen_ids:
+                continue
+            seen_ids.add(iid)
+            is_d = 1 if (iid in deal_by_inq or inq.get('status') in ('matched', 'dealt', 'done') or ui_view.get('is_deal')) else 0
+            y_val = inq.get('highlighted_target_yield_pct')
+            if y_val is None:
+                y_val = inq.get('ofr_yield_pct') if inq.get('our_direction') == 'bid' else inq.get('bid_yield_pct')
+            if y_val is None:
+                y_val = inq.get('yield_pct') if inq.get('yield_pct') is not None else ui_view.get('ofr_yield_pct') or ui_view.get('bid_yield_pct')
+            v_val = inq.get('volume_wan')
+            if v_val is None:
+                v_val = inq.get('ofr_volume_wan') or inq.get('bid_volume_wan')
+            inquiries_rows.append({
+                'domain': domain,
+                'session_id': session_id,
+                'inquiry_id': iid,
+                'session_epoch': session_epoch,
+                'inquiry_status': str(inq.get('status') or ui_view.get('inquiry_status') or 'active'),
+                'direction': str(inq.get('our_direction') or ui_view.get('our_direction') or ''),
+                'bond_code': str(inq.get('bond_code') or ui_view.get('bond_code') or ''),
+                'market': str(inq.get('market') or ui_view.get('market') or ''),
+                'bond_name': str(inq.get('bond_name') or ui_view.get('bond_name') or ''),
+                'tenor': str(inq.get('remaining_tenor') or ''),
+                'rate_or_yield': float(y_val) if isinstance(y_val, (int, float)) else None,
+                'volume_or_amount_wan': float(v_val) if isinstance(v_val, (int, float)) else None,
+                'our_account': str(inq.get('our_account_raw') or ui_view.get('our_account_raw') or ''),
+                'counterparty_account': '',
+                'counterparty_institution': str(message.get('counterparty_name') or ''),
+                'is_deal': is_d,
+                'version': int(inq.get('version') or 1),
+                'last_message_id': mid,
+                'payload_json': _json_dumps(inq),
+                'now_s': now_s,
+            })
+
+        for d_idx, dl in enumerate(deals):
+            did_id = str(dl.get('deal_id') or dl.get('inquiry_id') or f'deal-{mid}-{d_idx + 1}').strip()
+            if not did_id or did_id in seen_ids:
+                continue
+            seen_ids.add(did_id)
+            inquiries_rows.append({
+                'domain': domain,
+                'session_id': session_id,
+                'inquiry_id': did_id,
+                'session_epoch': session_epoch,
+                'inquiry_status': str(dl.get('confirmation_stage') or 'formal_ticket'),
+                'direction': str(dl.get('our_direction') or ui_view.get('our_direction') or ''),
+                'bond_code': str(dl.get('bond_code') or ui_view.get('bond_code') or ''),
+                'market': str(dl.get('market') or ui_view.get('market') or ''),
+                'bond_name': str(dl.get('bond_name') or ui_view.get('bond_name') or ''),
+                'tenor': str(dl.get('remaining_tenor') or ''),
+                'rate_or_yield': float(dl['yield_pct']) if isinstance(dl.get('yield_pct'), (int, float)) else None,
+                'volume_or_amount_wan': float(dl['volume_wan']) if isinstance(dl.get('volume_wan'), (int, float)) else None,
+                'our_account': str(ui_view.get('our_account_raw') or ''),
+                'counterparty_account': '',
+                'counterparty_institution': str(dl.get('counterparty') or message.get('counterparty_name') or ''),
+                'is_deal': 1,
+                'version': 1,
+                'last_message_id': mid,
+                'payload_json': _json_dumps(dl),
+                'now_s': now_s,
+            })
+
+        for am_idx, am in enumerate(ui_view.get('amendments') or []):
+            if not isinstance(am, dict):
+                continue
+            target_iid = str(am.get('inquiry_id') or am.get('target_id') or ui_view.get('inquiry_id') or f'inq-{turn_no}')
+            ver = int(am.get('version') or turn_no)
+            rev_key = hashlib.sha256(f'{domain}|{session_id}|{session_epoch}|{target_iid}|{mid}|{am_idx}'.encode('utf-8')).hexdigest()
+            revisions_rows.append({
+                'revision_key': rev_key,
+                'domain': domain,
+                'session_id': session_id,
+                'inquiry_id': target_iid,
+                'session_epoch': session_epoch,
+                'version': ver,
+                'turn_no': turn_no,
+                'message_id': mid,
+                'summary': str(am.get('summary') or '现券要素更新'),
+                'operations_json': _json_dumps(am.get('operations') or []),
+                'created_at': now_s,
+            })
+    else:
+        for m_inq in (ui_view.get('money_inquiries') or []):
+            if not isinstance(m_inq, dict):
+                continue
+            iid = str(m_inq.get('inquiry_id') or '').strip()
+            if not iid:
+                continue
+            r_val = m_inq.get('rate_pct')
+            a_val = m_inq.get('amount_wan')
+            inquiries_rows.append({
+                'domain': domain,
+                'session_id': session_id,
+                'inquiry_id': iid,
+                'session_epoch': session_epoch,
+                'inquiry_status': str(m_inq.get('status') or ''),
+                'direction': str(m_inq.get('huaxia_repo_direction') or m_inq.get('funding_direction') or ''),
+                'bond_code': '',
+                'market': '',
+                'bond_name': '',
+                'tenor': str(m_inq.get('tenor') or ''),
+                'rate_or_yield': float(r_val) if isinstance(r_val, (int, float)) else None,
+                'volume_or_amount_wan': float(a_val) if isinstance(a_val, (int, float)) else None,
+                'our_account': str(m_inq.get('our_account_raw') or ''),
+                'counterparty_account': str(m_inq.get('counterparty_account_raw') or ''),
+                'counterparty_institution': str(m_inq.get('counterparty_institution_raw') or message.get('counterparty_name') or ''),
+                'is_deal': 1 if m_inq.get('status') == 'confirmed' else 0,
+                'version': int(m_inq.get('version') or 1),
+                'last_message_id': mid,
+                'payload_json': _json_dumps(m_inq),
+                'now_s': now_s,
+            })
+
+        for am_idx, am in enumerate(ui_view.get('money_amendments') or []):
+            if not isinstance(am, dict):
+                continue
+            target_iid = str(am.get('target_id') or ui_view.get('inquiry_id') or f'inq-{turn_no}')
+            ver = int(am.get('version') or turn_no)
+            rev_key = hashlib.sha256(f'{domain}|{session_id}|{session_epoch}|{target_iid}|{mid}|{am_idx}'.encode('utf-8')).hexdigest()
+            revisions_rows.append({
+                'revision_key': rev_key,
+                'domain': domain,
+                'session_id': session_id,
+                'inquiry_id': target_iid,
+                'session_epoch': session_epoch,
+                'version': ver,
+                'turn_no': turn_no,
+                'message_id': mid,
+                'summary': str(am.get('summary') or '资金要素更新'),
+                'operations_json': _json_dumps(am.get('operations') or []),
+                'created_at': now_s,
+            })
+
+    return inquiries_rows, revisions_rows
+
+
+class UnifiedRelationalStore:
+    """支持 SQLite WAL 与 MySQL 8 InnoDB 的统一持久化仓储。"""
+
+    def __init__(self, driver: _SQLiteDriver | _MySQLDriver, *, auto_init: bool = True) -> None:
+        self._driver = driver
+        if auto_init:
+            self.init_schema()
+
+    @classmethod
+    def from_sqlite(cls, db_path: str | Path = ':memory:', *, auto_init: bool = True) -> UnifiedRelationalStore:
+        return cls(_SQLiteDriver(db_path), auto_init=auto_init)
+
+    @classmethod
+    def from_mysql(
+        cls,
+        mysql_options: dict | None = None,
+        *,
+        connection_factory=None,
+        pool_size: int = 12,
+        auto_init: bool = True,
+    ) -> UnifiedRelationalStore:
+        opts = mysql_options if mysql_options is not None else parse_mysql_options_from_env()
+        return cls(_MySQLDriver(opts, connection_factory=connection_factory, pool_size=pool_size), auto_init=auto_init)
+
+    @property
+    def dialect(self) -> str:
+        return self._driver.dialect
+
+    @property
+    def target_url(self) -> str:
+        return self._driver.display_target()
+
+    def init_schema(self) -> None:
+        self._driver.init_schema()
+
+    def check_schema(self) -> dict:
+        with self._driver.transaction(write=False) as cur:
+            for tbl in ALL_UNIFIED_TABLES:
+                cur.execute(f'SELECT 1 FROM {tbl} LIMIT 1')
+                cur.fetchall()
+        return {'ok': True, 'dialect': self.dialect, 'tables': list(ALL_UNIFIED_TABLES)}
+
+    def close(self) -> None:
+        self._driver.close()
+
+    # ------------------------------------------------------------------
+    # 1. 运行时配置持久化 (hx_runtime_configs)
+    # ------------------------------------------------------------------
+    def save_config(self, config_key: str, value: dict) -> None:
+        now_s = utc_now_iso()
+        sql = self._driver.upsert_sql(
+            'hx_runtime_configs',
+            ['config_key', 'config_json', 'updated_at'],
+            ['config_key'],
+            ['config_json', 'updated_at'],
+        )
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(sql, (config_key, _json_dumps(value), now_s))
+
+    def load_config(self, config_key: str) -> dict | None:
+        with self._driver.transaction(write=False) as cur:
+            cur.execute('SELECT config_json FROM hx_runtime_configs WHERE config_key=?', (config_key,))
+            row = cur.fetchone()
+            return _json_loads(row['config_json']) if row else None
+
+    # ------------------------------------------------------------------
+    # 2. 会话上下文与逐轮解析结果事务持久化 (hx_sessions / hx_messages / hx_inquiries / hx_downstream_outbox)
+    # ------------------------------------------------------------------
+    def record_turn_and_outbox(
+        self,
+        *,
+        domain: str,
+        session_id: str,
+        our_party: str,
+        counterparty: str,
+        session_epoch: str,
+        total_turns: int,
+        state: dict | None,
+        history: list[dict],
+        states_by_date: dict,
+        histories_by_date: dict,
+        created_at: str,
+        updated_at: str,
+        turn_no: int,
+        execution_engine: str,
+        message: dict,
+        ui_view: dict,
+        engine_result: dict,
+        occurred_at_ms: int = 0,
+        outbox_drafts: list[dict] | None = None,
+    ) -> None:
+        scope = make_scope_key(domain, session_id)
+        version = int((state or {}).get('version') or total_turns)
+        mid = str(message.get('message_id') or '')
+        mkey = make_message_key(domain, session_id, session_epoch, mid)
+        imm_sha = compute_immutable_message_sha256(message)
+        seq = message.get('source_sequence')
+        seq_int = seq if isinstance(seq, int) and not isinstance(seq, bool) else turn_no
+        complete_int = 1 if bool(message.get('source_text_complete', True)) else 0
+        proc_status = str(engine_result.get('processing_status') or ui_view.get('processing_status') or 'ok')
+        elapsed_ms = float(ui_view.get('elapsed_ms') or 0.0)
+
+        sess_sql = self._driver.upsert_sql(
+            'hx_sessions',
+            [
+                'domain', 'session_id', 'scope_key', 'our_party', 'counterparty',
+                'session_epoch', 'version', 'total_turns', 'state_json', 'history_json',
+                'states_by_date_json', 'histories_by_date_json', 'created_at', 'updated_at',
+            ],
+            ['domain', 'session_id'],
+            [
+                'our_party', 'counterparty', 'session_epoch', 'version', 'total_turns',
+                'state_json', 'history_json', 'states_by_date_json', 'histories_by_date_json', 'updated_at',
+            ],
+        )
+        msg_sql = self._driver.upsert_sql(
+            'hx_messages',
+            [
+                'message_key', 'domain', 'session_id', 'session_epoch', 'turn_no',
+                'message_id', 'conversation_id', 'conversation_type', 'source_account_id',
+                'sender_id', 'message_direction', 'message_time', 'occurred_at_ms',
+                'source_sequence', 'content_type', 'raw_text', 'immutable_sha256',
+                'source_text_complete', 'processing_status', 'execution_engine',
+                'elapsed_ms', 'message_json', 'ui_view_json', 'engine_result_json', 'created_at',
+            ],
+            ['message_key'],
+            [
+                'turn_no', 'processing_status', 'execution_engine', 'elapsed_ms',
+                'ui_view_json', 'engine_result_json',
+            ],
+        )
+        inq_rows, rev_rows = _extract_structured_inquiries(
+            domain, session_id, session_epoch, turn_no, message, ui_view, engine_result
+        )
+        inq_sql = self._driver.upsert_sql(
+            'hx_inquiries',
+            [
+                'domain', 'session_id', 'inquiry_id', 'session_epoch', 'inquiry_status',
+                'direction', 'bond_code', 'market', 'bond_name', 'tenor',
+                'rate_or_yield', 'volume_or_amount_wan', 'our_account',
+                'counterparty_account', 'counterparty_institution', 'is_deal',
+                'version', 'last_message_id', 'payload_json', 'created_at', 'updated_at',
+            ],
+            ['domain', 'session_id', 'inquiry_id', 'session_epoch'],
+            [
+                'inquiry_status', 'direction', 'bond_code', 'market', 'bond_name',
+                'tenor', 'rate_or_yield', 'volume_or_amount_wan', 'our_account',
+                'counterparty_account', 'counterparty_institution', 'is_deal',
+                'version', 'last_message_id', 'payload_json', 'updated_at',
+            ],
+        )
+        rev_sql = self._driver.upsert_sql(
+            'hx_inquiry_revisions',
+            [
+                'revision_key', 'domain', 'session_id', 'inquiry_id', 'session_epoch',
+                'version', 'turn_no', 'message_id', 'summary', 'operations_json', 'created_at',
+            ],
+            ['revision_key'],
+            ['version', 'summary', 'operations_json'],
+        )
+        outbox_sql = self._driver.upsert_sql(
+            'hx_downstream_outbox',
+            [
+                'delivery_id', 'route', 'route_cn', 'domain', 'session_id', 'session_epoch',
+                'turn_no', 'message_id', 'target_url', 'payload_json', 'status',
+                'attempts', 'max_attempts', 'next_retry_at_ms', 'pushed_at', 'created_at', 'updated_at',
+            ],
+            ['delivery_id'],
+            ['target_url', 'payload_json', 'updated_at'],
+        )
+
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(
+                sess_sql,
+                (
+                    domain,
+                    session_id,
+                    scope,
+                    our_party,
+                    counterparty,
+                    session_epoch,
+                    version,
+                    total_turns,
+                    _json_dumps(state) if state is not None else None,
+                    _json_dumps(history),
+                    _json_dumps(dict(states_by_date)),
+                    _json_dumps(dict(histories_by_date)),
+                    created_at,
+                    updated_at,
+                ),
+            )
+            msg_for_db = {k: v for k, v in message.items() if k != 'original_images'}
+            cur.execute(
+                msg_sql,
+                (
+                    mkey,
+                    domain,
+                    session_id,
+                    session_epoch,
+                    turn_no,
+                    mid,
+                    str(message.get('conversation_id') or session_id),
+                    str(message.get('conversation_type') or 'single'),
+                    str(message.get('source_account_id') or our_party),
+                    str(message.get('sender_id') or ''),
+                    str(message.get('message_direction') or 'sent'),
+                    str(message.get('message_time') or updated_at),
+                    int(occurred_at_ms),
+                    int(seq_int),
+                    str(message.get('content_type') or 'text'),
+                    str(message.get('raw_text') or ''),
+                    imm_sha,
+                    complete_int,
+                    proc_status,
+                    execution_engine,
+                    elapsed_ms,
+                    _json_dumps(msg_for_db),
+                    _json_dumps(ui_view),
+                    _json_dumps(engine_result),
+                    updated_at,
+                ),
+            )
+            for ir in inq_rows:
+                cur.execute(
+                    inq_sql,
+                    (
+                        ir['domain'], ir['session_id'], ir['inquiry_id'], ir['session_epoch'],
+                        ir['inquiry_status'], ir['direction'], ir['bond_code'], ir['market'],
+                        ir['bond_name'], ir['tenor'], ir['rate_or_yield'], ir['volume_or_amount_wan'],
+                        ir['our_account'], ir['counterparty_account'], ir['counterparty_institution'],
+                        ir['is_deal'], ir['version'], ir['last_message_id'], ir['payload_json'],
+                        ir['now_s'], ir['now_s'],
+                    ),
+                )
+            for rr in rev_rows:
+                cur.execute(
+                    rev_sql,
+                    (
+                        rr['revision_key'], rr['domain'], rr['session_id'], rr['inquiry_id'],
+                        rr['session_epoch'], rr['version'], rr['turn_no'], rr['message_id'],
+                        rr['summary'], rr['operations_json'], rr['created_at'],
+                    ),
+                )
+            if outbox_drafts:
+                now_ms = epoch_ms_now()
+                for item in outbox_drafts:
+                    cur.execute(
+                        outbox_sql,
+                        (
+                            item['delivery_id'],
+                            item['route'],
+                            item.get('route_cn') or item['route'],
+                            domain,
+                            session_id,
+                            session_epoch,
+                            turn_no,
+                            mid,
+                            item.get('target_url') or '',
+                            _json_dumps(item['payload']),
+                            item.get('status') or 'pending',
+                            int(item.get('attempts') or 0),
+                            int(item.get('max_attempts') or 8),
+                            int(item.get('next_retry_at_ms') or now_ms),
+                            item.get('pushed_at') or updated_at,
+                            updated_at,
+                            updated_at,
+                        ),
+                    )
+
+    def load_session(self, domain: str, session_id: str, *, max_turns: int = 200) -> dict | None:
+        with self._driver.transaction(write=False) as cur:
+            cur.execute(
+                'SELECT * FROM hx_sessions WHERE domain=? AND session_id=?',
+                (domain, session_id),
+            )
+            srow = cur.fetchone()
+            if srow is None:
+                return None
+            epoch = srow['session_epoch'] or ''
+            cur.execute(
+                'SELECT * FROM hx_messages WHERE domain=? AND session_id=? AND session_epoch=? '
+                'ORDER BY turn_no DESC LIMIT ?',
+                (domain, session_id, epoch, max(1, int(max_turns))),
+            )
+            mrows = list(reversed(cur.fetchall()))
+            cur.execute(
+                'SELECT * FROM hx_downstream_outbox WHERE domain=? AND session_id=? AND session_epoch=? '
+                'ORDER BY turn_no ASC, created_at ASC',
+                (domain, session_id, epoch),
+            )
+            orows = cur.fetchall()
+
+        dlv_by_msg_turn: dict[tuple[int, str], list[dict]] = {}
+        for orow in orows:
+            key = (int(orow['turn_no'] or 0), str(orow['message_id']))
+            dlv_by_msg_turn.setdefault(key, []).append(self._format_outbox_row(orow))
+
+        turns: list[dict] = []
+        for mr in mrows:
+            t_no = int(mr['turn_no'])
+            mid = str(mr['message_id'])
+            turns.append({
+                'turn_no': t_no,
+                'domain': domain,
+                'session_id': session_id,
+                'execution_engine': mr['execution_engine'] or '',
+                'message': _json_loads(mr['message_json'], {}),
+                'ui_view': _json_loads(mr['ui_view_json'], {}),
+                'downstream_deliveries': dlv_by_msg_turn.get((t_no, mid), []),
+                'engine_result': _json_loads(mr['engine_result_json'], {}),
+            })
+
+        raw_sbd = _json_loads(srow['states_by_date_json'], {})
+        raw_hbd = _json_loads(srow['histories_by_date_json'], {})
+        sbd = OrderedDict(raw_sbd.items()) if isinstance(raw_sbd, dict) else OrderedDict()
+        hbd = OrderedDict((k, list(v)) for k, v in raw_hbd.items()) if isinstance(raw_hbd, dict) else OrderedDict()
+
+        return {
+            'domain': srow['domain'],
+            'session_id': srow['session_id'],
+            'our_party': srow['our_party'],
+            'counterparty': srow['counterparty'],
+            'session_epoch': epoch,
+            'state': _json_loads(srow['state_json'], None),
+            'history': _json_loads(srow['history_json'], []),
+            'states_by_date': sbd,
+            'histories_by_date': hbd,
+            'turns': turns,
+            'total_turns': int(srow['total_turns'] or len(turns)),
+            'created_at': srow['created_at'],
+            'updated_at': srow['updated_at'],
+        }
+
+    def list_sessions(self, *, domain: str | None = None, limit: int = 200, offset: int = 0) -> list[dict]:
+        lim = max(1, min(int(limit), 1000))
+        off = max(0, int(offset))
+        with self._driver.transaction(write=False) as cur:
+            if domain:
+                cur.execute(
+                    'SELECT domain, session_id, our_party, counterparty, session_epoch, total_turns, created_at, updated_at '
+                    'FROM hx_sessions WHERE domain=? ORDER BY updated_at DESC LIMIT ? OFFSET ?',
+                    (domain, lim, off),
+                )
+            else:
+                cur.execute(
+                    'SELECT domain, session_id, our_party, counterparty, session_epoch, total_turns, created_at, updated_at '
+                    'FROM hx_sessions ORDER BY updated_at DESC LIMIT ? OFFSET ?',
+                    (lim, off),
+                )
+            rows = cur.fetchall()
+        return [
+            {
+                'domain': r['domain'],
+                'session_id': r['session_id'],
+                'our_party': r['our_party'],
+                'counterparty': r['counterparty'],
+                'turn_count': int(r['total_turns'] or 0),
+                'session_epoch': r['session_epoch'] or '',
+                'created_at': r['created_at'],
+                'updated_at': r['updated_at'],
+            }
+            for r in rows
+        ]
+
+    def reset_session(self, domain: str, session_id: str, new_epoch: str, *, purge: bool = False) -> bool:
+        now_s = utc_now_iso()
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(
+                'SELECT session_id FROM hx_sessions WHERE domain=? AND session_id=?',
+                (domain, session_id),
+            )
+            exists = cur.fetchone() is not None
+            if not exists:
+                return False
+            if purge:
+                cur.execute('DELETE FROM hx_messages WHERE domain=? AND session_id=?', (domain, session_id))
+                cur.execute('DELETE FROM hx_inquiries WHERE domain=? AND session_id=?', (domain, session_id))
+                cur.execute('DELETE FROM hx_inquiry_revisions WHERE domain=? AND session_id=?', (domain, session_id))
+                cur.execute('DELETE FROM hx_sessions WHERE domain=? AND session_id=?', (domain, session_id))
+                return True
+            cur.execute(
+                'UPDATE hx_sessions SET session_epoch=?, version=0, total_turns=0, state_json=NULL, '
+                'history_json=?, states_by_date_json=?, histories_by_date_json=?, updated_at=? '
+                'WHERE domain=? AND session_id=?',
+                (new_epoch, '[]', '{}', '{}', now_s, domain, session_id),
+            )
+            return True
+
+    # ------------------------------------------------------------------
+    # 3. 结构化业务数据查询 (GET /v1/messages, GET /v1/inquiries, GET /v1/inquiries/.../revisions)
+    # ------------------------------------------------------------------
+    def query_messages(
+        self,
+        *,
+        domain: str | None = None,
+        session_id: str | None = None,
+        status: str | None = None,
+        keyword: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict:
+        clauses: list[str] = []
+        args: list = []
+        if domain:
+            clauses.append('domain=?')
+            args.append(domain)
+        if session_id:
+            clauses.append('session_id=?')
+            args.append(session_id)
+        if status:
+            clauses.append('processing_status=?')
+            args.append(status)
+        if keyword:
+            clauses.append('raw_text LIKE ?')
+            args.append(f'%{keyword}%')
+        where_sql = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        lim = max(1, min(int(limit), 500))
+        off = max(0, int(offset))
+
+        with self._driver.transaction(write=False) as cur:
+            cur.execute(f'SELECT COUNT(*) AS cnt FROM hx_messages{where_sql}', tuple(args))
+            total = int((cur.fetchone() or {}).get('cnt') or 0)
+            cur.execute(
+                f'SELECT domain, session_id, session_epoch, turn_no, message_id, message_direction, '
+                f'sender_id, message_time, content_type, raw_text, processing_status, execution_engine, '
+                f'elapsed_ms, ui_view_json, created_at FROM hx_messages{where_sql} '
+                f'ORDER BY created_at DESC, turn_no DESC LIMIT ? OFFSET ?',
+                tuple([*args, lim, off]),
+            )
+            rows = cur.fetchall()
+        items = [
+            {
+                'domain': r['domain'],
+                'session_id': r['session_id'],
+                'session_epoch': r['session_epoch'],
+                'turn_no': int(r['turn_no']),
+                'message_id': r['message_id'],
+                'message_direction': r['message_direction'],
+                'sender_id': r['sender_id'],
+                'message_time': r['message_time'],
+                'content_type': r['content_type'],
+                'raw_text': r['raw_text'],
+                'processing_status': r['processing_status'],
+                'execution_engine': r['execution_engine'],
+                'elapsed_ms': float(r['elapsed_ms'] or 0),
+                'ui_view': _json_loads(r['ui_view_json'], {}),
+                'created_at': r['created_at'],
+            }
+            for r in rows
+        ]
+        return {'total': total, 'limit': lim, 'offset': off, 'items': items}
+
+    def query_inquiries(
+        self,
+        *,
+        domain: str | None = None,
+        session_id: str | None = None,
+        status: str | None = None,
+        bond_code: str | None = None,
+        is_deal: bool | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict:
+        clauses: list[str] = []
+        args: list = []
+        if domain:
+            clauses.append('i.domain=?')
+            args.append(domain)
+        if session_id:
+            clauses.append('i.session_id=?')
+            args.append(session_id)
+        if status:
+            clauses.append('i.inquiry_status=?')
+            args.append(status)
+        if bond_code:
+            clauses.append('i.bond_code LIKE ?')
+            args.append(f'%{bond_code}%')
+        if is_deal is not None:
+            clauses.append('i.is_deal=?')
+            args.append(1 if is_deal else 0)
+        # 默认仅关联会话当前活跃 epoch 的询价单
+        join_sql = ' FROM hx_inquiries i INNER JOIN hx_sessions s ON i.domain=s.domain AND i.session_id=s.session_id AND i.session_epoch=s.session_epoch'
+        where_sql = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        lim = max(1, min(int(limit), 500))
+        off = max(0, int(offset))
+
+        with self._driver.transaction(write=False) as cur:
+            cur.execute(f'SELECT COUNT(*) AS cnt{join_sql}{where_sql}', tuple(args))
+            total = int((cur.fetchone() or {}).get('cnt') or 0)
+            cur.execute(
+                f'SELECT i.*{join_sql}{where_sql} ORDER BY i.updated_at DESC LIMIT ? OFFSET ?',
+                tuple([*args, lim, off]),
+            )
+            rows = cur.fetchall()
+        items = [
+            {
+                'domain': r['domain'],
+                'session_id': r['session_id'],
+                'inquiry_id': r['inquiry_id'],
+                'inquiry_status': r['inquiry_status'],
+                'direction': r['direction'],
+                'bond_code': r['bond_code'],
+                'market': r['market'],
+                'bond_name': r['bond_name'],
+                'tenor': r['tenor'],
+                'rate_or_yield': r['rate_or_yield'],
+                'volume_or_amount_wan': r['volume_or_amount_wan'],
+                'our_account': r['our_account'],
+                'counterparty_account': r['counterparty_account'],
+                'counterparty_institution': r['counterparty_institution'],
+                'is_deal': bool(r['is_deal']),
+                'version': int(r['version'] or 1),
+                'last_message_id': r['last_message_id'],
+                'payload': _json_loads(r['payload_json'], {}),
+                'created_at': r['created_at'],
+                'updated_at': r['updated_at'],
+            }
+            for r in rows
+        ]
+        return {'total': total, 'limit': lim, 'offset': off, 'items': items}
+
+    def get_inquiry_revisions(self, domain: str, session_id: str, inquiry_id: str) -> list[dict]:
+        with self._driver.transaction(write=False) as cur:
+            cur.execute(
+                'SELECT session_epoch FROM hx_sessions WHERE domain=? AND session_id=?',
+                (domain, session_id),
+            )
+            srow = cur.fetchone()
+            epoch = (srow or {}).get('session_epoch') or ''
+            cur.execute(
+                'SELECT * FROM hx_inquiry_revisions WHERE domain=? AND session_id=? AND inquiry_id=? AND session_epoch=? '
+                'ORDER BY turn_no ASC, version ASC',
+                (domain, session_id, inquiry_id, epoch),
+            )
+            rows = cur.fetchall()
+        return [
+            {
+                'domain': r['domain'],
+                'session_id': r['session_id'],
+                'inquiry_id': r['inquiry_id'],
+                'version': int(r['version']),
+                'turn_no': int(r['turn_no']),
+                'message_id': r['message_id'],
+                'summary': r['summary'],
+                'operations': _json_loads(r['operations_json'], []),
+                'created_at': r['created_at'],
+            }
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # 4. 上游企点/QTrade 批次幂等账本、异步入队消费与采集席位管理
+    # ------------------------------------------------------------------
+    def precheck_or_enqueue_qidian_batch(
+        self,
+        *,
+        source_id: str,
+        batch_id: str,
+        payload_sha256: str,
+        status_meta: dict,
+        observed_iso: str,
+        msg_entries: list[dict],
+        ingest_mode: str = 'sync',
+    ) -> dict:
+        """原子检查批次/消息防篡改幂等性；若为 `async` 模式则直接在事务内落库排队并立即返回。"""
+        now_s = utc_now_iso()
+        now_ms = epoch_ms_now()
+        lock_sfx = self._driver.for_update_suffix()
+
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(
+                f'SELECT payload_sha256, status FROM hx_qidian_batches WHERE source_id=? AND batch_id=?{lock_sfx}',
+                (source_id, batch_id),
+            )
+            b_existing = cur.fetchone()
+            if b_existing is not None:
+                if b_existing['payload_sha256'] != payload_sha256:
+                    raise BatchIdConflictError('BATCH_ID_CONFLICT')
+                if b_existing['status'] in ('processed', 'queued'):
+                    return {'duplicate_batch': True, 'to_dispatch': [], 'new_entries': []}
+
+            # 整批预检 message_id 防篡改冲突（任何一条篡改则整批抛 409 回滚，绝不部分写入）
+            existing_mids: set[str] = set()
+            for entry in msg_entries:
+                mid = entry['message_id']
+                msha = entry['immutable_sha256']
+                cur.execute(
+                    f'SELECT immutable_sha256, status FROM hx_qidian_messages WHERE message_id=?{lock_sfx}',
+                    (mid,),
+                )
+                m_row = cur.fetchone()
+                if m_row is not None:
+                    if m_row['immutable_sha256'] != msha:
+                        raise MessageIdConflictError('MESSAGE_ID_CONTENT_CONFLICT')
+                    if m_row['status'] in ('processed', 'queued'):
+                        existing_mids.add(mid)
+
+            new_entries: list[dict] = []
+            to_dispatch: list[dict] = []
+            seen_in_batch: set[str] = set()
+            for entry in msg_entries:
+                mid = entry['message_id']
+                if mid in existing_mids or mid in seen_in_batch:
+                    continue
+                seen_in_batch.add(mid)
+                new_entries.append(entry)
+                if entry.get('dispatch_payload') is not None:
+                    to_dispatch.append(entry['dispatch_payload'])
+
+            if ingest_mode == 'async':
+                b_sql = self._driver.upsert_sql(
+                    'hx_qidian_batches',
+                    ['source_id', 'batch_id', 'payload_sha256', 'ingest_mode', 'message_count', 'status', 'last_error', 'received_at', 'updated_at'],
+                    ['source_id', 'batch_id'],
+                    ['status', 'last_error', 'updated_at'],
+                )
+                cur.execute(
+                    b_sql,
+                    (
+                        source_id,
+                        batch_id,
+                        payload_sha256,
+                        'async',
+                        len(msg_entries),
+                        'queued' if to_dispatch else 'processed',
+                        None,
+                        now_s,
+                        now_s,
+                    ),
+                )
+                m_sql = self._driver.upsert_sql(
+                    'hx_qidian_messages',
+                    [
+                        'message_id', 'source_id', 'batch_id', 'domain', 'session_id',
+                        'immutable_sha256', 'occurred_at_ms', 'source_sequence', 'dispatch_json',
+                        'status', 'attempts', 'available_at_ms', 'created_at', 'updated_at',
+                    ],
+                    ['message_id'],
+                    ['status', 'updated_at'],
+                )
+                for entry in new_entries:
+                    disp = entry.get('dispatch_payload')
+                    cur.execute(
+                        m_sql,
+                        (
+                            entry['message_id'],
+                            source_id,
+                            batch_id,
+                            entry['domain'],
+                            entry['session_id'],
+                            entry['immutable_sha256'],
+                            int(entry.get('occurred_at_ms') or 0),
+                            int(entry.get('source_sequence') or 0),
+                            _json_dumps(disp) if disp is not None else None,
+                            'queued' if disp is not None else 'processed',
+                            0,
+                            now_ms,
+                            now_s,
+                            now_s,
+                        ),
+                    )
+                self._upsert_collector_heartbeat(cur, source_id, status_meta, observed_iso, now_s)
+
+            return {
+                'duplicate_batch': False,
+                'to_dispatch': to_dispatch,
+                'new_entries': new_entries,
+            }
+
+    def finalize_sync_qidian_batch(
+        self,
+        *,
+        source_id: str,
+        batch_id: str,
+        payload_sha256: str,
+        message_count: int,
+        status_meta: dict,
+        observed_iso: str,
+        new_entries: list[dict],
+    ) -> None:
+        now_s = utc_now_iso()
+        b_sql = self._driver.upsert_sql(
+            'hx_qidian_batches',
+            ['source_id', 'batch_id', 'payload_sha256', 'ingest_mode', 'message_count', 'status', 'last_error', 'received_at', 'updated_at'],
+            ['source_id', 'batch_id'],
+            ['status', 'last_error', 'updated_at'],
+        )
+        m_sql = self._driver.upsert_sql(
+            'hx_qidian_messages',
+            [
+                'message_id', 'source_id', 'batch_id', 'domain', 'session_id',
+                'immutable_sha256', 'occurred_at_ms', 'source_sequence', 'dispatch_json',
+                'status', 'attempts', 'available_at_ms', 'created_at', 'updated_at',
+            ],
+            ['message_id'],
+            ['status', 'updated_at'],
+        )
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(
+                b_sql,
+                (source_id, batch_id, payload_sha256, 'sync', int(message_count), 'processed', None, now_s, now_s),
+            )
+            for entry in new_entries:
+                cur.execute(
+                    m_sql,
+                    (
+                        entry['message_id'],
+                        source_id,
+                        batch_id,
+                        entry['domain'],
+                        entry['session_id'],
+                        entry['immutable_sha256'],
+                        int(entry.get('occurred_at_ms') or 0),
+                        int(entry.get('source_sequence') or 0),
+                        None,
+                        'processed',
+                        1,
+                        0,
+                        now_s,
+                        now_s,
+                    ),
+                )
+            self._upsert_collector_heartbeat(cur, source_id, status_meta, observed_iso, now_s)
+
+    def _upsert_collector_heartbeat(self, cur, source_id: str, status_meta: dict, observed_iso: str, now_s: str) -> None:
+        lock_sfx = self._driver.for_update_suffix()
+        cur.execute(f'SELECT observed_at, default_domain FROM hx_collector_sources WHERE source_id=?{lock_sfx}', (source_id,))
+        prev = cur.fetchone()
+        if prev and prev.get('observed_at'):
+            try:
+                prev_dt = datetime.fromisoformat(str(prev['observed_at']).replace('Z', '+00:00'))
+                curr_dt = datetime.fromisoformat(str(observed_iso).replace('Z', '+00:00'))
+                if curr_dt < prev_dt:
+                    return
+            except Exception:
+                pass
+        default_dom = (prev or {}).get('default_domain')
+        c_sql = self._driver.upsert_sql(
+            'hx_collector_sources',
+            [
+                'source_id', 'default_domain', 'account_id', 'client_running',
+                'logged_in', 'online', 'capture_status', 'observed_at', 'status_json', 'updated_at',
+            ],
+            ['source_id'],
+            [
+                'account_id', 'client_running', 'logged_in', 'online',
+                'capture_status', 'observed_at', 'status_json', 'updated_at',
+            ],
+        )
+        cur.execute(
+            c_sql,
+            (
+                source_id,
+                default_dom,
+                status_meta.get('account_id'),
+                None if status_meta.get('client_running') is None else (1 if status_meta.get('client_running') else 0),
+                None if status_meta.get('logged_in') is None else (1 if status_meta.get('logged_in') else 0),
+                None if status_meta.get('online') is None else (1 if status_meta.get('online') else 0),
+                status_meta.get('capture_status'),
+                observed_iso,
+                _json_dumps(status_meta),
+                now_s,
+            ),
+        )
+
+    def claim_next_queued_qidian_message(
+        self,
+        *,
+        exclude_session_keys: tuple[str, ...] = (),
+        lease_ms: int = 120000,
+    ) -> dict | None:
+        """从异步队列认领一条待解析消息：跨会话并行，同会话严格按 (occurred_at_ms, source_sequence) 队头串行！"""
+        now_ms = epoch_ms_now()
+        lock_sfx = self._driver.for_update_suffix()
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(
+                f"SELECT * FROM hx_qidian_messages WHERE status='queued' AND available_at_ms<=? "
+                f"ORDER BY occurred_at_ms ASC, source_sequence ASC, created_at ASC LIMIT 64{lock_sfx}",
+                (now_ms,),
+            )
+            candidates = cur.fetchall()
+            if not candidates:
+                return None
+            excluded = set(exclude_session_keys or ())
+            chosen = None
+            for cand in candidates:
+                skey = f"{cand['domain']}::{cand['session_id']}"
+                if skey in excluded:
+                    continue
+                # 检查同会话是否有更早的未完成 queued 消息（例如刚进入退避重试窗口的队头消息），绝不越序抢跑
+                cur.execute(
+                    "SELECT 1 FROM hx_qidian_messages WHERE domain=? AND session_id=? AND status='queued' "
+                    "AND message_id<>? AND (occurred_at_ms<? OR (occurred_at_ms=? AND source_sequence<?)) LIMIT 1",
+                    (
+                        cand['domain'],
+                        cand['session_id'],
+                        cand['message_id'],
+                        cand['occurred_at_ms'],
+                        cand['occurred_at_ms'],
+                        cand['source_sequence'],
+                    ),
+                )
+                if cur.fetchone() is not None:
+                    continue
+                chosen = cand
+                break
+            if chosen is None:
+                return None
+            lease = uuid.uuid4().hex
+            cur.execute(
+                'UPDATE hx_qidian_messages SET lease_id=?, attempts=attempts+1, available_at_ms=?, updated_at=? '
+                'WHERE message_id=?',
+                (lease, now_ms + max(5000, int(lease_ms)), utc_now_iso(), chosen['message_id']),
+            )
+            return {
+                'message_id': chosen['message_id'],
+                'source_id': chosen['source_id'],
+                'batch_id': chosen['batch_id'],
+                'domain': chosen['domain'],
+                'session_id': chosen['session_id'],
+                'lease_id': lease,
+                'attempts': int(chosen['attempts'] or 0) + 1,
+                'dispatch_payload': _json_loads(chosen['dispatch_json'], {}),
+            }
+
+    def finish_queued_qidian_message(
+        self,
+        claim: dict,
+        *,
+        error: str | None = None,
+        max_attempts: int = 6,
+        retry_base_ms: int = 1000,
+    ) -> None:
+        now_s = utc_now_iso()
+        now_ms = epoch_ms_now()
+        mid = claim['message_id']
+        src = claim['source_id']
+        bid = claim['batch_id']
+        with self._driver.transaction(write=True) as cur:
+            if error is None:
+                cur.execute(
+                    "UPDATE hx_qidian_messages SET status='processed', lease_id=NULL, last_error=NULL, dispatch_json=NULL, updated_at=? "
+                    "WHERE message_id=?",
+                    (now_s, mid),
+                )
+            elif int(claim.get('attempts') or 1) >= max_attempts:
+                cur.execute(
+                    "UPDATE hx_qidian_messages SET status='failed', lease_id=NULL, last_error=?, updated_at=? WHERE message_id=?",
+                    (error[:250], now_s, mid),
+                )
+            else:
+                delay_ms = min(60000, retry_base_ms * (2 ** max(0, int(claim.get('attempts') or 1) - 1)))
+                cur.execute(
+                    "UPDATE hx_qidian_messages SET status='queued', lease_id=NULL, last_error=?, available_at_ms=?, updated_at=? "
+                    "WHERE message_id=?",
+                    (error[:250], now_ms + delay_ms, now_s, mid),
+                )
+                return
+
+            cur.execute(
+                "SELECT COUNT(*) AS rem FROM hx_qidian_messages WHERE source_id=? AND batch_id=? AND status='queued'",
+                (src, bid),
+            )
+            rem = int((cur.fetchone() or {}).get('rem') or 0)
+            if rem == 0:
+                cur.execute(
+                    "SELECT COUNT(*) AS fail_cnt FROM hx_qidian_messages WHERE source_id=? AND batch_id=? AND status='failed'",
+                    (src, bid),
+                )
+                fail_cnt = int((cur.fetchone() or {}).get('fail_cnt') or 0)
+                cur.execute(
+                    'UPDATE hx_qidian_batches SET status=?, last_error=?, updated_at=? WHERE source_id=? AND batch_id=?',
+                    ('partial_failed' if fail_cnt else 'processed', error[:250] if fail_cnt and error else None, now_s, src, bid),
+                )
+
+    def set_collector_source_domain(self, source_id: str, default_domain: str | None) -> dict:
+        now_s = utc_now_iso()
+        sql = self._driver.upsert_sql(
+            'hx_collector_sources',
+            ['source_id', 'default_domain', 'updated_at'],
+            ['source_id'],
+            ['default_domain', 'updated_at'],
+        )
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(sql, (source_id, default_domain, now_s))
+        return {'source_id': source_id, 'default_domain': default_domain, 'updated_at': now_s}
+
+    def get_collector_source_domain(self, source_id: str) -> str | None:
+        with self._driver.transaction(write=False) as cur:
+            cur.execute('SELECT default_domain FROM hx_collector_sources WHERE source_id=?', (source_id,))
+            row = cur.fetchone()
+            return (row or {}).get('default_domain') or None
+
+    def list_collector_sources(self) -> list[dict]:
+        with self._driver.transaction(write=False) as cur:
+            cur.execute('SELECT * FROM hx_collector_sources ORDER BY updated_at DESC')
+            rows = cur.fetchall()
+        return [
+            {
+                'source_id': r['source_id'],
+                'default_domain': r['default_domain'],
+                'account_id': r['account_id'],
+                'client_running': None if r['client_running'] is None else bool(r['client_running']),
+                'logged_in': None if r['logged_in'] is None else bool(r['logged_in']),
+                'online': None if r['online'] is None else bool(r['online']),
+                'capture_status': r['capture_status'],
+                'observed_at': r['observed_at'],
+                'status': _json_loads(r['status_json'], {}),
+                'updated_at': r['updated_at'],
+            }
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # 5. 下游事务级 Outbox 持久化、退避重试、会话队头保序与死信重推
+    # ------------------------------------------------------------------
+    def _format_outbox_row(self, r: dict) -> dict:
+        target = r['target_url'] or '(未配置外部URL，已生成标准报文记入数据库 Outbox 审计表)'
+        return {
+            'delivery_id': r['delivery_id'],
+            'route': r['route'],
+            'route_cn': r['route_cn'] or r['route'],
+            'domain': r['domain'],
+            'session_id': r['session_id'],
+            'session_epoch': r['session_epoch'] or '',
+            'turn_no': int(r['turn_no'] or 0),
+            'message_id': r['message_id'],
+            'target_url': target,
+            'status': r['status'],
+            'http_status': r['http_status'],
+            'attempts': int(r['attempts'] or 0),
+            'max_attempts': int(r['max_attempts'] or 8),
+            'error': r['last_error'],
+            'elapsed_ms': float(r['elapsed_ms'] or 0.0),
+            'pushed_at': r['pushed_at'],
+            'delivered_at': r['delivered_at'],
+            'payload': _json_loads(r['payload_json'], {}),
+            'ack': _json_loads(r['ack_json'], None),
+        }
+
+    def save_outbox_record(self, rec: dict, *, next_retry_at_ms: int = 0, max_attempts: int = 8) -> None:
+        now_s = utc_now_iso()
+        raw_url = rec.get('raw_target_url') if 'raw_target_url' in rec else rec.get('target_url') or ''
+        if raw_url.startswith('(未配置'):
+            raw_url = ''
+        delivered_at = now_s if rec.get('status') == 'delivered' else None
+        sql = self._driver.upsert_sql(
+            'hx_downstream_outbox',
+            [
+                'delivery_id', 'route', 'route_cn', 'domain', 'session_id', 'session_epoch',
+                'turn_no', 'message_id', 'target_url', 'payload_json', 'status', 'http_status',
+                'attempts', 'max_attempts', 'next_retry_at_ms', 'lease_id', 'last_error',
+                'ack_json', 'elapsed_ms', 'pushed_at', 'delivered_at', 'created_at', 'updated_at',
+            ],
+            ['delivery_id'],
+            [
+                'target_url', 'status', 'http_status', 'attempts', 'max_attempts',
+                'next_retry_at_ms', 'lease_id', 'last_error', 'ack_json',
+                'elapsed_ms', 'pushed_at', 'delivered_at', 'updated_at',
+            ],
+        )
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(
+                sql,
+                (
+                    rec['delivery_id'],
+                    rec['route'],
+                    rec.get('route_cn') or rec['route'],
+                    rec['domain'],
+                    rec['session_id'],
+                    rec.get('session_epoch') or '',
+                    int(rec.get('turn_no') or 0),
+                    rec['message_id'],
+                    raw_url,
+                    _json_dumps(rec['payload']),
+                    rec['status'],
+                    rec.get('http_status'),
+                    int(rec.get('attempts') or 0),
+                    int(max_attempts),
+                    int(next_retry_at_ms),
+                    None,
+                    (str(rec['error'])[:250] if rec.get('error') else None),
+                    _json_dumps(rec['ack']) if rec.get('ack') is not None else None,
+                    float(rec.get('elapsed_ms') or 0.0),
+                    rec.get('pushed_at') or now_s,
+                    delivered_at,
+                    now_s,
+                    now_s,
+                ),
+            )
+
+    def claim_due_outbox_delivery(
+        self,
+        *,
+        exclude_session_keys: tuple[str, ...] = (),
+        lease_ms: int = 30000,
+    ) -> dict | None:
+        """认领一条到期的待重试 Outbox 记录（status='retry_pending' 或 'pending'），同会话严格按 turn_no 队头串行投递。"""
+        now_ms = epoch_ms_now()
+        lock_sfx = self._driver.for_update_suffix()
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(
+                f"SELECT * FROM hx_downstream_outbox WHERE status IN ('pending', 'retry_pending') "
+                f"AND next_retry_at_ms<=? ORDER BY next_retry_at_ms ASC, turn_no ASC LIMIT 64{lock_sfx}",
+                (now_ms,),
+            )
+            candidates = cur.fetchall()
+            if not candidates:
+                return None
+            excluded = set(exclude_session_keys or ())
+            chosen = None
+            for cand in candidates:
+                skey = f"{cand['domain']}::{cand['session_id']}"
+                if skey in excluded:
+                    continue
+                cur.execute(
+                    "SELECT 1 FROM hx_downstream_outbox WHERE domain=? AND session_id=? "
+                    "AND status IN ('pending', 'retry_pending') AND delivery_id<>? AND turn_no<? LIMIT 1",
+                    (cand['domain'], cand['session_id'], cand['delivery_id'], cand['turn_no']),
+                )
+                if cur.fetchone() is not None:
+                    continue
+                chosen = cand
+                break
+            if chosen is None:
+                return None
+            lease = uuid.uuid4().hex
+            cur.execute(
+                'UPDATE hx_downstream_outbox SET lease_id=?, next_retry_at_ms=?, updated_at=? WHERE delivery_id=?',
+                (lease, now_ms + max(5000, int(lease_ms)), utc_now_iso(), chosen['delivery_id']),
+            )
+            out = self._format_outbox_row(chosen)
+            out['raw_target_url'] = chosen['target_url'] or ''
+            out['lease_id'] = lease
+            return out
+
+    def get_outbox_delivery(self, delivery_id: str) -> dict | None:
+        with self._driver.transaction(write=False) as cur:
+            cur.execute('SELECT * FROM hx_downstream_outbox WHERE delivery_id=?', (delivery_id,))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            out = self._format_outbox_row(row)
+            out['raw_target_url'] = row['target_url'] or ''
+            return out
+
+    def mark_outbox_for_manual_retry(self, delivery_id: str, *, override_url: str | None = None) -> dict | None:
+        now_s = utc_now_iso()
+        now_ms = epoch_ms_now()
+        with self._driver.transaction(write=True) as cur:
+            cur.execute('SELECT * FROM hx_downstream_outbox WHERE delivery_id=?', (delivery_id,))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            new_url = override_url if override_url is not None else (row['target_url'] or '')
+            cur.execute(
+                "UPDATE hx_downstream_outbox SET status='retry_pending', target_url=?, next_retry_at_ms=?, "
+                "lease_id=NULL, updated_at=? WHERE delivery_id=?",
+                (new_url, now_ms, now_s, delivery_id),
+            )
+            cur.execute('SELECT * FROM hx_downstream_outbox WHERE delivery_id=?', (delivery_id,))
+            updated = cur.fetchone()
+            out = self._format_outbox_row(updated)
+            out['raw_target_url'] = updated['target_url'] or ''
+            return out
+
+    def list_outbox_deliveries(
+        self,
+        *,
+        route: str | None = None,
+        session_id: str | None = None,
+        domain: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict]:
+        clauses: list[str] = []
+        args: list = []
+        if route:
+            clauses.append('route=?')
+            args.append(route)
+        if session_id:
+            clauses.append('session_id=?')
+            args.append(session_id)
+        if domain:
+            clauses.append('domain=?')
+            args.append(domain)
+        if status:
+            clauses.append('status=?')
+            args.append(status)
+        where_sql = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        lim = max(1, min(int(limit), 500))
+        off = max(0, int(offset))
+        with self._driver.transaction(write=False) as cur:
+            cur.execute(
+                f'SELECT * FROM hx_downstream_outbox{where_sql} ORDER BY updated_at DESC, turn_no DESC LIMIT ? OFFSET ?',
+                tuple([*args, lim, off]),
+            )
+            rows = cur.fetchall()
+        return [self._format_outbox_row(r) for r in rows]
+
+    def outbox_counts_snapshot(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        total = 0
+        with self._driver.transaction(write=False) as cur:
+            cur.execute('SELECT route, status, COUNT(*) AS cnt FROM hx_downstream_outbox GROUP BY route, status')
+            for r in cur.fetchall():
+                c = int(r['cnt'] or 0)
+                counts[f"{r['route']}:{r['status']}"] = c
+                total += c
+        counts['total'] = total
+        return counts
+
+    # ------------------------------------------------------------------
+    # 6. 数据库整体健康与统计快照 (GET /v1/db/stats)
+    # ------------------------------------------------------------------
+    def stats_snapshot(self) -> dict:
+        table_counts: dict[str, int] = {}
+        with self._driver.transaction(write=False) as cur:
+            for tbl in ALL_UNIFIED_TABLES:
+                cur.execute(f'SELECT COUNT(*) AS cnt FROM {tbl}')
+                table_counts[tbl] = int((cur.fetchone() or {}).get('cnt') or 0)
+            cur.execute("SELECT status, COUNT(*) AS cnt FROM hx_downstream_outbox GROUP BY status")
+            outbox_by_status = {r['status']: int(r['cnt'] or 0) for r in cur.fetchall()}
+            cur.execute("SELECT status, COUNT(*) AS cnt FROM hx_qidian_messages GROUP BY status")
+            qidian_queue = {r['status']: int(r['cnt'] or 0) for r in cur.fetchall()}
+        return {
+            'enabled': True,
+            'dialect': self.dialect,
+            'target': self.target_url,
+            'tables': table_counts,
+            'outbox_by_status': outbox_by_status,
+            'qidian_queue_by_status': qidian_queue,
+        }
+
+
+def build_relational_store_from_env(
+    *,
+    default_data_dir: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> UnifiedRelationalStore | None:
+    """根据环境变量创建统一数据库实例：
+    - `DB_BACKEND=none`   : 禁用数据库（纯内存兼容模式）
+    - `DB_BACKEND=memory` : SQLite 内存库
+    - `DB_BACKEND=mysql`  : MySQL 8 / OceanBase MySQL 模式
+    - `DB_BACKEND=sqlite` : SQLite 3 WAL 文件库
+    - `DB_BACKEND=auto`   : 若配置了 `MYSQL_HOST` 则启用 MySQL，否则自动启用 `<DATA_DIR>/huaxia_parse.sqlite3`
+    """
+    env = environ if environ is not None else os.environ
+    backend = (env.get('DB_BACKEND') or 'auto').strip().lower()
+    auto_init = (env.get('DB_AUTO_MIGRATE') or 'true').strip().lower() not in ('0', 'false', 'no')
+
+    if backend in ('none', 'off', 'disabled'):
+        return None
+    if backend == 'memory':
+        return UnifiedRelationalStore.from_sqlite(':memory:', auto_init=auto_init)
+    if backend == 'mysql' or (backend == 'auto' and (env.get('MYSQL_HOST') or '').strip()):
+        opts = parse_mysql_options_from_env(env)
+        pool_sz = max(2, int(env.get('MYSQL_POOL_SIZE') or '12'))
+        return UnifiedRelationalStore.from_mysql(opts, pool_size=pool_sz, auto_init=auto_init)
+    if backend in ('sqlite', 'auto'):
+        raw_sqlite = (env.get('SQLITE_DB_PATH') or env.get('MSG_RECEIVER_DB_PATH') or '').strip()
+        if raw_sqlite:
+            db_path = Path(raw_sqlite) if (raw_sqlite == ':memory:' or Path(raw_sqlite).is_absolute()) else (ROOT / raw_sqlite)
+        else:
+            base_dir = default_data_dir or (ROOT / 'outputs' / 'msg_receiver_runtime')
+            db_path = Path(base_dir) / 'huaxia_parse.sqlite3'
+        return UnifiedRelationalStore.from_sqlite(db_path, auto_init=auto_init)
+    raise ValueError(f'UNSUPPORTED_DB_BACKEND:{backend}')

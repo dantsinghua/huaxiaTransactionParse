@@ -374,11 +374,16 @@ def build_module_01_backend(bundle_root: Path, portable_py: Path) -> dict:
     d = mod_dir / pkg_name
     d.mkdir(parents=True, exist_ok=True)
 
-    huaxia_mods, _ = trace_ast_closure([ROOT / 'huaxia/msg_receiver_service.py'])
+    huaxia_mods, script_mods = trace_ast_closure([ROOT / 'huaxia/msg_receiver_service.py'])
     for rel in huaxia_mods:
         if Path(rel).name in {'msg_tester_web.py', 'tester_ui.html'}:
             raise RuntimeError('FRONTEND_MODULE_LEAKED_INTO_BACKEND_CLOSURE')
         copy_file(ROOT / rel, d / rel)
+    for s_rel in script_mods:
+        if (ROOT / s_rel).is_file():
+            copy_file(ROOT / s_rel, d / s_rel)
+        elif s_rel == 'scripts/__init__.py':
+            write_text_file(d / s_rel, '')
     copy_file(ROOT / 'huaxia/msg_receiver_service.py', d / 'huaxia/msg_receiver_service.py')
 
     for dsl_rel in ('dify/huaxia-spot-bond-context.yml', 'dify/huaxia-context.yml'):
@@ -388,6 +393,8 @@ def build_module_01_backend(bundle_root: Path, portable_py: Path) -> dict:
 
     copy_file(ROOT / 'msg_receiver.env.example', d / 'msg_receiver.env.example')
     copy_file(ROOT / 'deploy/intranet/runtime/entity_index.json', d / 'deploy/intranet/runtime/entity_index.json')
+    if (ROOT / 'deploy/intranet/runtime/schema.unified.mysql.sql').is_file():
+        copy_file(ROOT / 'deploy/intranet/runtime/schema.unified.mysql.sql', d / 'deploy/intranet/runtime/schema.unified.mysql.sql')
     if (ROOT / 'datasets/es_sync_samples').is_dir():
         copy_tree_clean(ROOT / 'datasets/es_sync_samples', d / 'datasets/es_sync_samples')
 

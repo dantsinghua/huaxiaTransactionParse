@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>华夏理财｜现券 & 资金语料实时解析工作台 · 前后端分离版</title>
+  <link rel="stylesheet" href="./css/aurora.css" />
+  <script src="./config.js"></script>
+</head>
+<body>
+  <div class="aurora-bg">
+    <div class="aurora-orb orb-1"></div>
+    <div class="aurora-orb orb-2"></div>
+  </div>
+
+  <!-- 顶部导航栏 -->
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-title">
+        <div class="brand-logo">华</div>
+        <span>华夏理财｜交易语料解析与接入工作台</span>
+      </div>
+      <div class="domain-switcher">
+        <button class="domain-btn active" id="tab-spot" onclick="window.hxApp.switchDomain('spot_bond')">现券解析 (Spot Bond)</button>
+        <button class="domain-btn" id="tab-money" onclick="window.hxApp.switchDomain('money_market')">资金解析 (Money Market)</button>
+        <button class="domain-btn" id="tab-es" onclick="window.hxApp.switchDomain('es_fuzzy')">ES主数据检索</button>
+        <button class="domain-btn" id="tab-db" onclick="window.hxApp.switchDomain('db_ops')">🗄️ 数据库台账 & 接入监控</button>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <div class="status-pill" id="status-pill" title="纯静态前端直连独立后端 msg_receiver /v1/* 接口">
+        <span class="pulse-dot"></span>
+        <span id="backend-status-text">后端连接检查中...</span>
+      </div>
+      <button class="ghost-btn" onclick="window.hxApp.openConnectionModal()">🔌 后端连接</button>
+      <button class="ghost-btn" onclick="window.hxApp.openConfigModal()">⚙️ 工作流配置</button>
+      <button class="ghost-btn" onclick="window.hxApp.openImportModal()">↑ 批量导入</button>
+      <a class="ghost-btn js-dl-xlsx" href="#" download="会话语料批量导入模板.xlsx">↓ Excel 模板</a>
+    </div>
+  </header>
+
+  <!-- ==================== 工作区 1：现券 & 资金双向角色实时解析 ==================== -->
+  <main class="workspace" id="chat-workspace">
+    <section class="chat-column glass-panel">
+      <div class="session-bar">
+        <div class="session-meta">
+          <label class="meta-chip">我方 <input type="text" id="our-party" value="我方交易员" oninput="window.hxApp.previewSessionId()" onchange="window.hxApp.commitPartyChange()" /></label>
+          <label class="meta-chip">对手 <input type="text" id="peer-party" value="平安信用债" oninput="window.hxApp.previewSessionId()" onchange="window.hxApp.commitPartyChange()" /></label>
+          <label class="meta-chip id-chip">ID <input type="text" id="session-id" value="我方交易员-平安信用债" onchange="window.hxApp.onManualSessionIdChange()" /></label>
+        </div>
+        <button class="btn-clear" id="btn-reset" onclick="window.hxApp.resetCurrentSession()">清空会话</button>
+      </div>
+
+      <div class="preset-strip" id="preset-strip"></div>
+
+      <div class="playback-bar" id="playback-bar">
+        <div class="playback-progress-wrap">
+          <div class="playback-track"><div class="playback-fill" id="playback-fill"></div></div>
+          <span id="playback-text" class="mono">正在逐条实时解析 0/0...</span>
+        </div>
+        <div class="playback-controls">
+          <select class="mini-ctrl-select" id="step-delay-select" onchange="window.hxApp.onStepDelayChange()">
+            <option value="1000">间隔 1.0s</option>
+            <option value="2000" selected>间隔 2.0s</option>
+            <option value="3000">间隔 3.0s</option>
+          </select>
+          <button class="mini-ctrl-btn" id="btn-pause-play" onclick="window.hxApp.togglePlaybackPause()">⏸ 暂停</button>
+          <button class="mini-ctrl-btn" onclick="window.hxApp.stopPlayback()">⏹ 停止</button>
+        </div>
+      </div>
+
+      <div class="chat-stream" id="chat-list"></div>
+
+      <div class="composer-dock">
+        <div class="composer-top">
+          <div class="role-toggle">
+            <button class="role-option active" id="radio-our" onclick="window.hxApp.selectComposerRole('sent')">
+              <span class="dot"></span>我方（发送方）
+            </button>
+            <button class="role-option" id="radio-peer" onclick="window.hxApp.selectComposerRole('received')">
+              <span class="dot"></span>对手方（接收方）
+            </button>
+          </div>
+          <div class="shortcut-hint">
+            <label><input type="checkbox" id="auto-flip-role" checked /> 发送后自动切换身份</label>
+            <span class="mono">Ctrl+Enter</span>
+          </div>
+        </div>
+
+        <textarea class="composer-textarea" id="msg-input"></textarea>
+
+        <div class="composer-footer">
+          <span class="telemetry-note" id="send-hint">已就绪 · 纯前端直连 /v1/* 并实时落库</span>
+          <div class="send-actions">
+            <button class="btn-quick-pair js-action-btn" id="btn-sim-round" onclick="window.hxApp.simulateQuickRound()">⚡ 模拟一轮收发</button>
+            <button class="btn-primary-send js-action-btn" id="btn-primary-send" onclick="window.hxApp.sendChatMessage()">
+              <span id="send-btn-label">以【我方】发送并解析</span>
+              <span>↵</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="inspector-column">
+      <div class="inspector-scroll" id="result-pane">
+        <!-- 现券看板 -->
+        <div id="spot-inspector-group" class="domain-inspector-group">
+          <div class="inspector-card glass-panel">
+            <div class="card-header">
+              <div class="card-title">
+                <span class="spark"></span>
+                <span>当前现券消息结构化解析结果</span>
+                <span class="turn-sub" id="spot-turn-indicator"></span>
+              </div>
+              <span class="status-badge" id="deal-status-badge">未成交 / 等待输入</span>
+            </div>
+            <div class="meta-grid">
+              <div class="meta-box">
+                <div class="meta-box-label">询价 / 报价 ID</div>
+                <div class="meta-box-value mono" id="res-inquiry-id">—</div>
+              </div>
+              <div class="meta-box">
+                <div class="meta-box-label">当前意图</div>
+                <div class="meta-box-value"><span class="intent-tag" id="res-intent-cn">等待输入</span></div>
+              </div>
+              <div class="meta-box">
+                <div class="meta-box-label">现券简称（及标准券码）</div>
+                <div class="meta-box-value" id="res-bond-name">—</div>
+              </div>
+              <div class="meta-box">
+                <div class="meta-box-label">我方交易方向</div>
+                <div class="meta-box-value" id="res-our-dir">—</div>
+              </div>
+            </div>
+            <div class="quote-book">
+              <div class="quote-side bid" id="box-bid">
+                <div class="quote-side-header"><span>买盘 BID / Bid Vol</span><span id="flag-bid"></span></div>
+                <div class="quote-price" id="res-bid-price">—</div>
+                <div class="quote-vol" id="res-bid-vol">量 (Bid Vol)：—</div>
+              </div>
+              <div class="quote-side ofr" id="box-ofr">
+                <div class="quote-side-header"><span>卖盘 OFR / Ofr Vol</span><span id="flag-ofr"></span></div>
+                <div class="quote-price" id="res-ofr-price">—</div>
+                <div class="quote-vol" id="res-ofr-vol">量 (Ofr Vol)：—</div>
+              </div>
+            </div>
+            <div class="hl-banner" id="res-hl-banner" style="display:none;"></div>
+            <div style="margin-top:8px;font-size:11.5px;color:var(--text-secondary);" id="res-attr-reason"></div>
+          </div>
+
+          <div class="inspector-card glass-panel deal-glass-card" id="deal-detail-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title"><span class="spark"></span><span style="color:#6EE7B7;">✅ 成交要素识别结果（含成交五要素）</span></div>
+              <span class="mono" style="font-size:11.5px;color:#A7F3D0;" id="deal-stage-label"></span>
+            </div>
+            <div style="font-size:13px;font-weight:600;color:#ECFDF5;margin-bottom:4px;" id="deal-headline"></div>
+            <div class="five-grid">
+              <div class="five-box"><div class="meta-box-label">1. 剩余期限</div><div class="meta-box-value" id="deal-tenor">—</div></div>
+              <div class="five-box"><div class="meta-box-label">2. 是否行权</div><div class="meta-box-value" id="deal-exercise">—</div></div>
+              <div class="five-box"><div class="meta-box-label">3. 我方交易方向</div><div class="meta-box-value" id="deal-dir">—</div></div>
+              <div class="five-box"><div class="meta-box-label">4. 对手方</div><div class="meta-box-value" id="deal-cp">—</div></div>
+              <div class="five-box"><div class="meta-box-label">5. 清算时间</div><div class="meta-box-value" id="deal-clearing">—</div></div>
+            </div>
+          </div>
+
+          <div class="inspector-card glass-panel" id="shorthand-amend-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;"><div class="card-title"><span class="spark"></span><span>非标数字还原与要素变更追踪</span></div></div>
+            <div class="amend-list" id="shorthand-amend-body"></div>
+          </div>
+
+          <div class="inspector-card glass-panel" id="batch-quotes-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title"><span class="spark"></span><span>批量 / 格式化现券报价识别明细</span></div>
+              <span style="font-size:11.5px;color:var(--text-secondary);" id="batch-quotes-count"></span>
+            </div>
+            <div class="table-scroll">
+              <table class="glass-tbl">
+                <thead><tr><th>#</th><th>报价ID</th><th>代码.市场</th><th>简称</th><th>期限</th><th>Bid / 量</th><th>Ofr / 量</th><th>中债估值</th><th>评级</th></tr></thead>
+                <tbody id="batch-quotes-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="inspector-card glass-panel" id="spot-es-entities-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title"><span class="spark"></span><span>ES 主数据实体自动识别</span></div>
+              <span class="mono" style="font-size:11px;color:#93C5FD;" id="spot-es-entities-meta"></span>
+            </div>
+            <div class="table-scroll">
+              <table class="glass-tbl">
+                <thead><tr><th>业务槽位</th><th>识别类别</th><th>命中字段</th><th>标准全称</th><th>简称</th><th>代码</th></tr></thead>
+                <tbody id="spot-es-entities-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="inspector-card glass-panel stream-card" id="spot-downstream-card">
+            <div class="card-header" style="margin-bottom:10px;">
+              <div class="card-title"><span class="spark"></span><span>现券三路下游 Outbox 事务投递流水 (`/v1/deliveries`)</span></div>
+              <div style="display:flex;gap:6px;">
+                <button class="ghost-btn" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.refreshDeliveries(true)">刷新 Outbox</button>
+                <button class="ghost-btn" id="btn-copy-spot-json" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.copyPreJson('delivery-json', 'btn-copy-spot-json')">复制 JSON</button>
+              </div>
+            </div>
+            <div class="route-tabs">
+              <button class="route-tab active" id="rp-current" onclick="window.hxApp.selectDeliveryTab('current')">本条触发 <span class="count" id="cnt-current">0</span></button>
+              <button class="route-tab" id="rp-inquiry" onclick="window.hxApp.selectDeliveryTab('inquiry')">① 询价接口 <span class="count" id="cnt-inquiry">0</span></button>
+              <button class="route-tab" id="rp-deal" onclick="window.hxApp.selectDeliveryTab('deal')">② 成交接口 <span class="count" id="cnt-deal">0</span></button>
+              <button class="route-tab" id="rp-batch_quote" onclick="window.hxApp.selectDeliveryTab('batch_quote')">③ 批量报价接口 <span class="count" id="cnt-batch_quote">0</span></button>
+            </div>
+            <div class="stream-subbar">
+              <span id="delivery-summary">暂无推送记录</span>
+              <span class="mono" style="color:#6EE7B7;" id="spot-engine-tag">Dify 1.18 Ready</span>
+            </div>
+            <pre class="json-viewer" id="delivery-json">{}</pre>
+          </div>
+        </div>
+
+        <!-- 资金看板 -->
+        <div id="money-inspector-group" class="domain-inspector-group" style="display:none;">
+          <div class="inspector-card glass-panel">
+            <div class="card-header">
+              <div class="card-title"><span class="spark"></span><span>当前资金消息结构化解析结果</span><span class="turn-sub" id="mm-turn-indicator"></span></div>
+              <span class="status-badge" id="mm-status-badge">等待输入</span>
+            </div>
+            <div class="meta-grid">
+              <div class="meta-box"><div class="meta-box-label">询价 / 行情单号</div><div class="meta-box-value mono" id="mm-inquiry-id">—</div></div>
+              <div class="meta-box"><div class="meta-box-label">当前意图</div><div class="meta-box-value"><span class="intent-tag money-tag" id="mm-intent-cn">等待输入</span></div></div>
+              <div class="meta-box"><div class="meta-box-label">华夏回购方向</div><div class="meta-box-value" id="mm-repo-dir">—</div></div>
+              <div class="meta-box"><div class="meta-box-label">本方产品户 / 对手产品户</div><div class="meta-box-value" id="mm-accounts">—</div></div>
+            </div>
+            <div class="mm-metrics-grid">
+              <div class="mm-metric-box"><div class="meta-box-label" style="color:#6EE7B7;">回购期限 (Tenor)</div><div class="mm-metric-val" id="mm-tenor">—</div><div class="mm-metric-sub" id="mm-tenor-sub">标准期限归一</div></div>
+              <div class="mm-metric-box rate-box"><div class="meta-box-label" style="color:#93C5FD;">年化利率 (Rate)</div><div class="mm-metric-val" id="mm-rate">—</div><div class="mm-metric-sub" id="mm-rate-sub">协商/匹配利率</div></div>
+              <div class="mm-metric-box amt-box"><div class="meta-box-label" style="color:#C7D2FE;">交易金额 (Amount)</div><div class="mm-metric-val" id="mm-amount">—</div><div class="mm-metric-sub" id="mm-amount-sub">折算标准万元</div></div>
+            </div>
+            <div class="meta-grid" style="margin-top:11px;margin-bottom:0;">
+              <div class="meta-box"><div class="meta-box-label">质押券种与评级条件</div><div class="meta-box-value" id="mm-collateral-req">—</div></div>
+              <div class="meta-box"><div class="meta-box-label">待补要素 / 澄清状态</div><div class="meta-box-value" id="mm-missing-hint">—</div></div>
+            </div>
+            <div id="mm-inquiries-wrap" style="display:none;margin-top:12px;">
+              <div style="font-size:12px;font-weight:600;color:#93C5FD;margin-bottom:6px;">📋 当前会话并行资金询价单列表</div>
+              <div class="table-scroll">
+                <table class="glass-tbl">
+                  <thead><tr><th>笔序</th><th>单号</th><th>方向</th><th>期限</th><th>利率</th><th>金额(万)</th><th>账户</th><th>状态</th></tr></thead>
+                  <tbody id="mm-inquiries-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="inspector-card glass-panel" id="mm-amend-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;"><div class="card-title"><span class="spark"></span><span>资金要素修改与版本演进追踪</span></div></div>
+            <div class="amend-list" id="mm-amend-body"></div>
+          </div>
+
+          <div class="inspector-card glass-panel" id="mm-collateral-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title"><span class="spark"></span><span>验券 / 对券与质押债券清单识别</span></div>
+              <span style="font-size:11.5px;color:var(--text-secondary);" id="mm-collateral-count"></span>
+            </div>
+            <div class="table-scroll">
+              <table class="glass-tbl">
+                <thead><tr><th>类型</th><th>债券代码</th><th>债券简称</th><th>准入结论</th><th>质押折扣率</th><th>备注</th></tr></thead>
+                <tbody id="mm-collateral-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="inspector-card glass-panel" id="mm-es-entities-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title"><span class="spark"></span><span>ES 主数据实体自动识别</span></div>
+              <span class="mono" style="font-size:11px;color:#6EE7B7;" id="mm-es-entities-meta"></span>
+            </div>
+            <div class="table-scroll">
+              <table class="glass-tbl">
+                <thead><tr><th>业务角色</th><th>识别类别</th><th>命中字段</th><th>标准全称</th><th>简称</th><th>代码</th></tr></thead>
+                <tbody id="mm-es-entities-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="inspector-card glass-panel" id="mm-quotes-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title"><span class="spark"></span><span>资金回购市场行情池</span></div>
+              <span style="font-size:11.5px;color:var(--text-secondary);" id="mm-quotes-count"></span>
+            </div>
+            <div class="table-scroll">
+              <table class="glass-tbl">
+                <thead><tr><th>#</th><th>行情ID</th><th>本方承接方向</th><th>期限</th><th>利率(%)</th><th>金额 / 起点</th><th>条件</th></tr></thead>
+                <tbody id="mm-quotes-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="inspector-card glass-panel stream-card">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title"><span class="spark"></span><span>本轮资金工作流实时解析输出 JSON</span></div>
+              <button class="ghost-btn" id="btn-copy-mm-json" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.copyPreJson('mm-raw-json', 'btn-copy-mm-json')">复制 JSON</button>
+            </div>
+            <div class="stream-subbar">
+              <span>实时执行资金上下文工作流并落库</span>
+              <span class="mono" style="color:#6EE7B7;" id="mm-engine-tag">Dify 1.18 Ready</span>
+            </div>
+            <pre class="json-viewer" id="mm-raw-json">{}</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== 工作区 2：ES 四类主数据同步与模糊检索 ==================== -->
+  <main class="workspace" id="es-workspace" style="display:none;">
+    <section class="chat-column glass-panel">
+      <div class="session-bar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:13px;color:#F8FAFC;">ES 四类文件同步与索引库</strong>
+          <span class="mini-badge mono" id="es-driver-badge">es-local-index</span>
+          <span class="mono" style="font-size:11px;color:var(--text-secondary);" id="es-index-label">huaxia_entity_master</span>
+          <span class="mini-badge mono" id="es-schedule-badge">抓取: 手动</span>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button class="ghost-btn" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.toggleEsConfigPanel()">⚙️ 同步与ES配置</button>
+          <button class="ghost-btn" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.syncFromConfiguredDir()">↻ 立即抓取目录</button>
+        </div>
+      </div>
+
+      <div class="es-cfg-collapse" id="es-cfg-panel">
+        <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:8px;">
+          <div class="wf-field"><span>同步文件目录 (ES_SYNC_DIR)</span><input type="text" id="es-cfg-dir" class="dark-input mono" /></div>
+          <div class="wf-field"><span>文件抓取时间 (ES_SYNC_SCHEDULE)</span><input type="text" id="es-cfg-schedule" class="dark-input mono" /></div>
+        </div>
+        <div style="display:grid;grid-template-columns:1.1fr 0.9fr 0.9fr;gap:8px;">
+          <div class="wf-field"><span>ES 集群地址 (ES_BASE_URL)</span><input type="text" id="es-cfg-url" class="dark-input mono" /></div>
+          <div class="wf-field"><span>ES 索引名称 (ES_INDEX)</span><input type="text" id="es-cfg-index" class="dark-input mono" value="huaxia_entity_master" /></div>
+          <div class="wf-field"><span>ES 鉴权密钥 (ES_API_KEY)</span><input type="password" id="es-cfg-key" class="dark-input mono" /></div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <label style="font-size:11.5px;color:var(--text-secondary);cursor:pointer;">
+            <input type="checkbox" id="es-cfg-require-ok" /> 仅抓取含同名 <code>.ok</code> 就绪标志的文件
+          </label>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span id="es-cfg-msg" class="mono" style="font-size:11px;color:#6EE7B7;"></span>
+            <button class="btn-primary-send" style="padding:6px 13px;font-size:12px;" onclick="window.hxApp.saveEsConnectionConfig()">保存配置</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="es-sync-grid">
+        <div class="es-file-card selected" id="es-card-bond" onclick="window.hxApp.previewEsCatalogType('bond')">
+          <div class="es-file-top"><span class="ent-badge bond">债券 (bond)</span><span class="es-file-count" id="es-cnt-bond">0</span></div>
+          <div class="es-file-pattern">hx_yingmi_bond_es_sync_${yyyymmdd}.txt</div>
+          <div class="es-file-fields">字段：<code>债券全称,债券简称,代码,市场</code></div>
+          <div class="es-file-foot"><span id="es-meta-bond">未同步</span><a id="es-dl-bond" href="#" download onclick="event.stopPropagation()">↓ 示例txt</a></div>
+        </div>
+        <div class="es-file-card" id="es-card-institution" onclick="window.hxApp.previewEsCatalogType('institution')">
+          <div class="es-file-top"><span class="ent-badge institution">机构 (institution)</span><span class="es-file-count" id="es-cnt-institution">0</span></div>
+          <div class="es-file-pattern">hx_yingmi_org_es_sync_${yyyymmdd}.txt</div>
+          <div class="es-file-fields">字段：<code>机构全称,机构简称,机构代码</code></div>
+          <div class="es-file-foot"><span id="es-meta-institution">未同步</span><a id="es-dl-org" href="#" download onclick="event.stopPropagation()">↓ 示例txt</a></div>
+        </div>
+        <div class="es-file-card" id="es-card-plan" onclick="window.hxApp.previewEsCatalogType('plan')">
+          <div class="es-file-top"><span class="ent-badge plan">资管计划 (plan)</span><span class="es-file-count" id="es-cnt-plan">0</span></div>
+          <div class="es-file-pattern">hx_yingmi_plan_es_sync_${yyyymmdd}.txt</div>
+          <div class="es-file-fields">字段：<code>资管计划全称,资管计划简称,资管计划代码</code></div>
+          <div class="es-file-foot"><span id="es-meta-plan">未同步</span><a id="es-dl-plan" href="#" download onclick="event.stopPropagation()">↓ 示例txt</a></div>
+        </div>
+        <div class="es-file-card" id="es-card-product" onclick="window.hxApp.previewEsCatalogType('product')">
+          <div class="es-file-top"><span class="ent-badge product">产品 (product)</span><span class="es-file-count" id="es-cnt-product">0</span></div>
+          <div class="es-file-pattern">hx_yingmi_prod_es_sync_${yyyymmdd}.txt</div>
+          <div class="es-file-fields">字段：<code>产品全称,产品简称,产品代码</code></div>
+          <div class="es-file-foot"><span id="es-meta-product">未同步</span><a id="es-dl-prod" href="#" download onclick="event.stopPropagation()">↓ 示例txt</a></div>
+        </div>
+      </div>
+
+      <div class="es-upload-bar">
+        <input type="file" id="es-sync-files-input" multiple accept=".txt,.ok,.zip,.csv" class="dark-input" style="flex:1;padding:5px 8px;font-size:11.5px;" />
+        <button class="ghost-btn" onclick="window.hxApp.uploadEsSyncFiles()" style="font-size:12px;">↑ 上传 txt / zip 同步至 ES</button>
+      </div>
+      <div id="es-sync-toast" class="mono" style="padding:0 16px 4px;font-size:11px;color:#6EE7B7;min-height:16px;"></div>
+
+      <div class="preset-strip">
+        <span class="preset-label">测试示例：</span>
+        <button class="preset-pill" onclick="window.hxApp.runEsPreset(0)">① 四类混合自动识别</button>
+        <button class="preset-pill" onclick="window.hxApp.runEsPreset(1)">② 资金产品+资管+无后缀券码</button>
+        <button class="preset-pill" onclick="window.hxApp.runEsPreset(2)">③ OCR错别字容错匹配</button>
+      </div>
+
+      <div style="flex:1;min-height:10px;"></div>
+
+      <div class="composer-dock">
+        <div class="composer-top">
+          <div class="es-type-bar" id="es-type-filter-bar">
+            <button class="es-filter-chip active" data-etype="ALL" onclick="window.hxApp.toggleEsTypeFilter('ALL')">全部自动识别 (4类)</button>
+            <button class="es-filter-chip" data-etype="institution" onclick="window.hxApp.toggleEsTypeFilter('institution')">机构</button>
+            <button class="es-filter-chip" data-etype="bond" onclick="window.hxApp.toggleEsTypeFilter('bond')">债券</button>
+            <button class="es-filter-chip" data-etype="plan" onclick="window.hxApp.toggleEsTypeFilter('plan')">资管计划</button>
+            <button class="es-filter-chip" data-etype="product" onclick="window.hxApp.toggleEsTypeFilter('product')">产品</button>
+          </div>
+          <div class="shortcut-hint"><span class="mono">Ctrl+Enter</span></div>
+        </div>
+        <textarea class="composer-textarea" id="es-query-input" style="height:82px;">请问中信证券的华泰鸿利3号用华夏纯债30天A买110066.IB能做2000万吗</textarea>
+        <div class="composer-footer">
+          <span class="telemetry-note">POST /v1/entities/fuzzy-match · 纯后端直连检索</span>
+          <div class="send-actions">
+            <button class="btn-quick-pair" onclick="document.getElementById('es-query-input').value=''">清空</button>
+            <button class="btn-primary-send" id="btn-es-run" onclick="window.hxApp.runEsFuzzyQuery()"><span>🔍 执行分词与模糊匹配</span><span>↵</span></button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="inspector-column">
+      <div class="inspector-scroll">
+        <div class="inspector-card glass-panel">
+          <div class="card-header">
+            <div class="card-title"><span class="spark"></span><span>分词定位高亮预览</span></div>
+            <span class="status-badge done mono" id="es-latency-badge">等待检索</span>
+          </div>
+          <div class="es-hl-box" id="es-highlighted-text">点击左侧「执行分词与模糊匹配」查看染色结果...</div>
+        </div>
+        <div class="inspector-card glass-panel">
+          <div class="card-header" style="margin-bottom:8px;">
+            <div class="card-title"><span class="spark"></span><span>分词模糊匹配明细</span></div>
+            <span style="font-size:11.5px;color:var(--text-secondary);" id="es-matches-summary">0 条命中</span>
+          </div>
+          <div class="table-scroll" style="max-height:360px;">
+            <table class="glass-tbl">
+              <thead><tr><th>词片</th><th>类别</th><th>命中字段</th><th>全称</th><th>简称</th><th>代码</th><th>得分</th></tr></thead>
+              <tbody id="es-matches-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="inspector-card glass-panel stream-card">
+          <div class="card-header" style="margin-bottom:8px;">
+            <div class="route-tabs" style="margin-bottom:0;">
+              <button class="route-tab active" id="es-tab-json" onclick="window.hxApp.switchEsBottomTab('json')">接口响应 JSON</button>
+              <button class="route-tab" id="es-tab-catalog" onclick="window.hxApp.switchEsBottomTab('catalog')">库内主数据预览 (<span id="es-preview-type-lbl">债券</span>)</button>
+            </div>
+            <button class="ghost-btn" id="btn-copy-es-json" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.copyPreJson('es-raw-json', 'btn-copy-es-json')">复制 JSON</button>
+          </div>
+          <pre class="json-viewer" id="es-raw-json">{}</pre>
+          <div class="table-scroll" id="es-catalog-preview-wrap" style="display:none;max-height:240px;">
+            <table class="glass-tbl">
+              <thead><tr><th>类别</th><th>标准全称</th><th>标准简称</th><th>标准代码</th><th>同步来源</th></tr></thead>
+              <tbody id="es-catalog-preview-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== 工作区 3：统一数据库持久化台账 & 上下游接入监控 ==================== -->
+  <main class="workspace" id="db-workspace" style="display:none;">
+    <!-- 左栏：数据库存储状态 + 上下游接入路由配置 -->
+    <section class="chat-column glass-panel" style="overflow-y:auto;">
+      <div class="session-bar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:13px;color:#F8FAFC;">统一关系型数据库状态</strong>
+          <span class="mini-badge deal mono" id="db-driver-badge">检查中</span>
+          <span class="mono" style="font-size:11px;color:var(--text-secondary);" id="db-target-label"></span>
+        </div>
+        <button class="ghost-btn" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.refreshDbOpsWorkspace()">↻ 刷新全量台账</button>
+      </div>
+
+      <div class="db-kpi-grid">
+        <div class="db-kpi-card"><div class="db-kpi-label">会话总数 (hx_sessions)</div><div class="db-kpi-val" id="kpi-sessions">0</div></div>
+        <div class="db-kpi-card"><div class="db-kpi-label">解析消息数 (hx_messages)</div><div class="db-kpi-val" id="kpi-messages">0</div></div>
+        <div class="db-kpi-card"><div class="db-kpi-label">询价/成交单 (hx_inquiries)</div><div class="db-kpi-val" id="kpi-inquiries">0</div></div>
+        <div class="db-kpi-card"><div class="db-kpi-label">版本修订数 (hx_revisions)</div><div class="db-kpi-val" id="kpi-revisions">0</div></div>
+        <div class="db-kpi-card"><div class="db-kpi-label">企点幂等批次 (hx_batches)</div><div class="db-kpi-val" id="kpi-batches">0</div></div>
+        <div class="db-kpi-card"><div class="db-kpi-label">下游 Outbox 总数</div><div class="db-kpi-val" id="kpi-outbox">0</div></div>
+      </div>
+
+      <div style="padding:10px 15px;border-top:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:8px;">
+        <strong style="font-size:12.5px;color:#93C5FD;">📡 下游业务系统接入端点配置 (`/v1/downstream/config`，持久化入库)</strong>
+        <div class="wf-field"><span>① 现券实时询价接口 (DOWNSTREAM_INQUIRY_URL)</span><input type="text" id="ds-cfg-inquiry" class="dark-input mono" placeholder="https://oms.bank.internal/v1/spot/inquiry" /></div>
+        <div class="wf-field"><span>② 现券成交要素接口 (DOWNSTREAM_DEAL_URL)</span><input type="text" id="ds-cfg-deal" class="dark-input mono" placeholder="https://oms.bank.internal/v1/spot/deal" /></div>
+        <div class="wf-field"><span>③ 现券批量报价接口 (DOWNSTREAM_BATCH_QUOTE_URL)</span><input type="text" id="ds-cfg-bq" class="dark-input mono" placeholder="https://oms.bank.internal/v1/spot/batch-quote" /></div>
+        <div class="wf-field"><span>④ 资金结构化结果接口 (DOWNSTREAM_MONEY_URL，留空不外推)</span><input type="text" id="ds-cfg-money" class="dark-input mono" placeholder="https://oms.bank.internal/v1/money/results" /></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span id="ds-save-msg" class="mono" style="font-size:11px;color:#6EE7B7;"></span>
+          <button class="btn-primary-send" style="padding:6px 13px;font-size:12px;" onclick="window.hxApp.saveDownstreamEndpoints()">保存下游接入配置</button>
+        </div>
+      </div>
+
+      <div style="padding:12px 15px;border-top:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:8px;">
+        <strong style="font-size:12.5px;color:#6EE7B7;">📥 上游企点/QTrade 采集接入模式与席位自动业务域路由</strong>
+        <div id="qidian-sources-summary" class="mono" style="font-size:11px;color:var(--text-secondary);"></div>
+        <div style="display:grid;grid-template-columns:0.8fr 1.2fr;gap:8px;">
+          <div class="wf-field">
+            <span>批次接入模式 (QIDIAN_INGEST_MODE)</span>
+            <select id="qidian-ingest-mode-sel" class="dark-select">
+              <option value="sync">sync (同步解析完返回 200)</option>
+              <option value="async">async (毫秒级落库排队立即返回 200)</option>
+            </select>
+          </div>
+          <div class="wf-field">
+            <span>采集席位 -> 业务域映射 JSON (`source_domains`)</span>
+            <input type="text" id="qidian-routing-json" class="dark-input mono" placeholder='{"seat-spot-01":"spot_bond","seat-mm-01":"money_market"}' />
+          </div>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span id="qidian-save-msg" class="mono" style="font-size:11px;color:#6EE7B7;"></span>
+          <button class="btn-primary-send" style="padding:6px 13px;font-size:12px;" onclick="window.hxApp.saveCollectorRouting()">保存上游路由策略</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右栏：结构化询价/成交单检索 + Outbox 死信一键重推 + 明细审计 -->
+    <section class="inspector-column">
+      <div class="inspector-scroll">
+        <div class="inspector-card glass-panel">
+          <div class="card-header" style="margin-bottom:8px;">
+            <div class="card-title"><span class="spark"></span><span>数据库结构化询价单 / 成交单台账 (`GET /v1/inquiries`，点击行查看修订轨迹)</span></div>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <select id="db-filter-domain" class="mini-ctrl-select" onchange="window.hxApp.loadPersistedInquiriesTable()">
+                <option value="">全部业务域</option>
+                <option value="spot_bond">现券 (spot_bond)</option>
+                <option value="money_market">资金 (money_market)</option>
+              </select>
+              <select id="db-filter-deal" class="mini-ctrl-select" onchange="window.hxApp.loadPersistedInquiriesTable()">
+                <option value="">全部状态</option>
+                <option value="1">已成交/要素齐备</option>
+                <option value="0">询价议价中</option>
+              </select>
+              <input type="text" id="db-filter-bond" class="dark-input mono" style="width:110px;padding:4px 7px;font-size:11.5px;" placeholder="券码过滤" onchange="window.hxApp.loadPersistedInquiriesTable()" />
+            </div>
+          </div>
+          <div class="table-scroll" style="max-height:210px;">
+            <table class="glass-tbl">
+              <thead><tr><th>域</th><th>单号 / 版本</th><th>标的 / 期限</th><th>方向</th><th>价格 / 量</th><th>状态</th><th>所属会话</th></tr></thead>
+              <tbody id="db-inquiries-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="inspector-card glass-panel">
+          <div class="card-header" style="margin-bottom:8px;">
+            <div class="card-title"><span class="spark"></span><span>事务级 Outbox 投递与死信重推控制台 (`hx_downstream_outbox`)</span></div>
+            <div style="display:flex;gap:6px;">
+              <select id="outbox-filter-route" class="mini-ctrl-select" onchange="window.hxApp.loadOutboxTable()">
+                <option value="">全部路由</option>
+                <option value="inquiry">现券-询价</option>
+                <option value="deal">现券-成交</option>
+                <option value="batch_quote">现券-批量报价</option>
+                <option value="money_result">资金-结果</option>
+              </select>
+              <select id="outbox-filter-status" class="mini-ctrl-select" onchange="window.hxApp.loadOutboxTable()">
+                <option value="">全部状态</option>
+                <option value="delivered">delivered (已送达)</option>
+                <option value="retry_pending">retry_pending (退避重试中)</option>
+                <option value="dead_letter">dead_letter (死信待补偿)</option>
+                <option value="recorded_dry_run">recorded_dry_run (未绑URL)</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-scroll" style="max-height:210px;">
+            <table class="glass-tbl">
+              <thead><tr><th>Delivery ID</th><th>路由</th><th>状态</th><th>尝试次数</th><th>会话</th><th>操作</th></tr></thead>
+              <tbody id="db-outbox-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="inspector-card glass-panel stream-card">
+          <div class="card-header" style="margin-bottom:8px;">
+            <div class="card-title"><span class="spark"></span><span id="db-detail-title">修订审计轨迹 / Outbox 报文详情预览</span></div>
+            <button class="ghost-btn" id="btn-copy-db-json" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.copyPreJson('db-detail-json', 'btn-copy-db-json')">复制 JSON</button>
+          </div>
+          <pre class="json-viewer" id="db-detail-json">{}</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== 弹窗 1：批量导入 4 列测试语料 ==================== -->
+  <div class="modal-mask" id="import-modal" onclick="window.hxApp.onMaskClick(event, 'import-modal')">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3>↑ 批量导入同会话测试语料（直连 `/v1/imports/*`）</h3>
+        <button class="ghost-btn" onclick="window.hxApp.closeModal('import-modal')">✕ 关闭</button>
+      </div>
+      <p style="font-size:12px;color:var(--text-secondary);line-height:1.6;margin-bottom:12px;">
+        标准 4 列格式：<strong><code>消息角色</code>、<code>我方</code>、<code>对方</code>、<code>消息内容</code></strong>。导入后逐条发送至后端实时解析并落库。
+      </p>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
+        <input type="file" id="import-file" accept=".xlsx,.csv,.tsv,.txt" class="dark-input" style="width:auto;flex:1;" />
+        <button class="btn-primary-send" onclick="window.hxApp.uploadTemplateFile()">上传文件并逐条实时解析</button>
+        <a class="ghost-btn js-dl-xlsx" href="#" download="会话语料批量导入模板.xlsx">下载 .xlsx 模板</a>
+        <a class="ghost-btn js-dl-csv" href="#" download="会话语料批量导入模板.csv">下载 .csv 模板</a>
+      </div>
+      <textarea id="import-paste-text" class="dark-textarea"></textarea>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;flex-wrap:wrap;gap:10px;">
+        <label style="font-size:12px;color:var(--text-secondary);cursor:pointer;">
+          <input type="checkbox" id="import-reset-chk" checked /> 发送前先重置该会话上下文
+        </label>
+        <button class="btn-primary-send" onclick="window.hxApp.submitPastedBatch()">▶ 逐条发送并实时解析</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 弹窗 2：Dify 工作流配置 ==================== -->
+  <div class="modal-mask" id="config-modal" onclick="window.hxApp.onMaskClick(event, 'config-modal')">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3>⚙️ Dify 工作流与引擎热配置（直连 `/v1/workflows/config`）</h3>
+        <button class="ghost-btn" onclick="window.hxApp.closeModal('config-modal')">✕ 关闭</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:6px;">
+        <div class="wf-field">
+          <span>全局默认引擎策略 (ENGINE_MODE)</span>
+          <select id="cfg-global-mode" class="dark-select">
+            <option value="auto">auto（有 API Key 调远端 Dify，否则跑本地 DSL）</option>
+            <option value="dify">dify（强制远端 Dify HTTP API）</option>
+            <option value="dsl">dsl（强制本地 Dify YAML DSL）</option>
+          </select>
+        </div>
+        <div class="wf-field">
+          <span>演示逐条发送默认间隔 (ms)</span>
+          <input type="number" id="cfg-step-delay" class="dark-input" min="0" max="10000" step="100" value="2000" />
+        </div>
+      </div>
+      <div class="wf-grid">
+        <div class="wf-section">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:13px;color:#93C5FD;">📈 现券工作流 (spot_bond)</strong>
+            <span class="mini-badge mono" id="cfg-spot-driver">dify-dsl</span>
+          </div>
+          <div class="wf-field">
+            <span>场景模式</span>
+            <select id="cfg-spot-mode" class="dark-select">
+              <option value="auto">auto</option>
+              <option value="dify">dify (远端 HTTP)</option>
+              <option value="dsl">dsl (本地 YAML DSL)</option>
+            </select>
+          </div>
+          <div class="wf-field"><span>Dify API Base URL</span><input type="text" id="cfg-spot-url" class="dark-input mono" /></div>
+          <div class="wf-field">
+            <span>Dify App API Key</span>
+            <input type="password" id="cfg-spot-key" class="dark-input mono" placeholder="留空不修改；输入空格清空" />
+            <small class="mono" style="color:var(--text-muted);font-size:10.5px;" id="cfg-spot-key-hint"></small>
+          </div>
+          <div class="wf-field">
+            <span>本地 DSL 路径</span>
+            <input type="text" id="cfg-spot-dsl" class="dark-input mono" />
+            <small class="mono" style="color:#6EE7B7;font-size:10.5px;" id="cfg-spot-dsl-meta"></small>
+          </div>
+          <button class="ghost-btn" onclick="window.hxApp.probeWorkflow('spot_bond')">🔌 探测现券工作流连通性</button>
+        </div>
+
+        <div class="wf-section">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:13px;color:#6EE7B7;">🏦 资金工作流 (money_market)</strong>
+            <span class="mini-badge mono" id="cfg-money-driver">dify-dsl</span>
+          </div>
+          <div class="wf-field">
+            <span>场景模式</span>
+            <select id="cfg-money-mode" class="dark-select">
+              <option value="auto">auto</option>
+              <option value="dify">dify (远端 HTTP)</option>
+              <option value="dsl">dsl (本地 YAML DSL)</option>
+            </select>
+          </div>
+          <div class="wf-field"><span>Dify API Base URL</span><input type="text" id="cfg-money-url" class="dark-input mono" /></div>
+          <div class="wf-field">
+            <span>Dify App API Key</span>
+            <input type="password" id="cfg-money-key" class="dark-input mono" placeholder="留空不修改；输入空格清空" />
+            <small class="mono" style="color:var(--text-muted);font-size:10.5px;" id="cfg-money-key-hint"></small>
+          </div>
+          <div class="wf-field">
+            <span>本地 DSL 路径</span>
+            <input type="text" id="cfg-money-dsl" class="dark-input mono" />
+            <small class="mono" style="color:#6EE7B7;font-size:10.5px;" id="cfg-money-dsl-meta"></small>
+          </div>
+          <button class="ghost-btn" onclick="window.hxApp.probeWorkflow('money_market')">🔌 探测资金工作流连通性</button>
+        </div>
+      </div>
+      <div id="cfg-probe-output" class="mono" style="font-size:11.5px;color:#FCD34D;min-height:18px;"></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;">
+        <label style="font-size:12px;color:var(--text-secondary);cursor:pointer;">
+          <input type="checkbox" id="cfg-persist-env" checked /> 同步写回后端 <code>msg_receiver.env</code>
+        </label>
+        <button class="btn-primary-send" onclick="window.hxApp.saveWorkflowsConfig()">💾 应用并热更新配置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 弹窗 3：前后端分离直连地址与鉴权设置 ==================== -->
+  <div class="modal-mask" id="conn-modal" onclick="window.hxApp.onMaskClick(event, 'conn-modal')">
+    <div class="modal-box" style="width:min(560px, 92vw);">
+      <div class="modal-head">
+        <h3>🔌 前后端分离直连设置 (API Base URL & Bearer Token)</h3>
+        <button class="ghost-btn" onclick="window.hxApp.closeModal('conn-modal')">✕ 关闭</button>
+      </div>
+      <p style="font-size:12px;color:var(--text-secondary);line-height:1.6;">
+        本前端为纯静态工程，无需任何 Python BFF 中间层。Nginx 同源反代时可将后端地址留空（请求同源 <code>/v1/*</code>）；独立端口开发部署时填后端 <code>msg_receiver</code> 地址。
+      </p>
+      <div class="wf-field">
+        <span>后端 API 地址 (如 http://127.0.0.1:18181，Nginx 同源反代留空)</span>
+        <input type="text" id="conn-base-url" class="dark-input mono" placeholder="http://127.0.0.1:18181" />
+      </div>
+      <div class="wf-field">
+        <span>Bearer API Key (对应后端 MSG_RECEIVER_API_KEY，未开启鉴权可留空)</span>
+        <input type="password" id="conn-api-key" class="dark-input mono" placeholder="Bearer Token" />
+      </div>
+      <div id="conn-probe-msg" class="mono" style="font-size:11.5px;color:#6EE7B7;min-height:18px;"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+        <button class="btn-primary-send" onclick="window.hxApp.saveConnectionConfig()">保存并测试连接</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

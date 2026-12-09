@@ -9,6 +9,7 @@ __pycache__/
 venv/
 
 # Local run artifacts, evaluation outputs & offline delivery bundles
+.worktrees/
 artifacts/
 outputs/
 deliveries/
@@ -16,6 +17,10 @@ deliveries/
 1207离线包.zip
 *.tmp
 *.log
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
 
 # Local secrets & environment files
 .env

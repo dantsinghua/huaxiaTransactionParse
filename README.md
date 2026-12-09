@@ -4,7 +4,8 @@
 
 ## 目录结构
 
-- [`huaxia/`](huaxia/)：纯标准库核心识别引擎、防提示词注入门禁（`prompt_injection.py`）、字段与原文溯源守卫（`guard.py`、`source_evidence.py`）、实体消歧（`entity_resolution.py`、`master_data.py`）、上下文状态机与修改候选值（`context_engine.py`、`context_amendments.py`、`quote_conditions.py`、`context_collateral.py`）。
+- [`huaxia/`](huaxia/)：纯标准库核心识别引擎、防提示词注入门禁（`prompt_injection.py`）、字段与原文溯源守卫（`guard.py`、`source_evidence.py`）、实体消歧（`entity_resolution.py`、`master_data.py`）、上下文状态机与修改候选值（`context_engine.py`、`context_amendments.py`、`quote_conditions.py`、`context_collateral.py`），以及统一双引擎关系型持久化仓储（`persistence.py`：MySQL 8 InnoDB / SQLite 3 WAL）、上下游接入编排（`integrations.py`）与纯后端 REST 服务（`msg_receiver_service.py`）。
+- [`frontend/`](frontend/)：前后端彻底分离的纯静态模块化前端工程（零 Python BFF 状态耦合，支持 Nginx 静态托管与跨域直连 `/v1/*`，含现券解析、资金解析、ES 主数据检索及数据库台账/Outbox 重推监控工作区；配套 Nginx 配置见 [`deploy/nginx/huaxia-separated.conf`](deploy/nginx/huaxia-separated.conf)）。
 - [`schemas/`](schemas/) 与 [`prompts/`](prompts/)：字段契约 Schema 与提示词模板。
 - [`dify/`](dify/)：生产上下文工作流 `huaxia-context.yml` 及其源码哈希清单 `context-manifest.json`。
 - [`deploy/intranet/`](deploy/intranet/)：

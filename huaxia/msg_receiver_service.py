@@ -47,12 +47,35 @@ if str(ROOT) not in sys.path:
 
 from huaxia.context_client import DifyContextClient
 from huaxia.context_engine import _instant, _scope_date
+from huaxia.corpus_io import (
+    build_preset_catalog,
+    build_presets,
+    build_template_csv_bytes,
+    build_template_xlsx_bytes,
+    decode_uploaded_messages,
+    parse_four_column_text,
+    read_es_sample_bytes,
+)
 from huaxia.es_sync_fuzzy import (
     EsFuzzyService,
     NoRedirectHandler,
     _url_origin_tuple,
     validate_es_sync_dir,
     validate_outbound_http_url,
+)
+from huaxia.integrations import (
+    BackgroundIntegrationCoordinator,
+    SourceAuthRegistry,
+    sign_webhook_payload,
+    verify_webhook_signature,
+)
+from huaxia.persistence import (
+    BatchIdConflictError,
+    MessageIdConflictError,
+    StorageConflictError,
+    UnifiedRelationalStore,
+    build_relational_store_from_env,
+    epoch_ms_now,
 )
 from huaxia.session_dispatcher import SessionParallelDispatcher, build_session_pair_id
 from huaxia.spot_bond_context import SPOT_INTENT_LABELS_CN
@@ -2058,9 +2081,12 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
 
 
 class ThreeRouteDownstreamPusher:
-    """【现券专属】三路下游接口实时推送器（① 询价接口 / ② 成交接口 / ③ 批量报价接口）。
+    """【现券三路 + 可选资金出站】事务级 Outbox 下游推送器（支持持久化退避重试、HMAC 报文签名与死信手工重推）。
 
-    注意：此三路接口仅属于现券（spot_bond）业务场景；资金（money_market）不触发这三路接口推送。
+    业务域隔离契约：
+    - 现券（spot_bond）对应三路独立接口：① 询价接口 (`inquiry`) / ② 成交接口 (`deal`) / ③ 批量报价接口 (`batch_quote`)；
+    - 资金（money_market）严格不触发上述现券三路接口；仅当显式配置 `money_result_url` (`DOWNSTREAM_MONEY_URL`) 时，
+      才向独立的 `money_result` (`huaxia.results.v1`) 路由投递。
     """
 
     def __init__(
@@ -2069,9 +2095,15 @@ class ThreeRouteDownstreamPusher:
         inquiry_url: str | None = None,
         deal_url: str | None = None,
         batch_quote_url: str | None = None,
+        money_result_url: str | None = None,
         api_key: str | None = None,
+        signing_secret: str | None = None,
         timeout: int = 10,
+        max_attempts: int = 8,
+        retry_base_ms: int = 1500,
         ca_file: str | None = None,
+        db_store: UnifiedRelationalStore | None = None,
+        on_retry_queued=None,
         logger: logging.Logger | None = None,
     ) -> None:
         self.urls = {
@@ -2079,26 +2111,53 @@ class ThreeRouteDownstreamPusher:
             'deal': validate_outbound_http_url(deal_url, allow_empty=True) or None,
             'batch_quote': validate_outbound_http_url(batch_quote_url, allow_empty=True) or None,
         }
+        self.money_result_url = validate_outbound_http_url(money_result_url, allow_empty=True) or None
         self.api_key = (api_key or 'huaxia-downstream-token').strip()
+        self.signing_secret = (signing_secret or '').strip() or None
         self.timeout = int(timeout)
+        self.max_attempts = max(1, int(max_attempts))
+        self.retry_base_ms = max(100, int(retry_base_ms))
         self.ca_file = (ca_file or '').strip() or None
+        self.db_store = db_store
+        self.on_retry_queued = on_retry_queued
         self.logger = logger or logging.getLogger('huaxia.msg_receiver')
         self._local = threading.local()
         self._audit_lock = threading.Lock()
         self._audit_log: deque[dict] = deque(maxlen=1000)
         self._stats = Counter()
 
-    def update_endpoints(self, *, inquiry_url: str | None = None, deal_url: str | None = None, batch_quote_url: str | None = None) -> dict:
+    def _resolve_route_url(self, route: str) -> str | None:
+        if route == 'money_result':
+            return self.money_result_url
+        return self.urls.get(route)
+
+    def all_endpoints(self) -> dict[str, str | None]:
+        out = dict(self.urls)
+        if self.money_result_url is not None:
+            out['money_result'] = self.money_result_url
+        return out
+
+    def update_endpoints(
+        self,
+        *,
+        inquiry_url: str | None = None,
+        deal_url: str | None = None,
+        batch_quote_url: str | None = None,
+        money_result_url: str | None = None,
+    ) -> dict:
         val_inq = validate_outbound_http_url(inquiry_url, allow_empty=True) if inquiry_url is not None else None
         val_deal = validate_outbound_http_url(deal_url, allow_empty=True) if deal_url is not None else None
         val_bq = validate_outbound_http_url(batch_quote_url, allow_empty=True) if batch_quote_url is not None else None
+        val_mm = validate_outbound_http_url(money_result_url, allow_empty=True) if money_result_url is not None else None
         if inquiry_url is not None:
             self.urls['inquiry'] = val_inq or None
         if deal_url is not None:
             self.urls['deal'] = val_deal or None
         if batch_quote_url is not None:
             self.urls['batch_quote'] = val_bq or None
-        return dict(self.urls)
+        if money_result_url is not None:
+            self.money_result_url = val_mm or None
+        return self.all_endpoints()
 
     def _opener(self):
         op = getattr(self._local, 'opener', None)
@@ -2138,8 +2197,37 @@ class ThreeRouteDownstreamPusher:
         *,
         session_epoch: str | None = None,
     ) -> list[tuple[str, dict]]:
-        """根据现券单条消息解析产出，判定触发哪几路下游推送（资金场景严格返回空列表，不推送现券三路接口）。"""
-        if domain != 'spot_bond' or result.get('processing_status') == 'security_blocked':
+        """根据单条消息解析产出判定触发的下游路由：
+        - 现券（spot_bond）：触发三路接口（inquiry / deal / batch_quote）；
+        - 资金（money_market）：严格不触发任何现券三路接口；仅当显式配置 `money_result_url` 时触发独立 `money_result` 路由。
+        """
+        if result.get('processing_status') == 'security_blocked':
+            return []
+        if domain == 'money_market':
+            if not self.money_result_url:
+                return []
+            mid = message.get('message_id') or ''
+            now_s = utc_now_iso()
+            did = self._make_delivery_id('money_result', session_id, mid, session_epoch=session_epoch)
+            public_res = {k: v for k, v in result.items() if k != 'state'}
+            return [(
+                'money_result',
+                {
+                    'protocol': 'huaxia.results.v1',
+                    'delivery_id': did,
+                    'route': 'money_result',
+                    'route_cn': '资金解析结果接口',
+                    'domain': 'money_market',
+                    'session_id': session_id,
+                    'message_id': mid,
+                    'pushed_at': now_s,
+                    'inquiry_id': ui_view.get('inquiry_id') or '',
+                    'inquiry_status': ui_view.get('inquiry_status') or '',
+                    'intent_codes': ui_view.get('intent_codes') or [],
+                    'result': public_res,
+                },
+            )]
+        if domain != 'spot_bond':
             return []
 
         mid = message.get('message_id') or ''
@@ -2336,6 +2424,74 @@ class ThreeRouteDownstreamPusher:
 
         return routes_to_push
 
+    def _execute_http_delivery(
+        self,
+        route: str,
+        target_url: str,
+        payload: dict,
+        *,
+        prior_attempts: int = 0,
+        inline_retries: int = 2,
+    ) -> tuple[str, int | None, dict | None, str | None, int, float, int]:
+        """执行 HTTP POST 投递，返回 (status, http_code, ack_body, err_msg, total_attempts, elapsed_ms, next_retry_at_ms)。"""
+        t0 = time.perf_counter()
+        body_bytes = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        http_code: int | None = None
+        ack_body: dict | None = None
+        err_msg: str | None = None
+        status = 'failed'
+        transient = False
+        attempts_used = int(prior_attempts)
+
+        for local_try in range(1, max(1, int(inline_retries)) + 1):
+            attempts_used += 1
+            hdrs = {
+                'Authorization': f'Bearer {self.api_key}',
+                'Content-Type': 'application/json; charset=utf-8',
+                'Idempotency-Key': payload['delivery_id'],
+                'X-Huaxia-Route': route,
+            }
+            if self.signing_secret:
+                ts_hdr, sig_hdr = sign_webhook_payload(self.signing_secret, body_bytes)
+                hdrs['X-Huaxia-Timestamp'] = ts_hdr
+                hdrs['X-Huaxia-Signature'] = sig_hdr
+            req = urllib.request.Request(target_url, data=body_bytes, headers=hdrs, method='POST')
+            try:
+                with self._opener().open(req, timeout=self.timeout) as resp:
+                    http_code = resp.status
+                    raw_resp = resp.read(1024 * 1024)
+                    ack_body = json.loads(raw_resp.decode('utf-8')) if raw_resp else {'accepted': True}
+                    status = 'delivered'
+                    err_msg = None
+                    transient = False
+                    break
+            except urllib.error.HTTPError as he:
+                http_code = he.code
+                err_msg = f'HTTP_{he.code}'
+                transient = he.code >= 500 or he.code in (408, 429)
+                status = 'failed'
+                if not transient or local_try >= inline_retries:
+                    break
+                time.sleep(0.15)
+            except Exception as exc:
+                err_msg = f'{type(exc).__name__}:{exc}'
+                transient = True
+                status = 'failed'
+                if local_try >= inline_retries:
+                    break
+                time.sleep(0.15)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        next_retry_ms = 0
+        if status != 'delivered' and self.db_store is not None:
+            if transient and attempts_used < self.max_attempts:
+                status = 'retry_pending'
+                backoff_ms = min(300_000, self.retry_base_ms * (2 ** max(0, attempts_used - 1)))
+                next_retry_ms = epoch_ms_now() + backoff_ms
+            else:
+                status = 'dead_letter'
+        return status, http_code, ack_body, err_msg, attempts_used, elapsed_ms, next_retry_ms
+
     def push_for_message(
         self,
         domain: str,
@@ -2345,99 +2501,194 @@ class ThreeRouteDownstreamPusher:
         ui_view: dict,
         *,
         session_epoch: str | None = None,
+        turn_no: int = 0,
+        route_payloads: list[tuple[str, dict]] | None = None,
     ) -> list[dict]:
         deliveries = []
-        for route, payload in self.build_route_payloads(domain, session_id, message, result, ui_view, session_epoch=session_epoch):
-            target_url = self.urls.get(route)
-            t0 = time.perf_counter()
-            status = 'recorded_dry_run'
-            http_code = None
-            ack_body = None
-            err_msg = None
+        items = (
+            route_payloads
+            if route_payloads is not None
+            else self.build_route_payloads(domain, session_id, message, result, ui_view, session_epoch=session_epoch)
+        )
+        queued_retry = False
+        for route, payload in items:
+            target_url = self._resolve_route_url(route)
             if target_url:
-                body_bytes = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
-                for attempt in (1, 2):
-                    req = urllib.request.Request(
-                        target_url,
-                        data=body_bytes,
-                        headers={
-                            'Authorization': f'Bearer {self.api_key}',
-                            'Content-Type': 'application/json; charset=utf-8',
-                            'Idempotency-Key': payload['delivery_id'],
-                            'X-Huaxia-Route': route,
-                        },
-                        method='POST',
-                    )
-                    try:
-                        with self._opener().open(req, timeout=self.timeout) as resp:
-                            http_code = resp.status
-                            raw_resp = resp.read(1024 * 1024)
-                            ack_body = json.loads(raw_resp.decode('utf-8')) if raw_resp else {'accepted': True}
-                            status = 'delivered'
-                            err_msg = None
-                            break
-                    except urllib.error.HTTPError as he:
-                        http_code = he.code
-                        err_msg = f'HTTP_{he.code}'
-                        status = 'failed'
-                        if he.code < 500 or attempt == 2:
-                            break
-                        time.sleep(0.15)
-                    except Exception as exc:
-                        err_msg = f'{type(exc).__name__}:{exc}'
-                        status = 'failed'
-                        if attempt == 2:
-                            break
-                        time.sleep(0.15)
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                status, http_code, ack_body, err_msg, attempts_used, elapsed_ms, next_retry_ms = self._execute_http_delivery(
+                    route,
+                    target_url,
+                    payload,
+                    prior_attempts=0,
+                    inline_retries=2,
+                )
+            else:
+                status = 'recorded_dry_run'
+                http_code = None
+                ack_body = None
+                err_msg = None
+                attempts_used = 0
+                elapsed_ms = 0.0
+                next_retry_ms = 0
+
             rec = {
                 'delivery_id': payload['delivery_id'],
                 'route': route,
                 'route_cn': payload.get('route_cn', route),
                 'domain': domain,
                 'session_id': session_id,
+                'session_epoch': session_epoch or '',
+                'turn_no': turn_no,
                 'message_id': message['message_id'],
-                'target_url': target_url or '(未配置外部URL，已生成标准报文记入本地审计队列)',
+                'raw_target_url': target_url or '',
+                'target_url': target_url or '(未配置外部URL，已生成标准报文记入数据库 Outbox 审计队列)',
                 'status': status,
                 'http_status': http_code,
+                'attempts': attempts_used,
+                'max_attempts': self.max_attempts,
                 'error': err_msg,
                 'elapsed_ms': elapsed_ms,
                 'pushed_at': payload['pushed_at'],
                 'payload': payload,
                 'ack': ack_body,
             }
-            deliveries.append(rec)
+            if self.db_store is not None:
+                self.db_store.save_outbox_record(rec, next_retry_at_ms=next_retry_ms, max_attempts=self.max_attempts)
+            if status == 'retry_pending':
+                queued_retry = True
+            public_rec = {k: v for k, v in rec.items() if k != 'raw_target_url'}
+            deliveries.append(public_rec)
             with self._audit_lock:
-                self._audit_log.appendleft(rec)
+                self._audit_log.appendleft(public_rec)
                 self._stats[f'{route}:{status}'] += 1
                 self._stats['total'] += 1
-            log_fn = self.logger.warning if status == 'failed' else self.logger.info
+            log_fn = self.logger.warning if status in ('failed', 'retry_pending', 'dead_letter') else self.logger.info
             log_fn(
-                '[DELIVER] route=%s status=%s session=%s message_id=%s delivery_id=%s http=%s elapsed_ms=%.2f url=%s err=%s',
+                '[DELIVER] route=%s status=%s session=%s message_id=%s delivery_id=%s http=%s attempts=%d elapsed_ms=%.2f url=%s err=%s',
                 route,
                 status,
                 session_id,
                 message['message_id'],
                 payload['delivery_id'][:16],
                 http_code,
+                attempts_used,
                 elapsed_ms,
                 target_url or 'dry-run',
                 err_msg or '-',
             )
+        if queued_retry and callable(self.on_retry_queued):
+            self.on_retry_queued()
         return deliveries
 
-    def list_deliveries(self, route: str | None = None, session_id: str | None = None, limit: int = 100) -> list[dict]:
+    def deliver_outbox_item(self, item: dict) -> dict:
+        """供后台 Outbox 退避重试线程或手工重推接口对单条 Outbox 记录执行投递。"""
+        route = item['route']
+        target_url = item.get('raw_target_url') or self._resolve_route_url(route) or ''
+        payload = dict(item['payload'])
+        payload['pushed_at'] = utc_now_iso()
+        prior_attempts = int(item.get('attempts') or 0)
+        if not target_url:
+            rec = {
+                **item,
+                'raw_target_url': '',
+                'target_url': '(未配置外部URL，仍处于 dry-run 待绑定状态)',
+                'status': 'recorded_dry_run',
+                'pushed_at': payload['pushed_at'],
+                'payload': payload,
+            }
+            if self.db_store is not None:
+                self.db_store.save_outbox_record(rec, next_retry_at_ms=0, max_attempts=self.max_attempts)
+            return {k: v for k, v in rec.items() if k != 'raw_target_url'}
+
+        status, http_code, ack_body, err_msg, attempts_used, elapsed_ms, next_retry_ms = self._execute_http_delivery(
+            route,
+            target_url,
+            payload,
+            prior_attempts=prior_attempts,
+            inline_retries=1,
+        )
+        rec = {
+            **item,
+            'raw_target_url': target_url,
+            'target_url': target_url,
+            'status': status,
+            'http_status': http_code,
+            'attempts': attempts_used,
+            'max_attempts': self.max_attempts,
+            'error': err_msg,
+            'elapsed_ms': elapsed_ms,
+            'pushed_at': payload['pushed_at'],
+            'payload': payload,
+            'ack': ack_body,
+        }
+        if self.db_store is not None:
+            self.db_store.save_outbox_record(rec, next_retry_at_ms=next_retry_ms, max_attempts=self.max_attempts)
+        public_rec = {k: v for k, v in rec.items() if k != 'raw_target_url'}
+        with self._audit_lock:
+            self._audit_log.appendleft(public_rec)
+            self._stats[f'{route}:{status}'] += 1
+        return public_rec
+
+    def retry_delivery_by_id(self, delivery_id: str) -> dict | None:
+        """手工触发死信/失败/DryRun 投递单重推 (`POST /v1/deliveries/{delivery_id}/retry`)。"""
+        if self.db_store is not None:
+            existing = self.db_store.get_outbox_delivery(delivery_id)
+            if existing is None:
+                return None
+            eff_url = self._resolve_route_url(existing['route']) or existing.get('raw_target_url') or ''
+            # 手工重推时若此前已耗尽死信上限，重置 attempts=0 重新给予完整尝试配额
+            if int(existing.get('attempts') or 0) >= self.max_attempts:
+                existing['attempts'] = 0
+            marked = self.db_store.mark_outbox_for_manual_retry(delivery_id, override_url=eff_url)
+            if marked is None:
+                return None
+            marked['attempts'] = existing['attempts']
+            return self.deliver_outbox_item(marked)
+
+        with self._audit_lock:
+            found = next((dict(x) for x in self._audit_log if x['delivery_id'] == delivery_id), None)
+        if found is None:
+            return None
+        found['raw_target_url'] = self._resolve_route_url(found['route']) or ''
+        return self.deliver_outbox_item(found)
+
+    def list_deliveries(
+        self,
+        route: str | None = None,
+        session_id: str | None = None,
+        limit: int = 100,
+        *,
+        domain: str | None = None,
+        status: str | None = None,
+        offset: int = 0,
+    ) -> list[dict]:
+        if self.db_store is not None:
+            return self.db_store.list_outbox_deliveries(
+                route=route,
+                session_id=session_id,
+                domain=domain,
+                status=status,
+                limit=limit,
+                offset=offset,
+            )
         with self._audit_lock:
             items = list(self._audit_log)
         if route:
             items = [x for x in items if x['route'] == route]
         if session_id:
             items = [x for x in items if x['session_id'] == session_id]
-        return items[: max(1, min(limit, 500))]
+        if domain:
+            items = [x for x in items if x.get('domain') == domain]
+        if status:
+            items = [x for x in items if x.get('status') == status]
+        off = max(0, int(offset))
+        lim = max(1, min(int(limit), 500))
+        return items[off : off + lim]
 
     def stats_snapshot(self) -> dict:
+        if self.db_store is not None:
+            return {'endpoints': self.all_endpoints(), 'counts': self.db_store.outbox_counts_snapshot()}
         with self._audit_lock:
-            return {'endpoints': dict(self.urls), 'counts': dict(self._stats)}
+            return {'endpoints': self.all_endpoints(), 'counts': dict(self._stats)}
 
 
 def _normalize_mode(mode: str | None, fallback: str = 'auto') -> str:
@@ -2486,6 +2737,11 @@ class SessionEngineHub:
         max_qidian_cache: int = 50000,
         pusher: ThreeRouteDownstreamPusher | None = None,
         es_service: EsFuzzyService | None = None,
+        db_store: UnifiedRelationalStore | None = None,
+        source_auth: SourceAuthRegistry | None = None,
+        qidian_ingest_mode: str = 'sync',
+        upstream_webhook_secret: str | None = None,
+        start_background_workers: bool = False,
         journal_path: Path | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -2494,7 +2750,14 @@ class SessionEngineHub:
         self._max_sessions = max(16, int(max_sessions))
         self._max_turns_per_session = max(8, int(max_turns_per_session))
         self._max_qidian_cache = max(64, int(max_qidian_cache))
+        self.db_store = db_store
+        self.source_auth = source_auth or SourceAuthRegistry.from_env()
+        norm_qmode = str(qidian_ingest_mode or 'sync').strip().lower()
+        self.qidian_ingest_mode = 'async' if norm_qmode == 'async' else 'sync'
+        self.upstream_webhook_secret = (upstream_webhook_secret or '').strip() or None
         self.pusher = pusher or ThreeRouteDownstreamPusher(logger=self.logger)
+        if self.db_store is not None and self.pusher.db_store is None:
+            self.pusher.db_store = self.db_store
         default_samples = ROOT / 'datasets' / 'es_sync_samples'
         self.es_service = es_service or EsFuzzyService(
             sync_dir=default_samples if default_samples.is_dir() else None,
@@ -2548,9 +2811,99 @@ class SessionEngineHub:
             lambda payload, _prev: (self.parse_message(payload), '{}'),
             max_workers=self.max_workers,
         )
+        self._bg_coordinator = BackgroundIntegrationCoordinator(
+            claim_and_parse_one=self._bg_claim_and_parse_one,
+            claim_and_deliver_one=self._bg_claim_and_deliver_one,
+            parse_workers=max(1, min(self.max_workers, 4)),
+            deliver_workers=max(1, min(self.max_workers, 4)),
+            poll_interval_sec=float(os.environ.get('INTEGRATION_POLL_SECONDS') or '0.5'),
+            logger=self.logger,
+        )
+        self.pusher.on_retry_queued = self._bg_coordinator.deliver_wakeup.notify_all
+        self._restore_persisted_runtime_configs()
+        if self.db_store is not None and start_background_workers:
+            self._bg_coordinator.start()
 
     def close(self) -> None:
+        self._bg_coordinator.stop()
         self._dispatcher.close()
+        if self.db_store is not None:
+            self.db_store.close()
+
+    def _restore_persisted_runtime_configs(self) -> None:
+        if self.db_store is None:
+            return
+        try:
+            saved_ds = self.db_store.load_config('downstream_endpoints')
+            if isinstance(saved_ds, dict):
+                # 仅在当前进程未显式通过构造参数指定下游 URL 时从数据库恢复
+                if not any(self.pusher.urls.values()) and self.pusher.money_result_url is None:
+                    self.pusher.update_endpoints(
+                        inquiry_url=saved_ds.get('inquiry'),
+                        deal_url=saved_ds.get('deal'),
+                        batch_quote_url=saved_ds.get('batch_quote'),
+                        money_result_url=saved_ds.get('money_result'),
+                    )
+            saved_rt = self.db_store.load_config('source_routing')
+            if isinstance(saved_rt, dict):
+                self.source_auth.update_routing(
+                    source_domains=saved_rt.get('source_domains'),
+                    account_domains=saved_rt.get('account_domains'),
+                    default_domain=saved_rt.get('default_domain'),
+                )
+        except Exception:
+            self.logger.exception('[DB] failed to restore persisted runtime configs')
+
+    def _bg_claim_and_parse_one(self, lock: threading.Lock, active_sessions: set[str]) -> bool:
+        if self.db_store is None:
+            return False
+        with lock:
+            claim = self.db_store.claim_next_queued_qidian_message(
+                exclude_session_keys=tuple(active_sessions),
+                lease_ms=120_000,
+            )
+            if claim is None:
+                return False
+            skey = f"{claim['domain']}::{claim['session_id']}"
+            active_sessions.add(skey)
+        try:
+            disp = claim.get('dispatch_payload') or {}
+            if disp:
+                self.parse_message(disp)
+            self.db_store.finish_queued_qidian_message(claim, error=None)
+            return True
+        except Exception as exc:
+            err_s = f'{type(exc).__name__}:{exc}'
+            self.logger.warning('[ASYNC-PARSE] message_id=%s attempt=%s failed: %s', claim.get('message_id'), claim.get('attempts'), err_s)
+            self.db_store.finish_queued_qidian_message(claim, error=err_s)
+            return True
+        finally:
+            with lock:
+                active_sessions.discard(skey)
+
+    def _bg_claim_and_deliver_one(self, lock: threading.Lock, active_sessions: set[str]) -> bool:
+        if self.db_store is None:
+            return False
+        with lock:
+            claimed = self.db_store.claim_due_outbox_delivery(
+                exclude_session_keys=tuple(active_sessions),
+                lease_ms=max(10_000, self.pusher.timeout * 1000 + 10_000),
+            )
+            if claimed is None:
+                return False
+            skey = f"{claimed['domain']}::{claimed['session_id']}"
+            active_sessions.add(skey)
+        try:
+            self.pusher.deliver_outbox_item(claimed)
+            return True
+        finally:
+            with lock:
+                active_sessions.discard(skey)
+
+    def drain_async_queues(self, *, max_items: int = 200) -> dict:
+        parsed_cnt = self._bg_coordinator.drain_parse(max_items=max_items)
+        delivered_cnt = self._bg_coordinator.drain_deliver(max_items=max_items)
+        return {'parsed': parsed_cnt, 'outbox_retried': delivered_cnt}
 
     @staticmethod
     def _put_lru(od: OrderedDict, key, value, max_size: int) -> None:
@@ -2684,7 +3037,15 @@ class SessionEngineHub:
                 raise
 
             self.logger.info('[CONFIG] workflows updated: %s', json.dumps(self.workflows_config_snapshot()['workflows'], ensure_ascii=False))
-            return self.workflows_config_snapshot()
+            snap_out = self.workflows_config_snapshot()
+            if self.db_store is not None:
+                self.db_store.save_config('workflows_meta', {
+                    'engine_mode': self.engine_mode,
+                    'spot_mode': self._workflow_cfg['spot_bond']['mode'],
+                    'money_mode': self._workflow_cfg['money_market']['mode'],
+                    'updated_at': utc_now_iso(),
+                })
+            return snap_out
 
     def probe_workflow(self, payload: dict) -> dict:
         dom = str(payload.get('domain') or 'spot_bond').strip().lower()
@@ -2736,22 +3097,36 @@ class SessionEngineHub:
             if sess is not None:
                 self._sessions.move_to_end(key)
                 return sess
-            sess = {
-                'domain': domain,
-                'session_id': session_id,
-                'our_party': our_party or '我方',
-                'counterparty': counterparty or '对手方',
-                'lock': threading.Lock(),
-                'session_epoch': '',
-                'state': None,
-                'history': [],
-                'states_by_date': OrderedDict(),
-                'histories_by_date': OrderedDict(),
-                'turns': [],
-                'total_turns': 0,
-                'created_at': utc_now_iso(),
-                'updated_at': utc_now_iso(),
-            }
+        loaded_from_db = None
+        if self.db_store is not None:
+            loaded_from_db = self.db_store.load_session(domain, session_id, max_turns=self._max_turns_per_session)
+        with self._registry_lock:
+            sess = self._sessions.get(key)
+            if sess is not None:
+                self._sessions.move_to_end(key)
+                return sess
+            if loaded_from_db is not None:
+                sess = {
+                    **loaded_from_db,
+                    'lock': threading.Lock(),
+                }
+            else:
+                sess = {
+                    'domain': domain,
+                    'session_id': session_id,
+                    'our_party': our_party or '我方',
+                    'counterparty': counterparty or '对手方',
+                    'lock': threading.Lock(),
+                    'session_epoch': '',
+                    'state': None,
+                    'history': [],
+                    'states_by_date': OrderedDict(),
+                    'histories_by_date': OrderedDict(),
+                    'turns': [],
+                    'total_turns': 0,
+                    'created_at': utc_now_iso(),
+                    'updated_at': utc_now_iso(),
+                }
             self._sessions[key] = sess
             while len(self._sessions) > self._max_sessions:
                 self._sessions.popitem(last=False)
@@ -2991,18 +3366,70 @@ class SessionEngineHub:
                 turn_no = sess['total_turns']
                 ui_view['turn_no'] = turn_no
                 ui_view['execution_engine'] = exec_tag
+                public_engine = {k: v for k, v in engine_out.items() if k != 'state'}
+                sess_epoch = sess.get('session_epoch') or ''
 
-                # 仅现券（spot_bond）触发三路下游接口实时推送；资金（money_market）返回空列表
+                route_payloads = self.pusher.build_route_payloads(
+                    domain,
+                    session_id,
+                    message,
+                    engine_out,
+                    ui_view,
+                    session_epoch=sess_epoch or None,
+                )
+
+                if self.db_store is not None:
+                    try:
+                        occ_ms = int(_instant(message).timestamp() * 1000)
+                    except Exception:
+                        occ_ms = epoch_ms_now()
+                    outbox_drafts = [
+                        {
+                            'delivery_id': p_obj['delivery_id'],
+                            'route': r_name,
+                            'route_cn': p_obj.get('route_cn', r_name),
+                            'target_url': self.pusher._resolve_route_url(r_name) or '',
+                            'payload': p_obj,
+                            'status': 'pending' if self.pusher._resolve_route_url(r_name) else 'recorded_dry_run',
+                            'attempts': 0,
+                            'max_attempts': self.pusher.max_attempts,
+                            'pushed_at': p_obj.get('pushed_at') or sess['updated_at'],
+                        }
+                        for r_name, p_obj in route_payloads
+                    ]
+                    self.db_store.record_turn_and_outbox(
+                        domain=domain,
+                        session_id=session_id,
+                        our_party=sess['our_party'],
+                        counterparty=sess['counterparty'],
+                        session_epoch=sess_epoch,
+                        total_turns=turn_no,
+                        state=sess['state'],
+                        history=sess['history'],
+                        states_by_date=sess['states_by_date'],
+                        histories_by_date=sess['histories_by_date'],
+                        created_at=sess['created_at'],
+                        updated_at=sess['updated_at'],
+                        turn_no=turn_no,
+                        execution_engine=exec_tag,
+                        message=message,
+                        ui_view=ui_view,
+                        engine_result=public_engine,
+                        occurred_at_ms=occ_ms,
+                        outbox_drafts=outbox_drafts,
+                    )
+
                 deliveries = self.pusher.push_for_message(
                     domain,
                     session_id,
                     message,
                     engine_out,
                     ui_view,
-                    session_epoch=sess.get('session_epoch') or None,
+                    session_epoch=sess_epoch or None,
+                    turn_no=turn_no,
+                    route_payloads=route_payloads,
                 )
 
-                public_engine = {k: v for k, v in engine_out.items() if k != 'state'}
                 turn_record = {
                     'turn_no': turn_no,
                     'domain': domain,
@@ -3093,11 +3520,16 @@ class SessionEngineHub:
             'results': results,
         }
 
-    def list_sessions(self) -> list[dict]:
+    def list_sessions(self, *, domain: str | None = None, limit: int | None = None, offset: int = 0) -> list[dict]:
+        eff_limit = self._max_sessions if limit is None else max(1, min(int(limit), 1000))
+        if self.db_store is not None:
+            return self.db_store.list_sessions(domain=domain, limit=eff_limit, offset=offset)
         with self._registry_lock:
             sessions = list(self._sessions.values())
         out = []
         for s in sessions:
+            if domain and s['domain'] != domain:
+                continue
             with s['lock']:
                 out.append({
                     'domain': s['domain'],
@@ -3109,42 +3541,69 @@ class SessionEngineHub:
                     'updated_at': s['updated_at'],
                 })
         out.sort(key=lambda x: x['updated_at'], reverse=True)
-        return out
+        off = max(0, int(offset))
+        return out[off : off + eff_limit]
 
     def get_session_detail(self, domain: str, session_id: str) -> dict | None:
         with self._registry_lock:
             sess = self._sessions.get((domain, session_id))
-        if sess is None:
-            return None
-        with sess['lock']:
-            return {
-                'domain': sess['domain'],
-                'session_id': sess['session_id'],
-                'our_party': sess['our_party'],
-                'counterparty': sess['counterparty'],
-                'turn_count': len(sess['turns']),
-                'created_at': sess['created_at'],
-                'updated_at': sess['updated_at'],
-                'turns': copy.deepcopy(sess['turns']),
-            }
+        if sess is not None:
+            with sess['lock']:
+                return {
+                    'domain': sess['domain'],
+                    'session_id': sess['session_id'],
+                    'our_party': sess['our_party'],
+                    'counterparty': sess['counterparty'],
+                    'turn_count': len(sess['turns']),
+                    'created_at': sess['created_at'],
+                    'updated_at': sess['updated_at'],
+                    'turns': copy.deepcopy(sess['turns']),
+                }
+        if self.db_store is not None:
+            loaded = self.db_store.load_session(domain, session_id, max_turns=self._max_turns_per_session)
+            if loaded is not None:
+                return {
+                    'domain': loaded['domain'],
+                    'session_id': loaded['session_id'],
+                    'our_party': loaded['our_party'],
+                    'counterparty': loaded['counterparty'],
+                    'turn_count': len(loaded['turns']),
+                    'created_at': loaded['created_at'],
+                    'updated_at': loaded['updated_at'],
+                    'turns': copy.deepcopy(loaded['turns']),
+                }
+        return None
 
-    def reset_session(self, domain: str, session_id: str) -> bool:
+    def reset_session(self, domain: str, session_id: str, *, purge: bool = False) -> bool:
+        new_epoch = uuid.uuid4().hex[:8]
+        existed_mem = False
         with self._registry_lock:
-            sess = self._sessions.get((domain, session_id))
-        if sess is None:
-            return False
-        with sess['lock']:
-            sess['state'] = None
-            sess['history'] = []
-            sess['states_by_date'].clear()
-            sess['histories_by_date'].clear()
-            sess['turns'] = []
-            sess['total_turns'] = 0
-            sess['session_epoch'] = uuid.uuid4().hex[:8]
-            sess['updated_at'] = utc_now_iso()
-        return True
+            sess = self._sessions.pop((domain, session_id), None) if purge else self._sessions.get((domain, session_id))
+        if sess is not None:
+            existed_mem = True
+            if not purge:
+                with sess['lock']:
+                    sess['state'] = None
+                    sess['history'] = []
+                    sess['states_by_date'].clear()
+                    sess['histories_by_date'].clear()
+                    sess['turns'] = []
+                    sess['total_turns'] = 0
+                    sess['session_epoch'] = new_epoch
+                    sess['updated_at'] = utc_now_iso()
+        existed_db = False
+        if self.db_store is not None:
+            existed_db = self.db_store.reset_session(domain, session_id, new_epoch, purge=purge)
+        return existed_mem or existed_db
 
-    def receive_qidian_batch(self, body: dict, *, authed_source_id: str | None = None, default_domain: str = 'money_market') -> tuple[int, dict, dict[str, str]]:
+    def receive_qidian_batch(
+        self,
+        body: dict,
+        *,
+        authed_source_id: str | None = None,
+        default_domain: str = 'money_market',
+        ingest_mode: str | None = None,
+    ) -> tuple[int, dict, dict[str, str]]:
         """兼容 QTrade / 企点 `windows_reader` 标准 `POST /v1/qidian/batches` (`huaxia.qidian.v1`) 协议入口。"""
         if not isinstance(body, dict) or body.get('protocol') != 'huaxia.qidian.v1':
             return 422, {'error': 'QIDIAN_SOURCE_MISMATCH'}, {}
@@ -3263,10 +3722,67 @@ class SessionEngineHub:
             msg_hashes.append((mid, msha))
             normalized_msgs.append({**m, '_eff_content_type': eff_ct, '_eff_conv_type': eff_conv_type})
 
+        eff_mode = str(ingest_mode or body.get('ingest_mode') or self.qidian_ingest_mode or 'sync').strip().lower()
+        if eff_mode not in ('sync', 'async'):
+            return 422, {'error': 'QIDIAN_INGEST_MODE_INVALID'}, {}
+        if eff_mode == 'async' and self.db_store is None:
+            return 422, {'error': 'ASYNC_INGEST_REQUIRES_DATABASE'}, {}
+
+        db_src_dom = self.db_store.get_collector_source_domain(source_id) if self.db_store is not None else None
+        msg_entries: list[dict] = []
+        for m, (mid, msha) in zip(normalized_msgs, msg_hashes):
+            eff_ct = m['_eff_content_type']
+            attachments = m.get('original_images') or []
+            has_text = bool((m.get('raw_text') or '').strip())
+            dom = self.source_auth.resolve_domain(
+                source_id=source_id,
+                source_account_id=m['source_account_id'],
+                explicit_domain=m.get('domain') or body.get('domain') or db_src_dom,
+                fallback_domain=default_domain,
+            )
+            sess_id = f"{m['source_account_id']}-{m['conversation_id']}"
+            occ_ms = int(_instant(m).timestamp() * 1000)
+            seq_val = m.get('source_sequence')
+            seq_int = seq_val if isinstance(seq_val, int) and not isinstance(seq_val, bool) else 0
+            disp_obj = None
+            if has_text or eff_ct in ('image', 'mixed') or bool(attachments):
+                peer = m['sender_id'] if m['message_direction'] == 'received' else m['conversation_id']
+                imgs_avail = bool(attachments) and all(isinstance(im, dict) and im.get('status') == 'available' for im in attachments)
+                disp_obj = {
+                    'domain': dom,
+                    'message_id': mid,
+                    'session_id': sess_id,
+                    'conversation_id': m['conversation_id'],
+                    'conversation_type': m['_eff_conv_type'],
+                    'our_party': m['source_account_id'],
+                    'counterparty': peer,
+                    'sender_id': m['sender_id'],
+                    'message_direction': m['message_direction'],
+                    'message_time': m['message_time'],
+                    'content_type': eff_ct,
+                    'raw_text': m['raw_text'],
+                    'images_present': imgs_avail,
+                    'original_images': attachments,
+                    'source_text_complete': m['source_text_complete'],
+                    'source_sequence': m.get('source_sequence'),
+                    'reply_to_message_id': m.get('reply_to_message_id'),
+                    'reply_reference': m.get('reply_reference'),
+                }
+            msg_entries.append({
+                'message_id': mid,
+                'immutable_sha256': msha,
+                'domain': dom,
+                'session_id': sess_id,
+                'occurred_at_ms': occ_ms,
+                'source_sequence': seq_int,
+                'dispatch_payload': disp_obj,
+            })
+
         batch_canon = hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
-        ack_body = {'protocol': 'huaxia.qidian.v1', 'source_id': source_id, 'batch_id': batch_id, 'accepted': True}
+        ack_body: dict = {'protocol': 'huaxia.qidian.v1', 'source_id': source_id, 'batch_id': batch_id, 'accepted': True}
         ack_headers = {'X-Huaxia-Batch-ID': batch_id}
         bkey = (source_id, batch_id)
+        observed_iso = str(status['observed_at'])
 
         while True:
             wait_ev: threading.Event | None = None
@@ -3283,49 +3799,56 @@ class SessionEngineHub:
                         return 409, {'error': 'BATCH_ID_CONFLICT'}, {}
                     wait_ev = inflight_hit[1]
                 else:
-                    # 整批预检 message_id 篡改冲突（发现任何一条冲突则整批原子拒绝 409，绝不部分写入）
                     for mid, msha in msg_hashes:
                         prev_sha = self._qidian_messages.get(mid) or self._qidian_inflight_messages.get(mid)
                         if prev_sha is not None and prev_sha != msha:
                             return 409, {'error': 'MESSAGE_ID_CONTENT_CONFLICT'}, {}
 
-                    to_dispatch: list[dict] = []
-                    new_msg_hashes: list[tuple[str, str]] = []
-                    seen_in_batch: set[str] = set()
-                    for m, (mid, msha) in zip(normalized_msgs, msg_hashes):
-                        if mid in self._qidian_messages or mid in self._qidian_inflight_messages or mid in seen_in_batch:
-                            continue
-                        seen_in_batch.add(mid)
-                        new_msg_hashes.append((mid, msha))
-                        eff_ct = m['_eff_content_type']
-                        attachments = m.get('original_images') or []
-                        has_text = bool((m.get('raw_text') or '').strip())
-                        if has_text or eff_ct in ('image', 'mixed') or bool(attachments):
-                            dom = str(m.get('domain') or body.get('domain') or os.environ.get('QIDIAN_DEFAULT_DOMAIN') or default_domain).strip().lower()
-                            if dom not in ('spot_bond', 'money_market'):
-                                dom = 'money_market'
-                            peer = m['sender_id'] if m['message_direction'] == 'received' else m['conversation_id']
-                            imgs_avail = bool(attachments) and all(isinstance(im, dict) and im.get('status') == 'available' for im in attachments)
-                            to_dispatch.append({
-                                'domain': dom,
-                                'message_id': mid,
-                                'session_id': f"{m['source_account_id']}-{m['conversation_id']}",
-                                'conversation_id': m['conversation_id'],
-                                'conversation_type': m['_eff_conv_type'],
-                                'our_party': m['source_account_id'],
-                                'counterparty': peer,
-                                'sender_id': m['sender_id'],
-                                'message_direction': m['message_direction'],
-                                'message_time': m['message_time'],
-                                'content_type': eff_ct,
-                                'raw_text': m['raw_text'],
-                                'images_present': imgs_avail,
-                                'original_images': attachments,
-                                'source_text_complete': m['source_text_complete'],
-                                'source_sequence': m.get('source_sequence'),
-                                'reply_to_message_id': m.get('reply_to_message_id'),
-                                'reply_reference': m.get('reply_reference'),
-                            })
+                    if self.db_store is not None:
+                        try:
+                            db_prep = self.db_store.precheck_or_enqueue_qidian_batch(
+                                source_id=source_id,
+                                batch_id=batch_id,
+                                payload_sha256=batch_canon,
+                                status_meta=dict(status),
+                                observed_iso=observed_iso,
+                                msg_entries=msg_entries,
+                                ingest_mode=eff_mode,
+                            )
+                        except BatchIdConflictError:
+                            return 409, {'error': 'BATCH_ID_CONFLICT'}, {}
+                        except MessageIdConflictError:
+                            return 409, {'error': 'MESSAGE_ID_CONTENT_CONFLICT'}, {}
+
+                        if db_prep['duplicate_batch']:
+                            self._put_lru(self._qidian_batches, bkey, batch_canon, self._max_qidian_cache)
+                            return 200, ack_body, ack_headers
+
+                        to_dispatch = list(db_prep['to_dispatch'])
+                        new_entries = list(db_prep['new_entries'])
+                        new_msg_hashes = [(e['message_id'], e['immutable_sha256']) for e in new_entries]
+
+                        if eff_mode == 'async':
+                            self._put_lru(self._qidian_batches, bkey, batch_canon, self._max_qidian_cache)
+                            for mid, msha in new_msg_hashes:
+                                self._put_lru(self._qidian_messages, mid, msha, self._max_qidian_cache)
+                            self._bg_coordinator.parse_wakeup.notify_all()
+                            return 200, {**ack_body, 'ingest_mode': 'async', 'queued_messages': len(to_dispatch)}, ack_headers
+                    else:
+                        to_dispatch = []
+                        new_entries = []
+                        new_msg_hashes = []
+                        seen_in_batch: set[str] = set()
+                        for entry in msg_entries:
+                            mid = entry['message_id']
+                            msha = entry['immutable_sha256']
+                            if mid in self._qidian_messages or mid in self._qidian_inflight_messages or mid in seen_in_batch:
+                                continue
+                            seen_in_batch.add(mid)
+                            new_entries.append(entry)
+                            new_msg_hashes.append((mid, msha))
+                            if entry['dispatch_payload'] is not None:
+                                to_dispatch.append(entry['dispatch_payload'])
 
                     done_ev = threading.Event()
                     self._qidian_inflight_batches[bkey] = (batch_canon, done_ev)
@@ -3338,7 +3861,6 @@ class SessionEngineHub:
 
         try:
             if to_dispatch:
-                # 按解析后的真实 UTC 时间戳 + source_sequence 排序（修复 '.000Z'/'Z' 与 '.500Z' ASCII 排序颠倒缺陷）
                 to_dispatch.sort(
                     key=lambda item: (
                         _instant(item),
@@ -3346,6 +3868,17 @@ class SessionEngineHub:
                     )
                 )
                 self.parse_batch(to_dispatch, default_domain=default_domain, reset_before=False)
+
+            if self.db_store is not None:
+                self.db_store.finalize_sync_qidian_batch(
+                    source_id=source_id,
+                    batch_id=batch_id,
+                    payload_sha256=batch_canon,
+                    message_count=len(msg_entries),
+                    status_meta=dict(status),
+                    observed_iso=observed_iso,
+                    new_entries=new_entries,
+                )
 
             with self._qidian_lock:
                 self._put_lru(self._qidian_batches, bkey, batch_canon, self._max_qidian_cache)
@@ -3369,12 +3902,162 @@ class SessionEngineHub:
 
         return 200, ack_body, ack_headers
 
+    def receive_webhook_messages(
+        self,
+        body: dict,
+        *,
+        raw_bytes: bytes = b'',
+        timestamp_hdr: str | None = None,
+        signature_hdr: str | None = None,
+        ingest_mode: str = 'sync',
+    ) -> tuple[int, dict]:
+        """通用第三方系统/OMS 上游 Webhook 接入端点（支持 HMAC-SHA256 验签、单条/批量与同步/异步模式）。"""
+        if self.upstream_webhook_secret:
+            ok_sig, reason = verify_webhook_signature(
+                self.upstream_webhook_secret,
+                raw_bytes,
+                timestamp_hdr,
+                signature_hdr,
+            )
+            if not ok_sig:
+                return 401, {'error': reason}
+
+        source_id = str(body.get('source_id') or 'webhook-external').strip() or 'webhook-external'
+        eff_mode = str(ingest_mode or body.get('ingest_mode') or 'sync').strip().lower()
+        if eff_mode not in ('sync', 'async'):
+            return 422, {'error': 'WEBHOOK_INGEST_MODE_INVALID'}
+
+        raw_msgs = body.get('messages')
+        is_single = False
+        if raw_msgs is None:
+            is_single = True
+            raw_msgs = [body]
+        if not isinstance(raw_msgs, list) or not raw_msgs:
+            return 422, {'error': 'WEBHOOK_MESSAGES_EMPTY'}
+
+        prepared: list[dict] = []
+        for idx, item in enumerate(raw_msgs, 1):
+            if not isinstance(item, dict):
+                return 422, {'error': f'INVALID_MESSAGE_AT_{idx}'}
+            merged = dict(item)
+            resolved_dom = self.source_auth.resolve_domain(
+                source_id=source_id,
+                source_account_id=str(merged.get('our_party') or merged.get('source_account_id') or ''),
+                explicit_domain=merged.get('domain') or body.get('domain'),
+                fallback_domain='spot_bond',
+            )
+            merged['domain'] = resolved_dom
+            prepared.append(merged)
+
+        if eff_mode == 'async':
+            if self.db_store is None:
+                return 422, {'error': 'ASYNC_INGEST_REQUIRES_DATABASE'}
+            batch_id = hashlib.sha256((str(body.get('batch_id') or uuid.uuid4().hex)).encode('utf-8')).hexdigest()[:32]
+            now_utc = utc_now_iso()
+            entries = []
+            for p_item in prepared:
+                dom, sid, norm_m = self.normalize_inbound_message(p_item)
+                p_disp = {**p_item, 'domain': dom, 'session_id': sid, 'message_id': norm_m['message_id'], 'message_time': norm_m['message_time']}
+                try:
+                    occ_ms = int(_instant(norm_m).timestamp() * 1000)
+                except Exception:
+                    occ_ms = epoch_ms_now()
+                msha = hashlib.sha256(json.dumps(norm_m, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+                entries.append({
+                    'message_id': norm_m['message_id'],
+                    'immutable_sha256': msha,
+                    'domain': dom,
+                    'session_id': sid,
+                    'occurred_at_ms': occ_ms,
+                    'source_sequence': int(norm_m.get('source_sequence') or 0),
+                    'dispatch_payload': p_disp,
+                })
+            payload_sha = hashlib.sha256(raw_bytes or json.dumps(body, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+            try:
+                prep_res = self.db_store.precheck_or_enqueue_qidian_batch(
+                    source_id=source_id,
+                    batch_id=batch_id,
+                    payload_sha256=payload_sha,
+                    status_meta={'client_running': True, 'logged_in': True, 'online': True, 'capture_status': 'webhook_ready', 'observed_at': now_utc},
+                    observed_iso=now_utc,
+                    msg_entries=entries,
+                    ingest_mode='async',
+                )
+            except StorageConflictError as ce:
+                return 409, {'error': str(ce)}
+            self._bg_coordinator.parse_wakeup.notify_all()
+            return 202, {
+                'accepted': True,
+                'ingest_mode': 'async',
+                'source_id': source_id,
+                'batch_id': batch_id,
+                'queued_messages': len(prep_res['to_dispatch']),
+            }
+
+        if is_single:
+            return 200, self.parse_message(prepared[0])
+        return 200, self.parse_batch(prepared, default_domain=prepared[0]['domain'])
+
+    def db_stats_snapshot(self) -> dict:
+        if self.db_store is None:
+            return {'enabled': False, 'dialect': 'memory', 'target': 'in-process-ordered-dict'}
+        return self.db_store.stats_snapshot()
+
+    def collector_sources_snapshot(self) -> dict:
+        sources = self.db_store.list_collector_sources() if self.db_store is not None else [
+            {'source_id': sid, **st} for sid, st in self._qidian_status.items()
+        ]
+        return {
+            'qidian_ingest_mode': self.qidian_ingest_mode,
+            'routing': self.source_auth.routing_snapshot(),
+            'sources': sources,
+        }
+
+    def update_source_routing(self, payload: dict) -> dict:
+        snap = self.source_auth.update_routing(
+            source_domains=payload.get('source_domains'),
+            account_domains=payload.get('account_domains'),
+            default_domain=payload.get('default_domain'),
+        )
+        if 'qidian_ingest_mode' in payload and payload['qidian_ingest_mode']:
+            qm = str(payload['qidian_ingest_mode']).strip().lower()
+            if qm not in ('sync', 'async'):
+                raise ValueError('QIDIAN_INGEST_MODE_INVALID')
+            self.qidian_ingest_mode = qm
+        if self.db_store is not None:
+            self.db_store.save_config('source_routing', snap)
+            if isinstance(payload.get('source_domains'), dict):
+                for sid, dom in payload['source_domains'].items():
+                    if str(sid).strip():
+                        self.db_store.set_collector_source_domain(str(sid).strip(), str(dom).strip().lower() if dom else None)
+        return {'updated': True, 'qidian_ingest_mode': self.qidian_ingest_mode, 'routing': snap}
+
+    def meta_snapshot(self) -> dict:
+        return {
+            'status': 'ok',
+            'service': 'huaxia-msg-receiver',
+            'architecture': 'separated-frontend-backend',
+            'default_domain': (os.environ.get('DEFAULT_DOMAIN') or 'spot_bond').strip().lower(),
+            'demo_step_delay_ms': int(os.environ.get('DEMO_STEP_DELAY_MS') or '2000'),
+            'qidian_ingest_mode': self.qidian_ingest_mode,
+            'database': self.db_stats_snapshot(),
+            'workflows': self.workflows_config_snapshot()['workflows'],
+            'downstream': self.pusher.stats_snapshot(),
+        }
+
     def health_snapshot(self) -> dict:
-        with self._registry_lock:
-            sess_cnt = len(self._sessions)
+        if self.db_store is not None:
+            db_snap = self.db_store.stats_snapshot()
+            sess_cnt = db_snap['tables'].get('hx_sessions', 0)
+        else:
+            db_snap = {'enabled': False, 'dialect': 'memory'}
+            with self._registry_lock:
+                sess_cnt = len(self._sessions)
         with self._metrics_lock:
             total = self._total_parsed
             peak = self._peak_parallel_sessions
+        if self.db_store is not None:
+            total = max(total, db_snap.get('tables', {}).get('hx_messages', 0))
         wf_snap = self.workflows_config_snapshot()['workflows']
         return {
             'service': 'huaxia-msg-receiver',
@@ -3389,6 +4072,8 @@ class SessionEngineHub:
             'sessions_count': sess_cnt,
             'total_messages_parsed': total,
             'peak_parallel_sessions': peak,
+            'database': db_snap,
+            'qidian_ingest_mode': self.qidian_ingest_mode,
             'downstream': self.pusher.stats_snapshot(),
             'es_fuzzy': {
                 'driver': self.es_service.status_snapshot(preview_per_type=0)['driver'],
@@ -3435,31 +4120,70 @@ class MsgReceiverHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer)
 
 
 def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
+    preset_catalog = build_preset_catalog()
+    preset_map = build_presets()
+
     class Handler(http.server.BaseHTTPRequestHandler):
-        server_version = 'HuaxiaMsgReceiver/1.18'
+        server_version = 'HuaxiaMsgReceiver/2.0'
         sys_version = ''
 
         def log_message(self, fmt, *args):
             return
 
+        def _authenticate(self, *, allow_source_token: bool = False) -> tuple[bool, str | None]:
+            auth_hdr = self.headers.get('Authorization', '')
+            x_key = (self.headers.get('X-API-Key') or '').strip()
+            if not auth_hdr and x_key:
+                auth_hdr = f'Bearer {x_key}'
+            gw_src = self.headers.get('X-Huaxia-Verified-Source')
+
+            if allow_source_token and hub.source_auth.has_dedicated_source_keys():
+                ok_src, bound_src = hub.source_auth.authenticate_http_request(
+                    auth_hdr,
+                    gw_src,
+                    allow_source_token=True,
+                )
+                if ok_src:
+                    return True, bound_src
+                if not api_token:
+                    return False, None
+
+            if api_token:
+                ok_adm = auth_hdr == f'Bearer {api_token}'
+                if not ok_adm:
+                    return False, None
+                return True, (gw_src.strip() if gw_src else None)
+
+            return hub.source_auth.authenticate_http_request(
+                auth_hdr,
+                gw_src,
+                allow_source_token=allow_source_token,
+            )
+
         def _check_auth(self) -> bool:
-            if not api_token:
-                return True
-            auth = self.headers.get('Authorization', '')
-            return auth == f'Bearer {api_token}'
+            ok, _ = self._authenticate(allow_source_token=False)
+            return ok
 
         def _write_cors_headers(self) -> None:
             allowed_origin = _resolve_allowed_cors_origin(self.headers.get('Origin'))
             if allowed_origin:
                 self.send_header('Access-Control-Allow-Origin', allowed_origin)
                 self.send_header('Vary', 'Origin')
-                self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
-                self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+                self.send_header(
+                    'Access-Control-Allow-Headers',
+                    'Content-Type, Authorization, X-API-Key, Idempotency-Key, X-Huaxia-Timestamp, X-Huaxia-Signature',
+                )
+                self.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
 
-        def _send_json(self, code: int, obj: dict, extra_headers: dict[str, str] | None = None) -> None:
-            raw = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        def _send_bytes(
+            self,
+            code: int,
+            content_type: str,
+            raw: bytes,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(code)
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(raw)))
             self._write_cors_headers()
             if extra_headers:
@@ -3468,18 +4192,25 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_json(self) -> dict | None:
+        def _send_json(self, code: int, obj: dict, extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode('utf-8')
+            self._send_bytes(code, 'application/json; charset=utf-8', raw, extra_headers=extra_headers)
+
+        def _read_raw_body(self, *, allow_empty: bool = False) -> bytes | None:
             try:
                 length = int(self.headers.get('Content-Length') or '0')
             except ValueError:
                 self._send_json(400, {'error': 'INVALID_CONTENT_LENGTH'})
                 return None
-            if length <= 0 or length > 160 * 1024 * 1024:
+            if length < 0 or (length == 0 and not allow_empty) or length > 160 * 1024 * 1024:
                 self._send_json(400, {'error': 'INVALID_CONTENT_LENGTH'})
                 return None
+            return self.rfile.read(length) if length > 0 else b''
+
+        def _parse_json_bytes(self, raw_bytes: bytes) -> dict | None:
             try:
                 val = json.loads(
-                    self.rfile.read(length).decode('utf-8'),
+                    raw_bytes.decode('utf-8'),
                     parse_constant=lambda _c: (_ for _ in ()).throw(ValueError('NON_STANDARD_JSON_CONSTANT')),
                 )
                 if not isinstance(val, dict):
@@ -3490,10 +4221,30 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 self._send_json(400, {'error': 'INVALID_JSON'})
                 return None
 
+        def _read_json(self) -> dict | None:
+            raw_bytes = self._read_raw_body(allow_empty=False)
+            if raw_bytes is None:
+                return None
+            return self._parse_json_bytes(raw_bytes)
+
         def do_OPTIONS(self):
             self.send_response(204)
             self._write_cors_headers()
             self.end_headers()
+
+        def do_DELETE(self):
+            if not self._check_auth():
+                return self._send_json(401, {'error': 'UNAUTHORIZED'})
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if path.startswith('/v1/sessions/'):
+                parts = [urllib.parse.unquote(p) for p in path[len('/v1/sessions/'):].split('/') if p]
+                if len(parts) == 2:
+                    purge = ((qs.get('purge') or ['0'])[0]) in ('1', 'true', 'yes')
+                    removed = hub.reset_session(parts[0], parts[1], purge=purge)
+                    return self._send_json(200, {'reset': True, 'purged': purge, 'existed': removed, 'domain': parts[0], 'session_id': parts[1]})
+            return self._send_json(404, {'error': 'NOT_FOUND'})
 
         def do_GET(self):
             parsed = urllib.parse.urlsplit(self.path)
@@ -3501,8 +4252,50 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
             qs = urllib.parse.parse_qs(parsed.query)
             if path in ('/healthz', '/v1/health'):
                 return self._send_json(200, hub.health_snapshot())
+            if path in ('/v1/templates/import.xlsx', '/v1/templates/import.csv') or path.startswith('/v1/entities/es-samples/'):
+                # 下载模板与公开示例文件允许前端直接 `<a href>` 或带 token 下载
+                if api_token:
+                    q_tok = (qs.get('api_key') or [''])[0]
+                    if not self._check_auth() and q_tok != api_token:
+                        return self._send_json(401, {'error': 'UNAUTHORIZED'})
+                if path == '/v1/templates/import.xlsx':
+                    return self._send_bytes(
+                        200,
+                        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                        build_template_xlsx_bytes(),
+                        {'Content-Disposition': 'attachment; filename="huaxia_chat_import_template.xlsx"'},
+                    )
+                if path == '/v1/templates/import.csv':
+                    return self._send_bytes(
+                        200,
+                        'text/csv; charset=utf-8',
+                        build_template_csv_bytes(),
+                        {'Content-Disposition': 'attachment; filename="huaxia_chat_import_template.csv"'},
+                    )
+                kind = path[len('/v1/entities/es-samples/'):].strip().lower()
+                sample = read_es_sample_bytes(kind)
+                if sample is None:
+                    return self._send_json(404, {'error': 'SAMPLE_NOT_FOUND'})
+                fname, sbytes = sample
+                return self._send_bytes(
+                    200,
+                    'text/plain; charset=utf-8',
+                    sbytes,
+                    {'Content-Disposition': f'attachment; filename="{fname}"'},
+                )
+
             if not self._check_auth():
                 return self._send_json(401, {'error': 'UNAUTHORIZED'})
+            if path == '/v1/meta':
+                return self._send_json(200, hub.meta_snapshot())
+            if path == '/v1/db/stats':
+                return self._send_json(200, hub.db_stats_snapshot())
+            if path == '/v1/presets':
+                dom_filter = ((qs.get('domain') or [''])[0]).strip().lower()
+                items = [p for p in preset_catalog if not dom_filter or p['domain'] == dom_filter]
+                return self._send_json(200, {'presets': items})
+            if path == '/v1/qidian/sources':
+                return self._send_json(200, hub.collector_sources_snapshot())
             if path == '/v1/workflows/config':
                 return self._send_json(200, hub.workflows_config_snapshot())
             if path == '/v1/entities/es-status':
@@ -3512,7 +4305,13 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                     return self._send_json(422, {'error': 'PREVIEW_PARAM_INVALID'})
                 return self._send_json(200, hub.es_service.status_snapshot(preview_per_type=max(0, min(preview, 50))))
             if path == '/v1/sessions':
-                return self._send_json(200, {'sessions': hub.list_sessions()})
+                dom_f = ((qs.get('domain') or [''])[0]).strip().lower() or None
+                try:
+                    lim = int((qs.get('limit') or ['200'])[0]) if 'limit' in qs else None
+                    off = int((qs.get('offset') or ['0'])[0])
+                except ValueError:
+                    return self._send_json(422, {'error': 'LIMIT_PARAM_INVALID'})
+                return self._send_json(200, {'sessions': hub.list_sessions(domain=dom_f, limit=lim, offset=off)})
             if path.startswith('/v1/sessions/'):
                 parts = [urllib.parse.unquote(p) for p in path[len('/v1/sessions/'):].split('/') if p]
                 if len(parts) == 2:
@@ -3520,33 +4319,115 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                     if detail is None:
                         return self._send_json(404, {'error': 'SESSION_NOT_FOUND'})
                     return self._send_json(200, detail)
+            if path == '/v1/messages':
+                if hub.db_store is None:
+                    return self._send_json(200, {'total': 0, 'limit': 50, 'offset': 0, 'items': [], 'db_enabled': False})
+                try:
+                    lim = int((qs.get('limit') or ['50'])[0])
+                    off = int((qs.get('offset') or ['0'])[0])
+                except ValueError:
+                    return self._send_json(422, {'error': 'LIMIT_PARAM_INVALID'})
+                res = hub.db_store.query_messages(
+                    domain=((qs.get('domain') or [''])[0]).strip() or None,
+                    session_id=((qs.get('session_id') or [''])[0]).strip() or None,
+                    status=((qs.get('status') or [''])[0]).strip() or None,
+                    keyword=((qs.get('q') or [''])[0]).strip() or None,
+                    limit=lim,
+                    offset=off,
+                )
+                return self._send_json(200, res)
+            if path == '/v1/inquiries':
+                if hub.db_store is None:
+                    return self._send_json(200, {'total': 0, 'limit': 50, 'offset': 0, 'items': [], 'db_enabled': False})
+                try:
+                    lim = int((qs.get('limit') or ['50'])[0])
+                    off = int((qs.get('offset') or ['0'])[0])
+                except ValueError:
+                    return self._send_json(422, {'error': 'LIMIT_PARAM_INVALID'})
+                raw_deal = ((qs.get('is_deal') or [''])[0]).strip().lower()
+                is_deal_f = None if not raw_deal else (raw_deal in ('1', 'true', 'yes'))
+                res = hub.db_store.query_inquiries(
+                    domain=((qs.get('domain') or [''])[0]).strip() or None,
+                    session_id=((qs.get('session_id') or [''])[0]).strip() or None,
+                    status=((qs.get('status') or [''])[0]).strip() or None,
+                    bond_code=((qs.get('bond_code') or [''])[0]).strip() or None,
+                    is_deal=is_deal_f,
+                    limit=lim,
+                    offset=off,
+                )
+                return self._send_json(200, res)
+            if path.startswith('/v1/inquiries/') and path.endswith('/revisions'):
+                middle = path[len('/v1/inquiries/') : -len('/revisions')].strip('/')
+                parts = [urllib.parse.unquote(p) for p in middle.split('/') if p]
+                if len(parts) == 3:
+                    if hub.db_store is None:
+                        return self._send_json(200, {'revisions': []})
+                    revs = hub.db_store.get_inquiry_revisions(parts[0], parts[1], parts[2])
+                    return self._send_json(200, {'revisions': revs})
             if path == '/v1/deliveries':
                 route = (qs.get('route') or [None])[0]
                 sid = (qs.get('session_id') or [None])[0]
+                dom_f = ((qs.get('domain') or [''])[0]).strip() or None
+                st_f = ((qs.get('status') or [''])[0]).strip() or None
                 try:
                     limit = int((qs.get('limit') or ['100'])[0])
+                    offset = int((qs.get('offset') or ['0'])[0])
                 except ValueError:
                     return self._send_json(422, {'error': 'LIMIT_PARAM_INVALID'})
                 return self._send_json(200, {
-                    'deliveries': hub.pusher.list_deliveries(route=route, session_id=sid, limit=limit),
+                    'deliveries': hub.pusher.list_deliveries(
+                        route=route,
+                        session_id=sid,
+                        limit=limit,
+                        domain=dom_f,
+                        status=st_f,
+                        offset=offset,
+                    ),
                     'stats': hub.pusher.stats_snapshot(),
                 })
             return self._send_json(404, {'error': 'NOT_FOUND'})
 
         def do_POST(self):
-            if not self._check_auth():
-                return self._send_json(401, {'error': 'UNAUTHORIZED'})
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
-            if path == '/v1/entities/es-sync-upload':
+
+            # 1. 上游通用 Webhook 接入（允许使用 HMAC 签名鉴权或 Bearer Token）
+            if path == '/v1/integrations/webhook/messages':
+                if not hub.upstream_webhook_secret and not self._check_auth():
+                    return self._send_json(401, {'error': 'UNAUTHORIZED'})
+                raw_wh = self._read_raw_body(allow_empty=False)
+                if raw_wh is None:
+                    return
+                body_wh = self._parse_json_bytes(raw_wh)
+                if body_wh is None:
+                    return
+                mode_q = ((qs.get('mode') or [''])[0]).strip().lower() or None
                 try:
-                    length = int(self.headers.get('Content-Length') or '0')
-                except ValueError:
-                    return self._send_json(400, {'error': 'INVALID_CONTENT_LENGTH'})
-                if length <= 0 or length > 160 * 1024 * 1024:
-                    return self._send_json(400, {'error': 'INVALID_CONTENT_LENGTH'})
-                raw_bin = self.rfile.read(length)
+                    w_code, w_obj = hub.receive_webhook_messages(
+                        body_wh,
+                        raw_bytes=raw_wh,
+                        timestamp_hdr=self.headers.get('X-Huaxia-Timestamp'),
+                        signature_hdr=self.headers.get('X-Huaxia-Signature'),
+                        ingest_mode=mode_q or str(body_wh.get('ingest_mode') or 'sync'),
+                    )
+                    return self._send_json(w_code, w_obj)
+                except (ValueError, FileNotFoundError) as ve:
+                    return self._send_json(422, {'error': str(ve)})
+                except Exception as exc:
+                    hub.logger.exception('[ERROR] unhandled exception on %s', path)
+                    return self._send_json(500, {'error': f'{type(exc).__name__}:{exc}'})
+
+            # 2. 企点批次与实体模糊匹配支持多席位专属密钥鉴权
+            allow_src_tok = path in ('/v1/qidian/batches', '/v1/entities/fuzzy-match')
+            authed, bound_source = self._authenticate(allow_source_token=allow_src_tok)
+            if not authed:
+                return self._send_json(401, {'error': 'UNAUTHORIZED'})
+
+            if path == '/v1/entities/es-sync-upload':
+                raw_bin = self._read_raw_body(allow_empty=False)
+                if raw_bin is None:
+                    return
                 fname = (qs.get('filename') or ['upload.zip'])[0]
                 replace_t = ((qs.get('replace_type') or ['1'])[0]) != '0'
                 push_rem = ((qs.get('push_remote') or ['1'])[0]) != '0'
@@ -3570,14 +4451,81 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                     hub.logger.exception('[ERROR] unhandled exception on %s', path)
                     return self._send_json(500, {'error': f'{type(exc).__name__}:{exc}'})
 
+            if path in ('/v1/imports/parse-file', '/v1/imports/batch-file'):
+                raw_file = self._read_raw_body(allow_empty=False)
+                if raw_file is None:
+                    return
+                fname = (qs.get('filename') or [''])[0]
+                try:
+                    msgs = decode_uploaded_messages(fname, raw_file)
+                    if path == '/v1/imports/parse-file':
+                        return self._send_json(200, {'messages': msgs, 'count': len(msgs)})
+                    dom = ((qs.get('domain') or ['spot_bond'])[0]).strip() or 'spot_bond'
+                    reset_before = ((qs.get('reset') or ['1'])[0]) == '1'
+                    out = hub.parse_batch(msgs, default_domain=dom, reset_before=reset_before)
+                    return self._send_json(200, out)
+                except ValueError as ve:
+                    return self._send_json(422, {'error': str(ve)})
+                except Exception as exc:
+                    hub.logger.exception('[ERROR] unhandled exception on %s', path)
+                    return self._send_json(500, {'error': f'{type(exc).__name__}:{exc}'})
+
+            if path in ('/v1/deliveries/drain', '/v1/qidian/drain') or (
+                path.startswith('/v1/deliveries/') and path.endswith('/retry')
+            ):
+                raw_opt = self._read_raw_body(allow_empty=True)
+                if raw_opt is None:
+                    return
+                body_opt = self._parse_json_bytes(raw_opt) if raw_opt else {}
+                if body_opt is None:
+                    return
+                try:
+                    if path == '/v1/deliveries/drain':
+                        cnt = hub._bg_coordinator.drain_deliver(max_items=int(body_opt.get('max_items') or 100))
+                        return self._send_json(200, {'drained': cnt, 'stats': hub.pusher.stats_snapshot()})
+                    if path == '/v1/qidian/drain':
+                        res_d = hub.drain_async_queues(max_items=int(body_opt.get('max_items') or 200))
+                        return self._send_json(200, res_d)
+                    did = urllib.parse.unquote(path[len('/v1/deliveries/') : -len('/retry')].strip('/'))
+                    retried = hub.pusher.retry_delivery_by_id(did)
+                    if retried is None:
+                        return self._send_json(404, {'error': 'DELIVERY_NOT_FOUND'})
+                    return self._send_json(200, {'retried': True, 'delivery': retried})
+                except ValueError as ve:
+                    return self._send_json(422, {'error': str(ve)})
+
             body = self._read_json()
             if body is None:
                 return
             try:
                 if path == '/v1/qidian/batches':
-                    gw_src = self.headers.get('X-Huaxia-Verified-Source')
-                    q_code, q_obj, q_hdrs = hub.receive_qidian_batch(body, authed_source_id=gw_src.strip() if gw_src else None)
+                    mode_q = ((qs.get('mode') or [''])[0]).strip().lower() or None
+                    q_code, q_obj, q_hdrs = hub.receive_qidian_batch(
+                        body,
+                        authed_source_id=bound_source,
+                        ingest_mode=mode_q,
+                    )
                     return self._send_json(q_code, q_obj, extra_headers=q_hdrs)
+                if path == '/v1/qidian/sources/routing':
+                    return self._send_json(200, hub.update_source_routing(body))
+                if path == '/v1/imports/parse-text':
+                    msgs = parse_four_column_text(body.get('text') or '')
+                    return self._send_json(200, {'messages': msgs, 'count': len(msgs)})
+                if path == '/v1/imports/batch-text':
+                    msgs = parse_four_column_text(body.get('text') or '')
+                    out = hub.parse_batch(
+                        msgs,
+                        default_domain=str(body.get('domain') or 'spot_bond'),
+                        reset_before=bool(body.get('reset_before', True)),
+                    )
+                    return self._send_json(200, out)
+                if path == '/v1/presets/run':
+                    pid = str(body.get('preset_id') or '')
+                    if pid not in preset_map:
+                        return self._send_json(404, {'error': f'UNKNOWN_PRESET:{pid}'})
+                    dom, msgs = preset_map[pid]
+                    out = hub.parse_batch(msgs, default_domain=dom, reset_before=True)
+                    return self._send_json(200, {'domain': dom, 'preset_id': pid, 'batch': out})
                 if path == '/v1/messages/parse':
                     out = hub.parse_message(body)
                     return self._send_json(200, out)
@@ -3592,14 +4540,18 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 if path == '/v1/sessions/reset':
                     dom = str(body.get('domain') or 'spot_bond')
                     sid = str(body.get('session_id') or '')
-                    removed = hub.reset_session(dom, sid)
-                    return self._send_json(200, {'reset': True, 'existed': removed, 'domain': dom, 'session_id': sid})
+                    purge = bool(body.get('purge', False))
+                    removed = hub.reset_session(dom, sid, purge=purge)
+                    return self._send_json(200, {'reset': True, 'purged': purge, 'existed': removed, 'domain': dom, 'session_id': sid})
                 if path == '/v1/downstream/config':
                     urls = hub.pusher.update_endpoints(
                         inquiry_url=body.get('inquiry_url'),
                         deal_url=body.get('deal_url'),
                         batch_quote_url=body.get('batch_quote_url'),
+                        money_result_url=body.get('money_result_url'),
                     )
+                    if hub.db_store is not None:
+                        hub.db_store.save_config('downstream_endpoints', urls)
                     return self._send_json(200, {'updated': True, 'endpoints': urls})
                 if path == '/v1/workflows/config':
                     snap = hub.update_workflows_config(body)
@@ -3692,17 +4644,24 @@ def build_hub_from_env(logger: logging.Logger, env_file_path: Path | None = None
             res_dsl = (p_dsl if p_dsl.is_absolute() else (ROOT / p_dsl)).resolve()
             if not _is_forbidden_sensitive_path(p_dsl, res_dsl, raw_is_abs=p_dsl.is_absolute()):
                 _INITIAL_ENV_DSL_DIRS.add(res_dsl.parent)
+    raw_data_dir = os.environ.get('MSG_RECEIVER_DATA_DIR', str(ROOT / 'outputs' / 'msg_receiver_runtime'))
+    data_dir = Path(raw_data_dir) if Path(raw_data_dir).is_absolute() else (ROOT / raw_data_dir)
+    db_store = build_relational_store_from_env(default_data_dir=data_dir)
+    source_auth = SourceAuthRegistry.from_env()
     pusher = ThreeRouteDownstreamPusher(
         inquiry_url=os.environ.get('DOWNSTREAM_INQUIRY_URL'),
         deal_url=os.environ.get('DOWNSTREAM_DEAL_URL'),
         batch_quote_url=os.environ.get('DOWNSTREAM_BATCH_QUOTE_URL'),
+        money_result_url=os.environ.get('DOWNSTREAM_MONEY_URL'),
         api_key=os.environ.get('DOWNSTREAM_API_KEY', 'huaxia-downstream-token'),
+        signing_secret=os.environ.get('DOWNSTREAM_SIGNING_SECRET'),
         timeout=int(os.environ.get('DOWNSTREAM_TIMEOUT_SECONDS', '10')),
+        max_attempts=int(os.environ.get('OUTBOX_MAX_ATTEMPTS', '8')),
+        retry_base_ms=int(os.environ.get('OUTBOX_RETRY_BASE_MS', '1500')),
         ca_file=os.environ.get('HTTP_CA_FILE'),
+        db_store=db_store,
         logger=logger,
     )
-    raw_data_dir = os.environ.get('MSG_RECEIVER_DATA_DIR', str(ROOT / 'outputs' / 'msg_receiver_runtime'))
-    data_dir = Path(raw_data_dir) if Path(raw_data_dir).is_absolute() else (ROOT / raw_data_dir)
     raw_es_sync = (os.environ.get('ES_SYNC_DIR') or os.environ.get('SYNC_DATA_DIR') or '').strip()
     if raw_es_sync:
         es_sync_dir = Path(raw_es_sync) if Path(raw_es_sync).is_absolute() else (ROOT / raw_es_sync)
@@ -3743,6 +4702,11 @@ def build_hub_from_env(logger: logging.Logger, env_file_path: Path | None = None
         max_workers=int(os.environ.get('PARSE_WORKERS', '8')),
         pusher=pusher,
         es_service=es_srv,
+        db_store=db_store,
+        source_auth=source_auth,
+        qidian_ingest_mode=os.environ.get('QIDIAN_INGEST_MODE', 'sync'),
+        upstream_webhook_secret=os.environ.get('UPSTREAM_WEBHOOK_SECRET'),
+        start_background_workers=start_background_tasks,
         journal_path=data_dir / 'sessions_journal.jsonl',
         logger=logger,
     )
