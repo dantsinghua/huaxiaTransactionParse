@@ -1,0 +1,171 @@
+{
+  "status": "passed",
+  "scope": "仅数据产物结构、来源、标签不变量；不运行产品/guard/模型",
+  "gold_total": 491,
+  "original_total": 963,
+  "checks": [
+    {
+      "check": "formal_schema_and_label_validation",
+      "result": "passed"
+    },
+    {
+      "check": "originals_are_exactly_partitioned_into_gold_and_unannotated",
+      "result": "passed"
+    },
+    {
+      "check": "csv_row_counts_and_unannotated_blanks",
+      "result": "passed"
+    },
+    {
+      "check": "csv_expected_json_roundtrip",
+      "result": "passed"
+    },
+    {
+      "check": "all_19_original_result_tables_have_every_code_and_duplicate_row",
+      "result": "passed"
+    },
+    {
+      "check": "same_normalized_input_and_direction_have_consistent_fixed_labels",
+      "result": "passed"
+    },
+    {
+      "check": "project_local_display_metadata_equals_live_source_xlsx",
+      "result": "passed"
+    },
+    {
+      "check": "full_source_extract_copy_is_byte_identical",
+      "result": "passed"
+    },
+    {
+      "check": "generated_artifact_manifest_checksums",
+      "result": "passed"
+    },
+    {
+      "check": "repeat_build_is_byte_identical_including_all_10_pngs",
+      "result": "passed"
+    },
+    {
+      "check": "images_jsonl_matches_both_readmes_and_gold_subset",
+      "result": "passed"
+    },
+    {
+      "check": "all_25_numeric_only_cases_are_chat",
+      "result": "passed"
+    },
+    {
+      "check": "all_277_explicit_direction_items_have_huaxia_direction",
+      "result": "passed"
+    },
+    {
+      "check": "decimal_rate_default_and_explicit_amount_priority",
+      "result": "passed"
+    },
+    {
+      "check": "canonical_code_market_separation",
+      "result": "passed"
+    },
+    {
+      "check": "only_authorized_bond_representation_changed",
+      "result": "passed"
+    },
+    {
+      "check": "all_19_original_result_code_multiplicities_preserved_after_normalization",
+      "result": "passed"
+    },
+    {
+      "check": "csv_and_images_match_final_gold",
+      "result": "passed"
+    }
+  ],
+  "negative_checks": [
+    {
+      "check": "lowercase_kind",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "opposite_huaxia_direction",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "explicit_direction_with_missing_huaxia_direction",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "raw_rating_not_in_source",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "invented_total_for_amount_parts",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "boolean_eligibility",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "parent_child_split_leak",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "chat_with_business_items",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "synthetic_image_does_not_copy_parent_answer",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "original_text_not_source_cell",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "duplicate_case_id",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "invalid_request_kind",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "sender_metadata_inconsistency",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "invalid_tenor_spelling",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "bond_code_with_market_suffix",
+      "result": "rejected_as_expected"
+    },
+    {
+      "check": "missing_explicit_market",
+      "result": "rejected_as_expected"
+    }
+  ],
+  "negative_check_count": 16,
+  "build_command": "python3 scripts/build_dataset.py --synthetic-images",
+  "ast_validation": [
+    "scripts/build_dataset.py",
+    "datasets/annotations.py"
+  ],
+  "manifest_sha256": "1fbf563830f01e1dab84a0b581d1e58f520b32718afc3bf9f962d31de0e0cbfe",
+  "source_xlsx_sha256": "b9984c072eda24452d9a9d30b749a2ccf9420eba80d69a6a908aa4958ffcdd55",
+  "visual_spot_check": [
+    "synthetic_05.png中文账户要素清晰，无截断",
+    "synthetic_07.png两行券结果及通过/不通过清晰"
+  ],
+  "not_executed": [
+    "被测产品提取功能测试",
+    "模型批测",
+    "真实微信图片视觉测试",
+    "业务人员验收"
+  ],
+  "gold_sha256": "701cc6d72c0eebd1160ae83680132102dc66c53fa06558f4f3c2edf1cb47641b",
+  "images_manifest_cases": 10,
+  "numeric_only_cases": 25,
+  "explicit_direction_items": 277,
+  "final_labels_unchanged": false,
+  "explicit_ib_bond_items": 210,
+  "final_label_change": "仅bond_code去.IB后缀并保留market=IB；明示对手机构主体及其他真值完全不变"
+}

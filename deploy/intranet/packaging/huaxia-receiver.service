@@ -1,0 +1,19 @@
+[Unit]
+Description=Huaxia Qidian message receiver
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=huaxia
+Group=huaxia
+WorkingDirectory=/opt/Huaxia-Receiver-Linux-x86_64
+ExecStart=/opt/Huaxia-Receiver-Linux-x86_64/receiver run
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,161 @@
+{
+  "schema_version": "1.0",
+  "annotation_method": "固定人工语义标注；无被测代码/模型调用；构建器仅展开夹具与校验",
+  "source_workbook": "/mnt/d/Program Files/Tencent/Saved Files/xwechat_files/wxid_gxa7gpsglery21_83aa/msg/file/2026-11/资金语料_脱敏版20261110.xlsx",
+  "source_workbook_sha256": "b9984c072eda24452d9a9d30b749a2ccf9420eba80d69a6a908aa4958ffcdd55",
+  "source_extract": "/mnt/c/Users/anlin/Desktop/盈米/蜂鸟项目/华夏理财/datasets/source-extract.json",
+  "source_extract_sha256": "50142e0ad0197ee71b9a3818a247c65ebc8ea7c6f93122a3d2b766c874f9d023",
+  "contract_sha256": "b6a6e7677fe331c197013ba8fb3526d5a8a2cd9f4629e6bf80ac8c80b2c48c00",
+  "annotations_sha256": "f340341d5bc34ef48d97e4768433f94a9423ca09d5f85733a5235a93870a40a0",
+  "build_script_sha256": "7c22e55da27b17e5e13bcb7604f21e6b68840fb60eee49ede7505f58931f1257",
+  "source_workbook_metadata_sha256": "ff2dba421ffdff67de4cbbbc6c60810f79dffbaeaffe73401447bc902e9207b7",
+  "prompt_contract_sha256": "cc315343b1aac8e8acee6644c7cdcbb53c4fa59e3d31bfaeaf30ad69369126dc",
+  "original_total": 963,
+  "original_by_sheet": {
+    "报价行情-正回购": 68,
+    "报价行情-逆回购": 10,
+    "询价结果-正回购": 253,
+    "询价结果-逆回购": 595,
+    "对券": 19,
+    "验券": 18
+  },
+  "original_unique_visible_text": 800,
+  "independent_scenario_rows": 115,
+  "independent_scenario_gold": 109,
+  "gold_total": 491,
+  "gold_by_sample_type": {
+    "original": 314,
+    "expanded": 167,
+    "synthetic_image": 10
+  },
+  "gold_original_by_sheet": {
+    "报价行情-正回购": 62,
+    "报价行情-逆回购": 10,
+    "验券": 18,
+    "对券": 19,
+    "询价结果-正回购": 108,
+    "询价结果-逆回购": 97
+  },
+  "gold_by_split": {
+    "dev": 355,
+    "test": 136
+  },
+  "gold_by_intent": {
+    "REPO_QUOTE": 226,
+    "COLLATERAL_REQUEST": 39,
+    "COLLATERAL_RESULT": 52,
+    "REPO_ELEMENTS": 34,
+    "CHAT": 130,
+    "BOND_LIST": 8
+  },
+  "gold_by_status": {
+    "success": 437,
+    "direction_unresolved": 51,
+    "unsupported": 3
+  },
+  "gold_by_direction_metadata": {
+    "received": 371,
+    "sent": 120
+  },
+  "gold_by_content_type": {
+    "text": 481,
+    "image": 10
+  },
+  "unannotated_original_total": 649,
+  "unannotated_by_sheet": {
+    "报价行情-正回购": 6,
+    "询价结果-正回购": 145,
+    "询价结果-逆回购": 498
+  },
+  "unannotated_reasons": {
+    "1.878+0.861+1.538无单位且均为小数；与1.48利率的角色冲突，不能擅补亿。": 1,
+    "0.12+0.4无金额单位，不能擅自解释为亿；整量亦未量化。": 1,
+    "第二行0.3+0.2无单位，不能擅补金额单位。": 1,
+    "1.16+1.11无单位，不能擅自转换为亿。": 1,
+    "首段最低可押aa+ppn与aappn并列，AA/AA+准入语义不确定；虽分档价格已可表达，完整押券条件仍不能伪造。": 1,
+    "0.1+0.15缺单位；不看二永条件尚未完整标注。": 1,
+    "未完成该条单消息的逐字段人工标注；不能借用前后聊天、整段询价结果或主数据历史补答案。": 635,
+    "仅有图片/表情占位路径，未提供原图像素；不能将占位文本当图片识别答案。": 5,
+    "消息含图片或表情占位，未获得原图；尚未逐项人工标注可见文字。": 3
+  },
+  "percent_display_recovery": [
+    {
+      "source_sheet": "询价结果-逆回购",
+      "source_cell": "K8",
+      "stored": "0.0145",
+      "display": "1.45%"
+    },
+    {
+      "source_sheet": "询价结果-逆回购",
+      "source_cell": "K14",
+      "stored": "0.0143",
+      "display": "1.43%"
+    },
+    {
+      "source_sheet": "询价结果-逆回购",
+      "source_cell": "K130",
+      "stored": "0.0155",
+      "display": "1.55%"
+    },
+    {
+      "source_sheet": "询价结果-逆回购",
+      "source_cell": "K194",
+      "stored": "0.02",
+      "display": "2.00%"
+    },
+    {
+      "source_sheet": "询价结果-逆回购",
+      "source_cell": "K299",
+      "stored": "0.0158",
+      "display": "1.58%"
+    },
+    {
+      "source_sheet": "询价结果-逆回购",
+      "source_cell": "K453",
+      "stored": "0.0158",
+      "display": "1.58%"
+    },
+    {
+      "source_sheet": "询价结果-逆回购",
+      "source_cell": "K646",
+      "stored": "0.0148",
+      "display": "1.48%"
+    },
+    {
+      "source_sheet": "询价结果-逆回购",
+      "source_cell": "K712",
+      "stored": "0.0152",
+      "display": "1.52%"
+    }
+  ],
+  "original_image_placeholder_count": 10,
+  "source_images_used": 0,
+  "split_policy": "父子与去空白忽略大小写后的重复全文连通分组；组ID SHA256首8位mod5=0为test，其余dev。不声称整个聊天会话隔离。",
+  "expected_semantics": "省略字段等于contract默认值，参与评分；证据文本由guard检查原文依据，不要求逐字匹配gold。",
+  "item_kind_enum": [
+    "REPO_QUOTE",
+    "REPO_ELEMENTS",
+    "COLLATERAL_REQUEST",
+    "COLLATERAL_RESULT",
+    "BOND_LIST"
+  ],
+  "limitations": [
+    "115为独立场景表行数，含重复文本，不声称115种互异语义。",
+    "独立场景表未记录收发，原始gold采用明确received夹具；原文方向不明时不从表名推断。",
+    "未标注原始逐行列于unannotated_originals.jsonl；没有全量标准答案。",
+    "图片路径是文本占位，未读取或宣称拥有图片。含可读表格的文本只标注文字。",
+    "全部为空主数据，不验证历史推断、主数据匹配或真实业务验收。合成图片只验证本地产物可读取，不代表视觉模型已通过。",
+    "本任务只校验数据结构与固定标签，不运行被测提取器，不报告模型准确率。"
+  ],
+  "validation": {
+    "structure_and_labels": "passed",
+    "parent_split_consistency": "passed",
+    "normalized_duplicate_split_consistency": "passed",
+    "raw_source_count": "passed",
+    "formal_kind_enum": "passed",
+    "all_six_intents_each_split": "passed",
+    "eligibility_enum": "passed",
+    "raw_fields_are_source_substrings": "passed",
+    "bond_code_market_separation": "passed"
+  }
+}

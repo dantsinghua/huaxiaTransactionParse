@@ -1,0 +1,13 @@
+[Unit]
+Description=Huaxia Android dedicated container runtime
+Requires=hx-slirp.service
+After=hx-slirp.service
+PartOf=hx-netns.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=/usr/bin/nsenter --no-fork --net=/run/huaxia-qidian/netns /usr/bin/containerd --config /etc/huaxia/containerd.toml --root /var/lib/huaxia-qidian/containerd --state /run/huaxia-qidian/containerd --address /run/huaxia-qidian/containerd.sock
+Delegate=yes
+TimeoutStartSec=90
+TasksMax=infinity

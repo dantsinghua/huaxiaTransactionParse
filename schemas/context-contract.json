@@ -1,0 +1,166 @@
+{
+  "schema_version": "context-1.0",
+  "confirmation_policy": "complete_evidence_backed_terms",
+  "confirmation_scope": "parsed_terms_not_executed_trade",
+  "state": {
+    "version": 0,
+    "quotes": [],
+    "inquiries": [],
+    "focus_id": null,
+    "pending_question": null
+  },
+  "local_institution": "华夏理财",
+  "inquiry_fields": [
+    "our_account_raw",
+    "funding_direction",
+    "huaxia_repo_direction",
+    "tenor",
+    "amount_wan",
+    "rate_pct",
+    "counterparty_account_raw",
+    "counterparty_institution_raw",
+    "our_trader_raw",
+    "counterparty_trader_raw"
+  ],
+  "funding_direction_basis": "local_side",
+  "required_fields": [
+    "our_account_raw",
+    "funding_direction",
+    "tenor",
+    "amount_wan",
+    "rate_pct"
+  ],
+  "borrow_additional_required": [
+    "counterparty_account_raw"
+  ],
+  "statuses": [
+    "draft",
+    "needs_clarification",
+    "confirmed",
+    "cancelled"
+  ],
+  "message_required": [
+    "message_id",
+    "conversation_id",
+    "source_account_id",
+    "sender_id",
+    "message_direction",
+    "message_time",
+    "raw_text"
+  ],
+  "message_direction": [
+    "sent",
+    "received"
+  ],
+  "events": [
+    "quote",
+    "open",
+    "update",
+    "cancel",
+    "question",
+    "ack",
+    "collateral",
+    "noop",
+    "ambiguous"
+  ],
+  "event_fields": [
+    "event_type",
+    "target_id",
+    "fields",
+    "clear_fields",
+    "field_sources",
+    "source_message_ids",
+    "reason",
+    "question_field",
+    "direction_subject",
+    "amount_delta_wan",
+    "resolve_issues"
+  ],
+  "evidence_kinds": [
+    "explicit",
+    "same_inquiry_context",
+    "matched_quote",
+    "explicit_delta",
+    "contextual_rate_shorthand"
+  ],
+  "scope": {
+    "chat_sending": false,
+    "trade_execution": false,
+    "automatic_account_allocation": false,
+    "mutate_qidian_database": false,
+    "use_gpt": false
+  },
+  "direction_question_policy": "extract_receiver_proposed_direction_without_implying_acceptance",
+  "message_outputs": [
+    "current_results",
+    "final_results",
+    "quote_results",
+    "changes",
+    "message_intents",
+    "message_items",
+    "collateral_results",
+    "business_records",
+    "message_analysis",
+    "amendment_results"
+  ],
+  "collateral_output": {
+    "record_fields_source": "schemas/contract.json request_defaults / bond_group_defaults / bond_defaults",
+    "snapshot_field": "collateral_results",
+    "message_delta_field": "message_items",
+    "dify_end_field": "collateral_results_json",
+    "verification_status": "not_executed",
+    "extraction_status": [
+      "parsed",
+      "needs_review"
+    ],
+    "raw_text_only_missing_image": "retain_visible_facts_and_require_review",
+    "reply_binding": "unique same-scope request with bonds and compatible group sender; otherwise unresolved"
+  },
+  "quote_condition_schema": "schemas/quote-conditions.json",
+  "quote_fields_extra": [
+    "tenor_min",
+    "tenor_max",
+    "tenor_options",
+    "min_ticket_wan",
+    "collateral_types",
+    "rating_requirement_raw",
+    "issuer_requirements_raw",
+    "account_requirements_raw",
+    "counterparty_requirements_raw",
+    "custody_market",
+    "tags",
+    "other_requirements_raw",
+    "additional_conditions",
+    "pricing_conditions"
+  ],
+  "quote_condition_policy": {
+    "money_unit": "万元",
+    "spread_unit": "bp",
+    "rate_unit": "percentage_points",
+    "strict_less_than": "lt excludes equality",
+    "derived_rate": "Decimal(base_rate_pct)+Decimal(add_bp)/100",
+    "base_missing": "rate_expression retains x.xx; effective_rate_pct null",
+    "auto_inherit_conditional_base": false,
+    "unconfirmed_semantics": "preserve raw values and unresolved field paths"
+  },
+  "amendment_policy": {
+    "quote_identity": "Stable business_records[].quote_id; source message IDs link to exact records, not latest focus.",
+    "review": "All calculated amendments remain needs_clarification; candidate fields and baseline are separate.",
+    "target_order": [
+      "validated quoted-message relation",
+      "explicit target_quote_id",
+      "unambiguous current-context evidence"
+    ],
+    "quoted_non_modification": "A reference alone does not change intent or financial fields.",
+    "new_intent": "Explicit new inquiry or new quote creates a new ID even when referring to an earlier message.",
+    "unknown_reference": "No fallback to focus; return unresolved and preserve all records.",
+    "deduplication": "Same message identity never applies a delta twice."
+  },
+  "message_optional": [
+    "reply_to_message_id",
+    "reply_reference",
+    "reference_source_account_id",
+    "reference_conversation_id",
+    "target_quote_id"
+  ]
+}

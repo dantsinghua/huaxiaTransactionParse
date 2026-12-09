@@ -1,0 +1,404 @@
+{
+  "type": "object",
+  "properties": {
+    "intents": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "REPO_QUOTE",
+          "REPO_ELEMENTS",
+          "COLLATERAL_REQUEST",
+          "COLLATERAL_RESULT",
+          "BOND_LIST",
+          "CHAT"
+        ]
+      }
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "funding_direction": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "huaxia_repo_direction": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "direction_subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "direction_evidence": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quote_party_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "our_account_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "counterparty_institution_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "counterparty_account_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "our_trader_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "counterparty_trader_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenor_options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tenor_min": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenor_max": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "amount_wan": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "amount_parts_wan": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "amount_min_wan": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "amount_max_wan": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "min_ticket_wan": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "rate_pct": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "pricing_conditions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "amount_lt_wan": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "amount_gte_wan": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "add_bp": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "rate_pct": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "collateral_types": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "condition_raw": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "collateral_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rating_requirement_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer_requirements_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "account_requirements_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "counterparty_requirements_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "custody_market": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "other_requirements_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bond_items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "bond_code": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "market": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "bond_name_raw": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "eligibility": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "discount_raw": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "discount_ratio": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "face_amount_wan": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "quantity": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "quantity_unit": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "discounted_amount_wan": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "rating": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "perpetual_flag": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "reason_raw": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "evidence_text": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "request_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "borrower_account_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lender_account_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "account_type_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "counterparty_grade_raw": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "REPO_QUOTE",
+              "REPO_ELEMENTS",
+              "COLLATERAL_REQUEST",
+              "COLLATERAL_RESULT",
+              "BOND_LIST"
+            ]
+          },
+          "evidence_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "evidence_text"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "transcription": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "processing_status": {
+      "type": "string",
+      "enum": [
+        "success",
+        "direction_unresolved",
+        "unsupported",
+        "parse_error"
+      ]
+    }
+  },
+  "required": [
+    "intents",
+    "items"
+  ],
+  "additionalProperties": false
+}

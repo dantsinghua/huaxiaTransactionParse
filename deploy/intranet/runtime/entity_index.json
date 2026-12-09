@@ -1,0 +1,66 @@
+{
+  "settings": {
+    "index": {
+      "number_of_shards": 1,
+      "number_of_replicas": 1,
+      "analysis": {
+        "analyzer": {
+          "hx_name": {
+            "type": "custom",
+            "tokenizer": "keyword",
+            "filter": ["lowercase"]
+          }
+        }
+      }
+    }
+  },
+  "mappings": {
+    "dynamic": "strict",
+    "properties": {
+      "entity_id": {"type": "keyword"},
+      "entity_type": {"type": "keyword"},
+      "name": {
+        "type": "text",
+        "analyzer": "hx_name",
+        "fields": {"keyword": {"type": "keyword", "ignore_above": 512}}
+      },
+      "short_name": {"type": "keyword", "ignore_above": 512},
+      "code": {"type": "keyword", "ignore_above": 256},
+      "aliases": {
+        "type": "text",
+        "analyzer": "hx_name",
+        "fields": {"keyword": {"type": "keyword", "ignore_above": 512}}
+      },
+      "codes": {"type": "keyword"},
+      "version": {"type": "integer"},
+      "reviewed": {"type": "boolean"},
+      "status": {"type": "keyword"},
+      "active": {"type": "boolean"},
+      "sync_date": {"type": "keyword"},
+      "source_file": {"type": "keyword"},
+      "updated_at": {
+        "type": "date",
+        "format": "strict_date_optional_time||yyyy-MM-dd HH:mm:ss.SSSSSS||yyyy-MM-dd HH:mm:ss"
+      },
+      "metadata": {
+        "dynamic": "strict",
+        "properties": {
+          "active": {"type": "boolean"},
+          "institution_id": {"type": "keyword"},
+          "product_id": {"type": "keyword"},
+          "account_id": {"type": "keyword"},
+          "plan_id": {"type": "keyword"},
+          "institution_code": {"type": "keyword"},
+          "bond_code": {"type": "keyword"},
+          "plan_code": {"type": "keyword"},
+          "account_code": {"type": "keyword"},
+          "account_number": {"type": "keyword"},
+          "product_code": {"type": "keyword"},
+          "trader_code": {"type": "keyword"},
+          "code": {"type": "keyword"},
+          "short_name": {"type": "keyword"}
+        }
+      }
+    }
+  }
+}

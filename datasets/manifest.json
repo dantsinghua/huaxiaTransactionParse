@@ -1,0 +1,26 @@
+{
+  "source_xlsx_sha256": "b9984c072eda24452d9a9d30b749a2ccf9420eba80d69a6a908aa4958ffcdd55",
+  "source_extract_sha256": "50142e0ad0197ee71b9a3818a247c65ebc8ea7c6f93122a3d2b766c874f9d023",
+  "contract_sha256": "b6a6e7677fe331c197013ba8fb3526d5a8a2cd9f4629e6bf80ac8c80b2c48c00",
+  "build_script_sha256": "7c22e55da27b17e5e13bcb7604f21e6b68840fb60eee49ede7505f58931f1257",
+  "annotations_sha256": "f340341d5bc34ef48d97e4768433f94a9423ca09d5f85733a5235a93870a40a0",
+  "files": {
+    "original_messages.jsonl": "ab770962e1a9f16d6685dfae47a75286f72d392d10dccb1c293ab52b9ea7a2c9",
+    "gold.jsonl": "701cc6d72c0eebd1160ae83680132102dc66c53fa06558f4f3c2edf1cb47641b",
+    "images.jsonl": "f8dc6cbae69e81e4f0f7aa4e98cc09a22d67407cf2561a8cde262f0e556659d2",
+    "unannotated_originals.jsonl": "40f9cd3c5aacc9083eacb91603c7f657c8bcd8a8c1f7df5bf0833aac5443dd80",
+    "原始语料-预期JSON-来源.csv": "ac8259d506e584ae9b4caa714ace98fedd0806cae78126cbc80065d9a167c3d9",
+    "coverage.json": "72618e5d8c7f7a6b6560670309bcf3783cd81aa0f7efc134dd708b08d0cedb8d",
+    "synthetic-images-manifest.json": "a15acce59f6a0dc9b6dc5814928053f45f25aad181030245869ff8568f8a96c0",
+    "synthetic_images/synthetic_01.png": "966bc6e3c33bf0e9a4f62ee35acce77c9a77987e01849f27dd46eb87d64984e4",
+    "synthetic_images/synthetic_02.png": "d7faafb5b94af0de1b0c5bd1cc1493aca4ec1fa60db2fe2e63e7bf55304f3c88",
+    "synthetic_images/synthetic_03.png": "23871a3ec84577db4603314b173388a833140cc62607784ec3e3df910b8ba707",
+    "synthetic_images/synthetic_04.png": "2dc0c7b046cfb0507a2d602a9feb479d5db822b6aadc1f978ccdf29f30b64fb1",
+    "synthetic_images/synthetic_05.png": "26b7ea83a26068412b2dd15a2693426b0788b07d9ff11a082254a8a53943233f",
+    "synthetic_images/synthetic_06.png": "4e9a6de3244c99d14ece5f504f485a29c91bfdc94c3ed75ce97cfeaac5c39ff4",
+    "synthetic_images/synthetic_07.png": "11a1b8e87263facc53464044442433b0c6a43b0ef7f41483d5ea4a9cb74d4b34",
+    "synthetic_images/synthetic_08.png": "26917a2d23227ee01c24056ebc463c0015fdbcf7a746a035306d0ee79243502d",
+    "synthetic_images/synthetic_09.png": "694c51ffd5f1f1128edcad928708c96a304140959955ef752952ec8de304fcea",
+    "synthetic_images/synthetic_10.png": "c1aa6efd437a45235a28165d7950ff142bc3e58a60e010bd89000d624fe5de06"
+  }
+}

@@ -1,0 +1,4 @@
+# Intentionally no active sources. Enrol each approved leaf certificate.
+# Syntax: "<issuing CA DN in RFC2253 order>|<certificate serial in hex>" <receiver source_id>;
+# Example only:
+# "CN=Example Collector CA,O=Example|06AF23" source-01;

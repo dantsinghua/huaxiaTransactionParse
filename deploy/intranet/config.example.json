@@ -1,0 +1,16 @@
+{
+  "profile": "intranet",
+  "services": {
+    "qidian_fetch": {"zone": "trader_external_pc", "source_read_only": true},
+    "msg_parser": {"zone": "customer_intranet", "multi_replica_adapter_validated": false},
+    "dify": {"base_url": "https://dify.huaxia.internal/v1", "approved_release": null},
+    "llm_inference": {"base_url": "https://llm.huaxia.internal/v1", "model_id": "Qwen3.8-27B", "weights_and_license_verified": false, "text_validated": false, "vision_validated": false}
+  },
+  "cross_boundary_transport": {"owner": "Huaxia", "mode": "customer_managed", "protocol": null, "authentication": null, "documented_and_tested": false, "supports_original_images": null},
+  "master_data": {"source_owner": "Huaxia", "actual_schema_verified": false, "stable_ids": true, "reviewed_aliases_only": true},
+  "business_database": {"target": "customer_managed_mysql", "adapter_and_restore_validated": false},
+  "network": {"allow_external_model_egress": false, "approved_model_hosts": ["llm.huaxia.internal"], "approved_dify_hosts": ["dify.huaxia.internal"], "runtime_dns_and_firewall_validated": false},
+  "security": {"tls_and_identity_validated": false, "secret_management_validated": false, "rbac_and_audit_validated": false},
+  "acceptance": {"representative_holdout_validated": false, "capacity_10rps_5s_validated": false, "backup_restore_validated": false, "customer_uat_signed": false},
+  "safety": {"automatic_trade_execution": false, "chat_sending": false, "fuzzy_auto_match": false}
+}

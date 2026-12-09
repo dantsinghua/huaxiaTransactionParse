@@ -1,0 +1,8 @@
+{
+  "version": "REPLACE_WITH_APPROVED_SNAPSHOT_VERSION",
+  "records": [
+    {"entity_id": "REPLACE_INSTITUTION_ID", "entity_type": "institution", "name": "标准机构全称待填", "aliases": [], "reviewed": false, "version": 1, "metadata": {"active": false}},
+    {"entity_id": "REPLACE_PRODUCT_ID", "entity_type": "product", "name": "标准产品名称待填", "aliases": [], "reviewed": false, "version": 1, "metadata": {"institution_id": "REPLACE_INSTITUTION_ID", "product_code": "REPLACE_PRODUCT_CODE", "active": false}},
+    {"entity_id": "REPLACE_ACCOUNT_ID", "entity_type": "account", "name": "标准交易账户全称待填", "aliases": [], "reviewed": false, "version": 1, "metadata": {"institution_id": "REPLACE_INSTITUTION_ID", "product_id": "REPLACE_PRODUCT_ID", "account_id": "REPLACE_ACCOUNT_ID", "active": false}}
+  ]
+}

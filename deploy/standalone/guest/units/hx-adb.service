@@ -1,0 +1,8 @@
+[Unit]
+Description=Huaxia private Android display proxy
+Requires=hx-adb.socket
+After=hx-adb.socket hx-docker.service
+PartOf=hx-netns.service
+
+[Service]
+ExecStart=/usr/bin/nsenter --no-fork --net=/run/huaxia-qidian/netns /lib/systemd/systemd-socket-proxyd 127.0.0.1:16789

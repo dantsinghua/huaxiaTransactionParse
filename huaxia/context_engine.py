@@ -1,0 +1,901 @@
+"""Evidence-bound conversation reducer for local Dify; no I/O or chat sending."""
+import copy
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import math
+import re
+import unicodedata
+
+CONTEXT_FIELDS = ('our_account_raw','funding_direction','huaxia_repo_direction','tenor','amount_wan','rate_pct',
+                  'counterparty_account_raw','counterparty_institution_raw','our_trader_raw','counterparty_trader_raw')
+CORE_FIELDS = ('our_account_raw','funding_direction','tenor','amount_wan','rate_pct','counterparty_account_raw')
+NUM = r'\d+(?:\.\d+)?'
+UNITS = {'k':Decimal('.1'),'kw':Decimal('1000'),'w':Decimal('1'),'e':Decimal('10000'),
+         '万':Decimal('1'),'万元':Decimal('1'),'亿':Decimal('10000'),'亿元':Decimal('10000'),'元':Decimal('.0001')}
+
+
+class ContextError(ValueError):
+    pass
+
+
+def _json(value):
+    return json.loads(value) if isinstance(value,str) else copy.deepcopy(value)
+
+
+def _norm(value):
+    return unicodedata.normalize('NFKC',str(value or '')).strip()
+
+
+def _date(message):
+    try:
+        value=datetime.fromisoformat(message['message_time'].replace('Z','+00:00'))
+        if value.tzinfo is None:value=value.replace(tzinfo=timezone(timedelta(hours=8)))
+        return value.astimezone(timezone(timedelta(hours=8))).date().isoformat()
+    except (KeyError,TypeError,ValueError):raise ContextError('MESSAGE_TIME_INVALID') from None
+
+
+def _instant(message):
+    value=datetime.fromisoformat(message['message_time'].replace('Z','+00:00'))
+    if value.tzinfo is None:value=value.replace(tzinfo=timezone(timedelta(hours=8)))
+    return value.astimezone(timezone.utc)
+
+
+def _scope_date(message):
+    day=_date(message)
+    raw=message.get('raw_text','')
+    if re.search(r'昨天|昨日',raw) and re.search(r'更正|修改|写错|改为|改成',raw):
+        return (datetime.fromisoformat(day)-timedelta(days=1)).date().isoformat()
+    return day
+
+
+def validate_message(message):
+    if not isinstance(message,dict):raise ContextError('MESSAGE_OBJECT_REQUIRED')
+    for key in ('message_id','conversation_id','source_account_id','sender_id','message_time'):
+        if not isinstance(message.get(key),str) or not message[key].strip():raise ContextError(key.upper()+'_REQUIRED')
+    if message.get('message_direction') not in ('sent','received'):raise ContextError('MESSAGE_DIRECTION_INVALID')
+    if not isinstance(message.get('raw_text'),str):raise ContextError('RAW_TEXT_REQUIRED')
+    if len(message['raw_text'])>16000:raise ContextError('MESSAGE_TEXT_TOO_LONG')
+    _date(message)
+    return message
+
+
+def initial_state(message):
+    return {'schema_version':'context-1.0','version':0,'conversation_id':message['conversation_id'],
+            'source_account_id':message['source_account_id'],'business_date':_scope_date(message),'quotes':[],
+            'inquiries':[],'focus_id':None,'pending_question':None,'seen_message_ids':[],
+            'sources':{},'last_message_id':None,'issues':[]}
+
+
+def load_state(value, message):
+    state = _json(value) if value else initial_state(message)
+    if not state:
+        state = initial_state(message)
+    if state.get('conversation_id') != message['conversation_id'] or state.get('source_account_id') != message['source_account_id']:
+        raise ContextError('CONVERSATION_SCOPE_MISMATCH')
+    if state.get('business_date') != _scope_date(message) and not (message.get('reply_to_message_id') or message.get('reply_reference')):
+        raise ContextError('BUSINESS_DATE_SCOPE_MISMATCH')
+    if not isinstance(state.get('inquiries'), list) or not isinstance(state.get('quotes'), list):
+        raise ContextError('STATE_SHAPE_INVALID')
+    return state
+
+
+def _id(prefix,message,index):
+    raw=message['source_account_id']+'|'+message['conversation_id']+'|'+message['message_id']+'|'+str(index)
+    return prefix+hashlib.sha256(raw.encode()).hexdigest()[:18]
+
+
+def _collateral_label(value):
+    return bool(isinstance(value,str) and re.fullmatch(r'(?:(?:上清|中债|银行间)?(?:利率|信用)(?:债|券)?|\S{0,16}(?:CD|存单|利率债|信用券)|AAA|AA\+?)',value.strip(),re.I))
+
+
+_PRIVACY_RE = re.compile(r"验证码|登录密码|访问令牌|api[_ -]?key|secret[_ -]?key", re.I)
+
+
+def _privacy_filtered(message):
+    return bool(message.get("privacy_filtered") or any(
+        isinstance(message.get(key), str) and _PRIVACY_RE.search(message[key])
+        for key in ("raw_text", "source_raw_text", "image_transcription")))
+
+
+def _model_projection(value):
+    # Retained audit text is not automatically authorized as model input.
+    if isinstance(value, str):
+        return None if _PRIVACY_RE.search(value) else value
+    if isinstance(value, dict):
+        if value.get("privacy_filtered"):
+            return None
+        return {k: _model_projection(v) for k, v in value.items()
+                if not re.search(r"password|token|secret|api[_ -]?key", k, re.I)}
+    if isinstance(value, list):
+        return [_model_projection(v) for v in value if not isinstance(v, dict) or not v.get("privacy_filtered")]
+    return value
+
+
+def _record_source(state, message):
+    source = {k: message.get(k) for k in ("message_id", "sender_id", "message_direction", "message_time", "raw_text", "conversation_id", "source_account_id", "source_text_complete", "source_raw_text", "reply_to_message_id", "reply_reference", "target_quote_id")}
+    if _privacy_filtered(message):
+        source["privacy_filtered"] = True
+    state.setdefault("sources", {})[message["message_id"]] = source
+
+
+def _source_texts(state, message, source_ids):
+    if not isinstance(source_ids, list) or not source_ids:
+        raise ContextError('FIELD_SOURCE_REQUIRED')
+    sources = []
+    for mid in source_ids:
+        if not isinstance(mid, str):
+            raise ContextError('SOURCE_ID_INVALID')
+        source = message if mid == message['message_id'] else state.get('sources', {}).get(mid)
+        if not source:
+            raise ContextError('SOURCE_NOT_AVAILABLE')
+        if source.get('conversation_id') != message['conversation_id'] or source.get('source_account_id') != message['source_account_id']:
+            raise ContextError('CROSS_CONVERSATION_SOURCE')
+        if _date(source) not in (state['business_date'], _date(message)) and not (message.get('reply_to_message_id') or message.get('reply_reference')):
+            raise ContextError('CROSS_DATE_SOURCE')
+        if _instant(source) > _instant(message):
+            raise ContextError('FUTURE_SOURCE_REFUSED')
+        if message.get('conversation_type') == 'group' and message['message_direction'] == 'received' and (source['message_direction'] == 'received') and (source['sender_id'] != message['sender_id']):
+            raise ContextError('OTHER_GROUP_PARTICIPANT_SOURCE')
+        if _privacy_filtered(source):
+            raise ContextError("PRIVATE_SOURCE_NOT_USABLE")
+        sources.append(source)
+    return sources
+
+
+def _tenor(raw):
+    s=_norm(raw).upper().replace(' ','')
+    if s in ('隔夜','O/N','ON'):return '1D'
+    m=re.fullmatch(r'([1-9]\d*)(D|M|天|日|个月|月)',s)
+    if not m:raise ContextError('TENOR_INVALID')
+    return m[1]+('M' if m[2] in ('M','月','个月') else 'D')
+
+
+def _source_tenors(text):
+    return {_tenor(t) for t in re.findall(r'隔夜|O/N|(?<![A-Za-z])ON(?![A-Za-z])|[1-9]\d*\s*(?:个月|[dDmM天日月])',text,re.I)}
+
+
+def _financial_source(text,field):
+    handler=globals().get('mask_nonfinancial_numbers')
+    if handler is None:
+        from huaxia.source_evidence import mask_nonfinancial_numbers as handler
+    return handler(text,field)
+
+
+def _amounts(text):
+    values=[]
+    s=re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))','',_financial_source(text,'amount_wan'))
+    for m in re.finditer(r'(?<![\d.])('+NUM+r')\s*(?:(kw|k|w|e)(?![A-Za-z0-9])|(亿元|万元|亿|万|元))',s,re.I):
+        values.append(float(Decimal(m[1])*UNITS[(m[2] or m[3]).lower()]))
+    # Unitless integers inside an explicitly monetary statement mean ten-thousands.
+    # Standalone replies need a question binding and are handled separately.
+    if re.search(r'借|出|金额|合计|改成|总计',s):
+        for m in re.finditer(r'(?<![A-Za-z0-9.])([1-9]\d*)(?=\s|[,，。!?？！]|$)',s):
+            if not re.match(r'\s*(?:kw|k|w|e|亿|万|元|天|日|d|m|个月|年|%)',s[m.end():],re.I):
+                values.append(float(m[1]))
+    return values
+
+
+def _rates(text):
+    s=_financial_source(text,'rate_pct')
+    values=[]
+    for m in re.finditer(r'(?<![\d.])('+NUM+r')\s*(%)?',s):
+        before=s[max(0,m.start()-8):m.start()];after=s[m.end():m.end()+5]
+        if re.match(r'\s*(?:bp|kw|k|w|e|亿|万|元|天|日|d|D|m|M|个月|年)',after,re.I):continue
+        if re.search(r'折扣|折算|打折',before) or re.match(r'折',after):continue
+        if '.' in m[1] or m[2]:values.append(float(m[1]))
+    return values
+
+
+def _quote_limits(text):
+    amount=NUM+r'\s*(?:kw|k|w|e|亿元|万元|亿|万|元)'
+    tokens=re.findall(r'(?:起量|起点|最低|至少|最少)\s*('+amount+r')|('+amount+r')\s*(?:起|以上)',text,re.I)
+    limits=[v for pair in tokens for token in pair if token for v in _amounts(token)]
+    marker=bool(re.search(r'起量|起点|最低|至少|最少|[一二三四五六七八九十百千万亿0-9.]+\s*(?:kw|k|w|e|亿|万)\s*起',text,re.I))
+    return {'min_ticket_wan':max(limits) if limits else None,'unresolved_quote_conditions':marker and not limits}
+
+
+def _quote_amount_eligible(quote,amount):
+    if quote.get('superseded_by_quote_id'):return False
+    # Conditional expressions are displayable facts, not an unconditional base
+    # price. A caller must evaluate the amount branch before applying that rate.
+    if quote.get('condition_evaluation_required'):return False
+    if quote.get('unresolved_quote_conditions'):return False
+    minimum=quote.get('min_ticket_wan')
+    return minimum is None or (amount is not None and not isinstance(amount,bool) and amount>=minimum)
+
+
+def _quote_price_eligible(quote,inquiry,state):
+    fields=inquiry['fields']
+    return (quote.get('source_text_complete') is not False and all(_proof_complete(quote['field_sources'].get(k,{}),state) for k in ('funding_direction','tenor','rate_pct')) and _quote_amount_eligible(quote,fields.get('amount_wan')) and
+            quote['fields'].get('tenor')==fields.get('tenor') and quote['fields'].get('funding_direction')==fields.get('funding_direction') and
+            quote['message_direction']!=('sent' if fields.get('funding_direction')=='借' else 'received') and
+            (not inquiry.get('counterparty_sender_id') or quote['message_direction']=='sent' or quote['sender_id']==inquiry['counterparty_sender_id']))
+
+
+def _number(value,key):
+    if isinstance(value,bool) or not isinstance(value,(int,float)):
+        raise ContextError(key.upper()+'_NOT_NUMBER')
+    try:finite=math.isfinite(value)
+    except OverflowError:finite=False
+    if not finite or value<0 or (key=='amount_wan' and value==0):raise ContextError(key.upper()+'_OUT_OF_RANGE')
+
+
+def _proof_complete(proof, state):
+    if not isinstance(proof, dict) or proof.get("evidence_complete") is False:
+        return False
+    ids = proof.get("message_ids")
+    if not isinstance(ids, list) or not ids or any(not isinstance(mid, str) or not mid for mid in ids):
+        return False
+    for mid in ids:
+        source = state.get("sources", {}).get(mid)
+        if not isinstance(source, dict) or not source or source.get("source_text_complete") is False or _privacy_filtered(source):
+            return False
+        if any(state.get(k) is not None and source.get(k) != state[k] for k in ("source_account_id", "conversation_id")):
+            return False
+    return True
+
+
+def _shorthand_basis(state,message):
+    candidates=[]
+    rows=[q for q in state.get('quotes',[]) if q.get('source_text_complete') is not False]+state.get('inquiries',[])
+    for row in rows:
+        price=row.get('fields',{}).get('rate_pct');proof=row.get('field_sources',{}).get('rate_pct',{})
+        if price is None or not _proof_complete(proof,state):continue
+        for mid in proof.get('message_ids',[]):
+            source=state.get('sources',{}).get(mid)
+            if not source or _instant(source)>_instant(message):continue
+            if message.get('conversation_type')=='group' and message['message_direction']=='received' and source['message_direction']=='received' and source['sender_id']!=message['sender_id']:continue
+            if any(int(value)==int(price) for value in _rates(source['raw_text'])):candidates.append((int(price),mid,_instant(source)))
+    if len({c[0] for c in candidates})!=1:return None
+    base,mid,_=max(candidates,key=lambda c:c[2]);return base,mid
+
+
+def _explicit_quote_reprice(raw):
+    return bool(re.fullmatch(r'\s*(?:(?:隔夜|\d+\s*(?:[dDmM天日]|个月))\s*)?(?:涨|降|改为|调整到|报)?\s*\d+\.\d+\s*%?\s*',raw))
+
+
+def _direction_from_source(source,subject):
+    s=_norm(source['raw_text'])
+    # A direct "出不/借吗" question addresses the receiver, not its sender.
+    asked=re.search(r'(?:^|[，,\s]|[\d万亿])(?:你)?(出|借)(?:吗|不)[?？]?$',s)
+    if asked and subject in (None,'sender'):
+        value=asked[1]
+        return value if source['message_direction']=='received' else ('出' if value=='借' else '借')
+    directions=[]
+    if re.search(r'(?<!不)(?<!没)(?<!未)(?<!出)借(?!出|期)|融入|(?:^|[\s，,])收(?=$|\s|资金|隔夜|O/N|ON(?![A-Za-z])|国股|大?整量)',s,re.I):directions.append('借')
+    if re.search(r'(?<!不)(?<!没)(?<!未)借出|(?<!不)(?<!没)(?<!未)出借|(?<!不)(?<!没)(?<!未)(?<!发)(?<!借)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d)|融出',s,re.I):directions.append('出')
+    if not directions:return None
+    if len(set(directions))!=1:return None
+    value=directions[0]
+    local=source['message_direction']=='sent'
+    if subject=='local':
+        if not re.search(r'华夏|本方|我方',s):raise ContextError('LOCAL_SUBJECT_WITHOUT_EVIDENCE')
+        local=True
+    elif subject=='counterparty':
+        if not re.search(r'对方|对手|你|贵司|贵行|出吗|出不',s):raise ContextError('COUNTERPARTY_SUBJECT_WITHOUT_EVIDENCE')
+        local=False
+    elif subject not in (None,'sender'):raise ContextError('DIRECTION_SUBJECT_INVALID')
+    return value if local else ('出' if value=='借' else '借')
+
+
+def _check_field(key,value,sources,state,inquiry,event):
+    text='\n'.join(s['raw_text'] for s in sources)
+    if key.endswith('_raw'):
+        if not isinstance(value,str) or not value.strip() or len(value)>200:raise ContextError('ENTITY_VALUE_INVALID')
+        if _norm(value) not in _norm(text):raise ContextError('ENTITY_NOT_IN_SOURCE')
+        return value.strip()
+    if key=='tenor':
+        value=_tenor(value)
+        tokens=re.findall(r'隔夜|O/N|(?<![A-Za-z])ON(?![A-Za-z])|[1-9]\d*\s*(?:个月|[dDmM天日月])',text,re.I)
+        if value not in [_tenor(t) for t in tokens]:raise ContextError('TENOR_NOT_IN_SOURCE')
+        return value
+    if key=='funding_direction':
+        if value not in ('借','出'):raise ContextError('DIRECTION_INVALID')
+        grounded=[_direction_from_source(s,event.get('direction_subject','sender')) for s in sources]
+        if value not in grounded:raise ContextError('LOCAL_DIRECTION_NOT_GROUNDED')
+        return value
+    if key in ('amount_wan','rate_pct'):
+        _number(value,key)
+        values=_amounts(text) if key=='amount_wan' else _rates(text)
+        if key=='rate_pct':
+            shorthand=re.search(r'^\s*(\d{2})\s*(?:给你|给吧|给|就按)',text)
+            if shorthand:
+                basis=_shorthand_basis(state,sources[0])
+                if basis:values.append(basis[0]+int(shorthand[1])/100)
+        if key=='amount_wan' and re.fullmatch(r'\s*\d+\s*[?？]?\s*',text):
+            pending=state.get('pending_question') or {}
+            if pending.get('question_field')=='amount_wan' and pending.get('target_id')==inquiry.get('inquiry_id'):
+                values.append(float(re.search(r'\d+',text)[0]))
+        if not any(abs(value-x)<1e-8 for x in values):raise ContextError(key.upper()+'_NOT_IN_SOURCE')
+        return value
+    raise ContextError('FIELD_NOT_SUPPORTED')
+
+
+def _inquiry(state,target):
+    found=[x for x in state['inquiries'] if x['inquiry_id']==target]
+    if len(found)!=1:raise ContextError('EXACT_INQUIRY_TARGET_REQUIRED')
+    return found[0]
+
+
+def _missing(fields):
+    required=['our_account_raw','funding_direction','tenor','amount_wan','rate_pct']
+    if fields.get('funding_direction')=='借':required.append('counterparty_account_raw')
+    return [k for k in required if fields.get(k) is None or fields.get(k)=='']
+
+
+def _confirm(inquiry):
+    inquiry['missing_fields']=_missing(inquiry['fields'])
+    if inquiry.get('status')=='cancelled':return
+    if inquiry.get('issues'):inquiry['status']='needs_clarification'
+    elif inquiry['missing_fields']:inquiry['status']='draft'
+    else:inquiry['status']='confirmed'
+    inquiry['confirmation_scope']='parsed_terms_not_executed_trade'
+
+
+def _quote_inheritance(state,inquiry,message):
+    f=inquiry['fields']
+    if inquiry.get('price_under_negotiation') or f.get('rate_pct') is not None or not f.get('tenor') or not f.get('funding_direction'):return
+    quotes=[q for q in state['quotes'] if q.get('source_text_complete') is not False and all(_proof_complete(q['field_sources'].get(k,{}),state) for k in ('funding_direction','tenor','rate_pct')) and q['fields'].get('tenor')==f['tenor'] and
+            q['fields'].get('funding_direction')==f['funding_direction'] and q['fields'].get('rate_pct') is not None and
+            _instant(q)<=_instant(message) and q['message_direction']!=('sent' if f['funding_direction']=='借' else 'received') and
+            (not inquiry.get('counterparty_sender_id') or q['message_direction']=='sent' or q['sender_id']==inquiry['counterparty_sender_id'])]
+    eligible=[q for q in quotes if _quote_amount_eligible(q,f.get('amount_wan'))]
+    if quotes and not eligible:
+        if 'QUOTE_CONDITIONS_UNMET' not in inquiry.setdefault('issues',[]):inquiry['issues'].append('QUOTE_CONDITIONS_UNMET')
+    if eligible:inquiry['issues']=[x for x in inquiry.get('issues',[]) if x!='QUOTE_CONDITIONS_UNMET']
+    quotes=eligible
+    # Counterparty offers for local borrowing; local offers for local lending.
+    if not quotes:return
+    if message.get('conversation_type')=='group' and not inquiry.get('counterparty_sender_id') and len({q['sender_id'] for q in quotes if q['message_direction']=='received'})>1:
+        inquiry.setdefault('issues',[]).append('AMBIGUOUS_GROUP_COUNTERPARTY');return
+    latest=max(_instant(q) for q in quotes)
+    recent=[q for q in quotes if _instant(q)==latest]
+    if len({q['fields']['rate_pct'] for q in recent})!=1:
+        inquiry.setdefault('issues',[]).append('AMBIGUOUS_QUOTE_PRICE');return
+    q=recent[-1]
+    f['rate_pct']=q['fields']['rate_pct']
+    inquiry['field_sources']['rate_pct']={'message_ids':[q['source_message_id']],'kind':'matched_quote','quote_id':q['quote_id']}
+    if q['message_direction']=='received' and not inquiry.get('counterparty_sender_id'):
+        inquiry['counterparty_sender_id']=q['sender_id']
+
+
+def _patch(state,inquiry,fields,sources,event,message):
+    if not isinstance(fields,dict) or set(fields)-set(CONTEXT_FIELDS):raise ContextError('UNKNOWN_INQUIRY_FIELDS')
+    sources=sources or {}
+    changed={}
+    fields=dict(fields)
+    if inquiry['fields'].get('funding_direction') is not None and not re.search(r'借|出|融入|融出|收',message['raw_text']):
+        fields.pop('funding_direction',None)
+    split=state.get('explicit_split') or state.get('explicit_follow_on') or {}
+    if split.get('message_id')==message['message_id'] and fields.get('amount_wan') in _amounts(message['raw_text']) and inquiry.get('inquiry_id')!='quote':
+        sources=dict(sources)
+        for key in ('funding_direction','tenor','rate_pct'):
+            if fields.get(key) is None and inquiry['fields'].get(key) is None and split['fields'].get(key) is not None:
+                fields[key]=split['fields'][key];sources[key]=split['field_sources'].get(key,{}).get('message_ids',[])
+        if not inquiry.get('counterparty_sender_id'):inquiry['counterparty_sender_id']=split.get('counterparty_sender_id')
+    approximate=bool(re.search(NUM+r'\s*(?:kw|k|w|e|亿元|万元|亿|万)\s*(?:多|左右|上下|以上|以下)|(?:大约|大概|约莫)\s*'+NUM,message['raw_text'],re.I))
+    if approximate and len(_amounts(message['raw_text']))==1:
+        fields.pop('amount_wan',None)
+        if re.search(r'改成|改为|金额.*改|量.*改',message['raw_text']) and inquiry['fields'].get('amount_wan') is not None:
+            changed['amount_wan']={'old':inquiry['fields']['amount_wan'],'new':None}
+            inquiry['fields']['amount_wan']=None;inquiry['field_sources'].pop('amount_wan',None)
+    if inquiry.get('inquiry_id')=='quote':
+        if re.search(NUM+r'\s*\+\s*'+NUM,message['raw_text']):fields.pop('amount_wan',None)
+        if fields.get('rate_pct') is not None and fields['rate_pct'] not in _rates(message['raw_text']):fields.pop('rate_pct',None)
+    if re.search(r'^\s*\d{2,3}\s*(?:来|给我)',message['raw_text']):
+        # A two-digit counteroffer question is not a grounded decimal price.
+        fields.pop('rate_pct',None)
+        inquiry['price_under_negotiation']=True
+    if inquiry.get('price_under_negotiation') and not _rates(message['raw_text']) and not re.search(r'^\s*\d{2}\s*(?:给你|给吧|给|就按)',message['raw_text']) and not event.get('resolve_issues'):
+        # A later explanation does not turn an unaccepted shorthand into a price.
+        fields.pop('rate_pct',None)
+    if len(set(_amounts(message['raw_text'])))>1 and re.search(r'待核|哪个正确|金额.*不确定',message['raw_text']):
+        fields={k:v for k,v in fields.items() if k!='amount_wan'}
+        inquiry.setdefault('issues',[]).append('CONFLICTING_AMOUNT_REQUIRES_CLARIFICATION')
+    old_amount=inquiry['fields'].get('amount_wan')
+    amount_base_complete=_proof_complete(inquiry.get('field_sources',{}).get('amount_wan',{}),state)
+    delta=event.get('amount_delta_wan')
+    computed_total=None
+    if delta is not None:
+        if isinstance(delta,bool) or not isinstance(delta,(int,float)) or not math.isfinite(delta) or not old_amount:
+            raise ContextError('AMOUNT_DELTA_INVALID')
+        raw=message['raw_text']
+        if delta>0 and not re.search(r'加|增|多发',raw):raise ContextError('INCREASE_WITHOUT_EVIDENCE')
+        if delta<0 and not re.search(r'减|少发|少借',raw):raise ContextError('DECREASE_WITHOUT_EVIDENCE')
+        amounts=_amounts(raw)
+        if not amounts:
+            amounts=[float(m) for m in re.findall(r'(?:加|增|多发|减|少发|少借)\s*('+NUM+r')',raw)]
+        if not any(abs(abs(delta)-a)<1e-8 for a in amounts):raise ContextError('DELTA_NOT_IN_SOURCE')
+        computed_total=float(Decimal(str(old_amount))+Decimal(str(delta)));_number(computed_total,'amount_wan')
+        if fields.get('amount_wan') is not None and abs(fields['amount_wan']-computed_total)>1e-8:raise ContextError('TOTAL_DELTA_CONFLICT')
+        fields=dict(fields,amount_wan=computed_total)
+    for key,value in fields.items():
+        direction_from_quote=False
+        rate_quote=None
+        shorthand_basis=None
+        if key=='huaxia_repo_direction':continue
+        if value is None:continue
+        unchanged=inquiry['fields'].get(key)==value
+        strengthened=False
+        if unchanged and not event.get('resolve_issues'):
+            prior=inquiry.get('field_sources',{}).get(key,{})
+            if message.get('source_text_complete') is not False and (prior.get('kind')!='explicit' or not _proof_complete(prior,state)):
+                try:
+                    _check_field(key,value,[message],state,inquiry,event)
+                    strengthened=key!='rate_pct' or value in _rates(message['raw_text'])
+                except ContextError:pass
+            if not strengthened:continue
+        ids=sources.get(key) or event.get('source_message_ids') or [message['message_id']]
+        if strengthened:ids=[message['message_id']]
+        if isinstance(ids,list):
+            resolved=[]
+            for mid in ids:
+                quote=next((q for q in state.get('quotes',[]) if q['quote_id']==mid),None) if mid not in state.get('sources',{}) and mid!=message['message_id'] else None
+                resolved.extend((quote.get('field_sources',{}).get(key,{}).get('message_ids') or [quote['source_message_id']]) if quote else [mid])
+            ids=list(dict.fromkeys(resolved))
+        if key=='rate_pct' and event.get('resolve_issues') is True and inquiry.get('issues') and not _rates(message['raw_text']):
+            ordinal=state['inquiries'].index(inquiry)+1
+            word={1:'一',2:'二',3:'三',4:'四',5:'五',6:'六',7:'七',8:'八',9:'九'}.get(ordinal,str(ordinal))
+            explicit=bool(inquiry['fields'].get('our_account_raw') and inquiry['fields']['our_account_raw'] in message['raw_text']) or bool(re.search('第(?:'+str(ordinal)+'|'+word+')笔',message['raw_text']))
+            pending=[h for h in inquiry.get('history',[]) if 'issues' in h.get('changed_fields',{})]
+            if explicit and pending:
+                mid=pending[-1]['message_id'];source=state.get('sources',{}).get(mid,{})
+                rates=set(_rates(source.get('raw_text','')))
+                if rates=={value} and re.search(r'改|调整|价格|利率',source.get('raw_text','')):
+                    ids=list(dict.fromkeys(ids+[mid]))
+        shorthand=re.search(r'^\s*(\d{2})\s*(?:给你|给吧|给|就按)',message['raw_text']) if key=='rate_pct' else None
+        if shorthand and value not in _rates(message['raw_text']):
+            shorthand_basis=_shorthand_basis(state,message)
+            if shorthand_basis is None:raise ContextError('RATE_SHORTHAND_BASIS_UNRESOLVED')
+            value=float(Decimal(shorthand_basis[0])+Decimal(shorthand[1])/100)
+            ids=list(dict.fromkeys([message['message_id'],shorthand_basis[1]]))
+        if unchanged and message['message_id'] not in ids:continue
+        evidence=_source_texts(state,message,ids)
+        if key=='tenor' and _tenor(value) not in set().union(*(_source_tenors(s['raw_text']) for s in evidence)) and not _source_tenors(message['raw_text']):
+            related=state.get('explicit_follow_on') or state.get('explicit_split') or {}
+            context_ids=[]
+            if related.get('message_id')==message['message_id'] and related['fields'].get('tenor')==_tenor(value):
+                context_ids=related['field_sources'].get('tenor',{}).get('message_ids',[])
+            else:
+                quotes=[q for q in state.get('quotes',[]) if q.get('source_text_complete') is not False and q['fields'].get('tenor') and _instant(q)<=_instant(message) and
+                        (message.get('conversation_type')!='group' or q['message_direction']=='sent' or q['sender_id']==message['sender_id'])]
+                if quotes and {q['fields']['tenor'] for q in quotes}=={_tenor(value)}:
+                    quote=max(quotes,key=_instant)
+                    context_ids=quote.get('field_sources',{}).get('tenor',{}).get('message_ids',[])
+            if context_ids:
+                ids=list(dict.fromkeys(ids+context_ids));evidence=_source_texts(state,message,ids)
+        if key=='amount_wan' and computed_total is None:
+            candidates=set(_amounts('\n'.join(s['raw_text'] for s in evidence)))
+            if len(candidates)==1 and value not in candidates:value=next(iter(candidates))
+        grounded_directions={_direction_from_source(s,event.get('direction_subject','sender')) for s in evidence} if key=='funding_direction' else set()
+        grounded_directions.discard(None)
+        if key=='funding_direction' and len(grounded_directions)==1:value=next(iter(grounded_directions))
+        if key=='funding_direction' and not grounded_directions:
+            tenor=fields.get('tenor') or inquiry['fields'].get('tenor')
+            if tenor:
+                tenor=_tenor(tenor)
+                candidates=[q for q in state.get('quotes',[]) if q['fields'].get('tenor')==tenor and q['fields'].get('funding_direction') in ('借','出') and q.get('source_text_complete') is not False and
+                            _instant(q)<=_instant(message) and (message.get('conversation_type')!='group' or q['message_direction']=='sent' or q['sender_id']==message['sender_id'])]
+                directions={q['fields'].get('funding_direction') for q in candidates};directions.discard(None)
+                request_evidence=bool(re.search(r'拿|来|给我|要|有合适|接|借|出不',message['raw_text'])) or bool(_amounts(message['raw_text']) and re.search(r'隔夜|\d+\s*[dD天日]',message['raw_text']))
+                if event.get('event_type')=='quote' and _explicit_quote_reprice(message['raw_text']):
+                    candidates=[q for q in candidates if q['sender_id']==message['sender_id'] and q['message_direction']==message['message_direction']]
+                    directions={q['fields']['funding_direction'] for q in candidates}
+                    request_evidence=True
+                if candidates and len(directions)==1 and request_evidence:
+                    value=next(iter(directions))
+                    quote=max(candidates,key=_instant)
+                    proof_ids=quote.get('field_sources',{}).get('funding_direction',{}).get('message_ids') or [quote['source_message_id']]
+                    ids=list(dict.fromkeys(ids+proof_ids));evidence=_source_texts(state,message,ids)
+                    direction_from_quote=True
+        # An unrelated inquiry's source cannot silently rewrite this inquiry.
+        quote_sources={q['source_message_id'] for q in state.get('quotes',[])}
+        other_bound={mid for other in state.get('inquiries',[]) if other.get('inquiry_id')!=inquiry.get('inquiry_id')
+                     for proof in other.get('field_sources',{}).values() for mid in proof.get('message_ids',[])}
+        own_bound={mid for proof in inquiry.get('field_sources',{}).values() for mid in proof.get('message_ids',[])}
+        split=state.get('explicit_split') or state.get('explicit_follow_on') or {}
+        if split.get('message_id')==message['message_id'] and key in ('tenor','funding_direction','rate_pct') and value==split['fields'].get(key):
+            own_bound.update(split['field_sources'].get(key,{}).get('message_ids',[]))
+        if any(mid in other_bound-own_bound-quote_sources and mid!=message['message_id'] for mid in ids):
+            if message['message_id'] not in ids:raise ContextError('CROSS_INQUIRY_SOURCE')
+            _check_field(key,value,[message],state,inquiry,event)
+        if unchanged and event.get('resolve_issues'):evidence=[message]
+        if key=='rate_pct' and not shorthand_basis and value not in _rates(message['raw_text']):
+            related_quotes=[q for q in state.get('quotes',[]) if q['source_message_id'] in ids and q['fields'].get('rate_pct')==value]
+            if related_quotes:
+                amount=fields.get('amount_wan',inquiry['fields'].get('amount_wan'))
+                eligible=[q for q in related_quotes if _quote_amount_eligible(q,amount)]
+                if not eligible:
+                    if 'QUOTE_CONDITIONS_UNMET' not in inquiry.setdefault('issues',[]):inquiry['issues'].append('QUOTE_CONDITIONS_UNMET')
+                    continue
+                rate_quote=max(eligible,key=_instant)
+        value=computed_total if key=='amount_wan' and computed_total is not None else value if direction_from_quote else _check_field(key,value,evidence,state,inquiry,event)
+        changed[key]={'old':inquiry['fields'].get(key),'new':value}
+        if unchanged:changed[key]['evidence_strengthened']=True
+        inquiry['fields'][key]=value
+        if key=='rate_pct':inquiry['price_under_negotiation']=False
+        inquiry['field_sources'][key]={'message_ids':ids,'kind':'explicit_delta' if key=='amount_wan' and computed_total is not None else ('explicit' if ids==[message['message_id']] else 'same_inquiry_context')}
+        proof=inquiry['field_sources'][key]
+        proof['evidence_complete']=all(s.get('source_text_complete') is not False for s in evidence)
+        if key=='amount_wan' and computed_total is not None and value not in _amounts(message['raw_text']):
+            proof['evidence_complete']=proof['evidence_complete'] and amount_base_complete
+            proof['base_inquiry_version']=inquiry.get('version')
+        if shorthand_basis:proof.update(kind='contextual_rate_shorthand',base_message_id=shorthand_basis[1])
+        if rate_quote:
+            inquiry['field_sources'][key].update(kind='matched_quote',quote_id=rate_quote['quote_id'])
+        if key=='rate_pct' and value in _rates(message['raw_text']):inquiry['issues']=[x for x in inquiry.get('issues',[]) if x!='QUOTE_CONDITIONS_UNMET']
+    clear=event.get('clear_fields') or []
+    if not isinstance(clear,list) or any(k not in CONTEXT_FIELDS for k in clear):raise ContextError('CLEAR_FIELDS_INVALID')
+    if clear and not re.search(r'待定|不确定|未定|取消|清空|改为未知',message['raw_text']):raise ContextError('CLEAR_WITHOUT_EVIDENCE')
+    for key in clear:
+        changed[key]={'old':inquiry['fields'].get(key),'new':None};inquiry['fields'][key]=None
+        inquiry['field_sources'].pop(key,None)
+    direction=inquiry['fields'].get('funding_direction')
+    inquiry['fields']['huaxia_repo_direction']='正回购' if direction=='借' else '逆回购' if direction=='出' else None
+    return changed
+
+
+def _state_output(state,changes,message,status='ok'):
+    current=copy.deepcopy(state['inquiries'])
+    blocked=state.get('blocked_inquiries',{})
+    for inquiry in current:
+        if inquiry['inquiry_id'] in blocked and inquiry['status']!='cancelled':
+            inquiry['status']='needs_clarification'
+            inquiry['issues']=list(dict.fromkeys(inquiry.get('issues',[])+['UNAPPLIED_MESSAGE_REQUIRES_REVIEW']))
+    final=[copy.deepcopy(i) for i in current if i['status']=='confirmed']
+    quotes=[copy.deepcopy(q) for q in state['quotes'] if q['source_message_id']==message['message_id']]
+    return {'schema_version':'context-1.0','processing_status':status,'message_id':message['message_id'],
+            'conversation_id':state['conversation_id'],'version':state['version'],
+            'current_results':current,'final_results':final,'quote_results':quotes,
+            'collateral_results':copy.deepcopy(state.get('collateral_records',[])),
+            'changes':changes,'issues':copy.deepcopy(state.get('issues',[])), 'state':state,
+            'source_text_complete':message.get('source_text_complete',True)}
+
+
+def _structured_quote_events(message,state):
+    handler=globals().get('structured_quote_events')
+    if handler is None:
+        from huaxia.quote_conditions import structured_quote_events as handler
+    return handler(message,globals(),state)
+
+
+def apply_events(message,state,events):
+    message=validate_message(copy.deepcopy(message));state=load_state(state,message)
+    existing=state.get('sources',{}).get(message['message_id'])
+    tracked=message['message_id'] in state.get('seen_message_ids',[]) or message['message_id'] in state.get('message_quote_links',{}) or any(q.get('source_message_id')==message['message_id'] for q in state['quotes'])
+    if existing and tracked:
+        old_raw=existing.get('source_raw_text') if existing.get('source_raw_text') is not None else existing.get('raw_text')
+        new_raw=message.get('source_raw_text') if message.get('source_raw_text') is not None else message.get('raw_text')
+        if old_raw!=new_raw or any(existing.get(k)!=message.get(k) for k in ('sender_id','message_direction','message_time','reply_to_message_id','reply_reference','target_quote_id')):
+            out=_state_output(state,[],message,'needs_clarification')
+            out['issues'].append({'message_id':message['message_id'],'code':'MESSAGE_ID_CONTENT_CONFLICT'})
+            return out
+        return _state_output(state,[],message,'duplicate')
+    if message['message_id'] in state.get('seen_message_ids',[]):return _state_output(state,[],message,'duplicate')
+    if state.get('last_message_time') and _instant(message)<_instant({'message_time':state['last_message_time']}):
+        state.setdefault('blocked_inquiries',{}).update({i['inquiry_id']:message['message_id'] for i in state['inquiries'] if i['status']!='cancelled'})
+        out=_state_output(state,[],message,'needs_clarification');out['final_results']=[]
+        out['issues']=out['issues']+[{'message_id':message['message_id'],'code':'LATE_MESSAGE_REPLAY_REQUIRED'}]
+        return out
+    if not isinstance(events,list) or len(events)>40:raise ContextError('EVENTS_INVALID')
+    original=copy.deepcopy(state);_record_source(state,message);changes=[]
+    events=copy.deepcopy(events)
+    for event in events:
+        if not isinstance(event,dict):continue
+        values=event.get('fields',{})
+        if not isinstance(values,dict):continue
+        if event.get('event_type')=='open' and not set(values)-set(CONTEXT_FIELDS):
+            raw=message['raw_text']
+            present_entity=any(isinstance(v,str) and v and v not in ('我','我们','你','本方','对方','整量','散量') and v in raw for k,v in values.items() if k.endswith('_raw'))
+            current_fact=bool(_amounts(raw) or _source_tenors(raw) or _rates(raw) or present_entity)
+            requests_trade=bool(re.search(r'借|出|收|融入|融出|融资|询价|新单|来|拿|要|给我|接',raw))
+            if not current_fact and not requests_trade:
+                event.clear()
+                event.update({'event_type':'question','question_field':'rate_pct'} if re.search(r'便宜|优惠|降|利率|价格|价',raw) else {'event_type':'noop'})
+                continue
+        accounts=[values.get(k) for k in ('our_account_raw','counterparty_account_raw') if values.get(k)]
+        if event.get('event_type')=='open' and accounts and all(_collateral_label(v) for v in accounts) and re.search(r'借|出',message['raw_text']) and not re.search(r'账户|产品户|\d+号|计划|专户',message['raw_text']):
+            event['event_type']='quote'
+            event['fields']={k:v for k,v in values.items() if k not in ('our_account_raw','counterparty_account_raw','our_trader_raw','counterparty_trader_raw')}
+    active=[i for i in state['inquiries'] if i['status']!='cancelled']
+    follow_on=re.fullmatch(r'\s*(?:再来|再要|另来)\s*'+NUM+r'\s*(?:kw|k|w|e|亿元|万元|亿|万)\s*(?:可以不|可以吗|行吗|吧)?[?？!！。~～]?\s*',message['raw_text'],re.I)
+    if follow_on and len(active)==1 and len(_amounts(message['raw_text']))==1 and (message.get('conversation_type')!='group' or active[0].get('counterparty_sender_id')==message['sender_id']):
+        parent=active[0]
+        state['explicit_follow_on']={'message_id':message['message_id'],'parent_id':parent['inquiry_id'],'fields':copy.deepcopy(parent['fields']),'field_sources':copy.deepcopy(parent['field_sources']),'counterparty_sender_id':parent.get('counterparty_sender_id')}
+        # The entire message is one new amount request, so no extra model event
+        # may also mutate the original inquiry or open a duplicate.
+        events=[{'event_type':'open','fields':{}}]
+        for event in events:
+            if isinstance(event,dict) and event.get('event_type') in ('open','update'):
+                event['event_type']='open';event.pop('target_id',None)
+                event['fields']={k:v for k,v in event.get('fields',{}).items() if k not in ('our_account_raw','counterparty_account_raw','our_trader_raw','counterparty_trader_raw')}
+                event['fields']['amount_wan']=_amounts(message['raw_text'])[0]
+                event.setdefault('field_sources',{})['amount_wan']=[message['message_id']]
+                for key in ('funding_direction','tenor','rate_pct'):
+                    if parent['fields'].get(key) is not None:
+                        event['fields'][key]=parent['fields'][key]
+                        event['field_sources'][key]=parent['field_sources'].get(key,{}).get('message_ids',[])
+                break
+    split_text=re.sub(r'(?:合计|总计|总量)\s*'+NUM+r'\s*(?:kw|k|w|e|亿元|万元|亿|万)', '', message['raw_text'],flags=re.I)
+    split_amounts=_amounts(split_text)
+    split_agreed=any(re.search(r'拆\s*[一二三四五六七八九两0-9]+\s*笔',state['sources'].get(mid,{}).get('raw_text','')) for mid in state.get('seen_message_ids',[])[-10:])
+    split_agreed=split_agreed or bool(re.search(r'(?:拆成|分为|分成)\s*[一二三四五六七八九两0-9]+\s*笔',message['raw_text']))
+    if len(active)==1 and len(split_amounts)>=2 and '\n' in message['raw_text'] and split_agreed and active[0]['fields'].get('amount_wan') is not None and abs(sum(split_amounts)-active[0]['fields']['amount_wan'])<1e-8:
+        parent=active[0]
+        state['explicit_split']={'message_id':message['message_id'],'parent_id':parent['inquiry_id'],'fields':copy.deepcopy(parent['fields']),'field_sources':copy.deepcopy(parent['field_sources']),'counterparty_sender_id':parent.get('counterparty_sender_id')}
+        if not any(e.get('event_type')=='update' and e.get('target_id')==parent['inquiry_id'] for e in events):
+            for event in events:
+                if event.get('event_type')=='open' and event.get('fields',{}).get('amount_wan') in split_amounts:
+                    event['event_type']='update';event['target_id']=parent['inquiry_id'];break
+    try:
+        canonical_quotes=_structured_quote_events(message,state) if any(isinstance(e,dict) and 'structured_quote_index' in e for e in events) else None
+        if canonical_quotes is not None and events!=canonical_quotes:raise ContextError('QUOTE_DETAILS_NOT_GROUNDED')
+        for idx,event in enumerate(events):
+            if not isinstance(event,dict):raise ContextError('EVENT_OBJECT_REQUIRED')
+            kind=event.get('event_type')
+            if kind=='open' and not state['inquiries'] and not state['quotes']:
+                fields=event.get('fields',{})
+                if isinstance(fields,dict) and len(fields)==1 and next(iter(fields)) in ('our_account_raw','counterparty_account_raw') and next(iter(fields.values()))==message['raw_text'].strip():
+                    # An isolated, unlabelled account name provides no inquiry or role.
+                    continue
+            if kind in ('noop','ack','collateral'):
+                if kind=='collateral':
+                    state['last_topic']='collateral';state['pending_question']=None
+                continue
+            if kind=='question':
+                field=event.get('question_field')
+                if field not in CONTEXT_FIELDS+('acceptance','collateral','unknown'):raise ContextError('QUESTION_FIELD_INVALID')
+                target=event.get('target_id') or state.get('focus_id')
+                if target:_inquiry(state,target)
+                state['pending_question']={'question_field':field,'target_id':target,'message_id':message['message_id'],'asked_by':message['message_direction']}
+                continue
+            if kind=='quote':
+                if 'structured_quote_index' in event:
+                    index=event['structured_quote_index']
+                    if isinstance(index,bool) or not isinstance(index,int):raise ContextError('QUOTE_INDEX_INVALID')
+                    candidates=canonical_quotes
+                    if not candidates or not 0<=index<len(candidates) or event!=candidates[index]:raise ContextError('QUOTE_DETAILS_NOT_GROUNDED')
+                    canonical=candidates[index];details=canonical['quote_details'];base=next((q for q in state['quotes'] if q['quote_id']==canonical.get('base_quote_id')),None)
+                    fields={k:None for k in CONTEXT_FIELDS};fields.update(copy.deepcopy(canonical['fields']))
+                    for key in ('amount_wan','rate_pct'):
+                        if fields.get(key) is not None:_number(fields[key],key)
+                    if fields.get('tenor') is not None:fields['tenor']=_tenor(fields['tenor'])
+                    direction=fields.get('funding_direction')
+                    fields['huaxia_repo_direction']='正回购' if direction=='借' else '逆回购' if direction=='出' else None
+                    fields.update(copy.deepcopy(details))
+                    try:json.dumps(fields,allow_nan=False)
+                    except (ValueError,OverflowError):raise ContextError('QUOTE_NUMBER_OUT_OF_RANGE')
+                    complete=message.get('source_text_complete') is not False and (not base or base.get('source_text_complete') is not False)
+                    proofs={k:{'message_ids':[message['message_id']],'kind':'explicit','evidence_complete':complete} for k,v in fields.items() if v is not None}
+                    if base:
+                        for key,proof in base.get('field_sources',{}).items():
+                            if key in CONTEXT_FIELDS:proofs[key]=copy.deepcopy(proof)
+                    if fields['pricing_conditions']:
+                        refs=list(dict.fromkeys(mid for condition in fields['pricing_conditions']
+                            for key in ('condition_source_message_ids','base_source_message_ids') for mid in condition.get(key,[])))
+                        proofs['pricing_conditions']={'message_ids':refs,'kind':'same_inquiry_context','evidence_complete':complete}
+                    missing_basis=any(c.get('basis_status')=='missing' for c in fields['pricing_conditions'])
+                    state['quotes'].append({'quote_id':_id('q-',message,idx),'source_message_id':message['message_id'],
+                        'message_time':message['message_time'],'message_direction':message['message_direction'],'sender_id':message['sender_id'],
+                        'source_text_complete':complete,'fields':fields,'field_sources':proofs,
+                        'min_ticket_wan':details.get('min_ticket_wan'),
+                        'unresolved_quote_conditions':missing_basis or bool(base and base.get('unresolved_quote_conditions')),
+                        'condition_evaluation_required':bool(fields['pricing_conditions']),
+                        'condition_schema_version':'quote-conditions-1.0',
+                        'extraction_status':'needs_review' if not complete or missing_basis else 'parsed'})
+                    if base:
+                        base['superseded_by_quote_id']=state['quotes'][-1]['quote_id']
+                        state['quotes'][-1]['replaces_quote_id']=base['quote_id']
+                    state['quotes']=state['quotes'][-40:]
+                    changes.append({'event_type':'quote','quote_id':state['quotes'][-1]['quote_id']})
+                    continue
+                holder={'inquiry_id':'quote','fields':{k:None for k in CONTEXT_FIELDS},'field_sources':{}}
+                limits=_quote_limits(message['raw_text'])
+                condition_meta={}
+                condition_parent=None
+                quote_fields=dict(event.get('fields',{}))
+                if limits['min_ticket_wan'] is not None and len(_amounts(message['raw_text']))==1:
+                    # A minimum ticket is not an explicitly offered total balance.
+                    quote_fields.pop('amount_wan',None)
+                _patch(state,holder,quote_fields,event.get('field_sources'),event,message)
+                if _explicit_quote_reprice(message['raw_text']):
+                    parents=[q for q in state['quotes'] if q['sender_id']==message['sender_id'] and q['message_direction']==message['message_direction'] and
+                             q['fields'].get('tenor')==holder['fields'].get('tenor') and q['fields'].get('funding_direction')==holder['fields'].get('funding_direction')]
+                    if parents:
+                        # Stable arrival order resolves equal source timestamps.
+                        prior=max(reversed(parents),key=_instant)
+                        limits={k:prior.get(k) for k in ('min_ticket_wan','unresolved_quote_conditions')}
+                        if prior.get('source_text_complete') is False:
+                            limits['unresolved_quote_conditions']=True
+                        if prior.get('condition_schema_version'):
+                            condition_parent=prior
+                            updater=globals().get('qc_reprice_details')
+                            if updater is None:
+                                from huaxia.quote_conditions import qc_reprice_details as updater
+                            details=updater(prior,holder['fields'].get('rate_pct'),message)
+                            holder['fields'].update(details)
+                            for key,proof in prior.get('field_sources',{}).items():
+                                if key not in CONTEXT_FIELDS:holder['field_sources'][key]=copy.deepcopy(proof)
+                            condition_meta={'condition_schema_version':prior['condition_schema_version'],
+                                'condition_evaluation_required':bool(details['pricing_conditions']),
+                                'source_text_complete':message.get('source_text_complete') is not False and prior.get('source_text_complete') is not False,
+                                'extraction_status':'needs_review' if prior.get('source_text_complete') is False or message.get('source_text_complete') is False else 'parsed'}
+                state['quotes'].append({'quote_id':_id('q-',message,idx),'source_message_id':message['message_id'],
+                    'message_time':message['message_time'],'message_direction':message['message_direction'],'sender_id':message['sender_id'],
+                    'source_text_complete':message.get('source_text_complete',True),
+                    'fields':holder['fields'],'field_sources':holder['field_sources'],**limits,**condition_meta})
+                if condition_parent:
+                    condition_parent['superseded_by_quote_id']=state['quotes'][-1]['quote_id']
+                    state['quotes'][-1]['replaces_quote_id']=condition_parent['quote_id']
+                state['quotes']=state['quotes'][-40:]
+                changes.append({'event_type':'quote','quote_id':state['quotes'][-1]['quote_id']})
+                continue
+            if kind=='open':
+                target=_id('i-',message,idx)
+                if any(i['inquiry_id']==target for i in state['inquiries']):continue
+                inquiry={'inquiry_id':target,'version':0,'fields':{k:None for k in CONTEXT_FIELDS},'field_sources':{},
+                         'status':'draft','issues':[],'missing_fields':list(CORE_FIELDS),'created_message_id':message['message_id'],
+                         'history':[],'counterparty_sender_id':message['sender_id'] if message['message_direction']=='received' else None}
+                inquiry['price_under_negotiation']=bool(re.search(r'^\s*\d{2,3}\s*(?:来|给我)',message['raw_text']))
+                state['inquiries'].append(inquiry)
+            elif kind in ('update','cancel','ambiguous'):
+                target=event.get('target_id')
+                if not target:
+                    candidates=[i for i in state['inquiries'] if i['status']!='cancelled']
+                    if len(candidates)==1:target=candidates[0]['inquiry_id']
+                if not target:raise ContextError('EXPLICIT_TARGET_ID_REQUIRED')
+                inquiry=_inquiry(state,target)
+                if message.get('conversation_type')=='group' and message['message_direction']=='received' and not inquiry.get('counterparty_sender_id'):
+                    raise ContextError('GROUP_COUNTERPARTY_NOT_BOUND')
+                if message['message_direction']=='received' and inquiry.get('counterparty_sender_id') not in (None,message['sender_id']):
+                    raise ContextError('OTHER_PARTICIPANT_CANNOT_MUTATE_INQUIRY')
+            else:raise ContextError('EVENT_TYPE_INVALID')
+            if inquiry['status']=='cancelled' and kind=='update':raise ContextError('CANCELLED_INQUIRY_REQUIRES_NEW_OPEN')
+            before=copy.deepcopy(inquiry)
+            if kind=='cancel':
+                if not re.search(r'不借|不出|不要|不加|取消|撤单|撤了|作废|不用了|算了|撤回|withdraw',message['raw_text'],re.I):raise ContextError('CANCEL_WITHOUT_EVIDENCE')
+                inquiry['status']='cancelled';changed={'status':{'old':before['status'],'new':'cancelled'}}
+            elif kind=='ambiguous':
+                inquiry['issues']=[event.get('reason') or 'REFERENCE_AMBIGUOUS'];changed={'issues':inquiry['issues']}
+            else:
+                raw=message['raw_text'];ordinal=state['inquiries'].index(inquiry)+1
+                ordinal_word={1:'一',2:'二',3:'三',4:'四',5:'五',6:'六',7:'七',8:'八',9:'九'}.get(ordinal,str(ordinal))
+                explicit_ref=bool(inquiry['fields'].get('our_account_raw') and inquiry['fields']['our_account_raw'] in raw) or bool(re.search('第(?:'+str(ordinal)+'|'+ordinal_word+')笔',raw))
+                keep_resolution=event.get('resolve_issues') is True and explicit_ref and bool(re.search(r'保持|不变|原价|沿用',raw))
+                if event.get('resolve_issues') is True and not event.get('fields') and not keep_resolution:
+                    raise ContextError('RESOLUTION_FIELDS_REQUIRED')
+                patch_fields=event.get('fields',{})
+                if keep_resolution:patch_fields={k:v for k,v in patch_fields.items() if before['fields'].get(k)!=v}
+                changed=_patch(state,inquiry,patch_fields,event.get('field_sources'),event,message)
+                if keep_resolution and not changed:changed={'issues':{'old':before.get('issues',[]),'new':[],'source_message_id':message['message_id']}}
+                # A tenor/direction change invalidates a price inherited for the old terms.
+                if any(k in changed for k in ('tenor','funding_direction')) and before['field_sources'].get('rate_pct',{}).get('kind')=='matched_quote' and 'rate_pct' not in changed:
+                    old_price=inquiry['fields']['rate_pct'];inquiry['fields']['rate_pct']=None;inquiry['field_sources'].pop('rate_pct',None)
+                    changed['rate_pct']={'old':old_price,'new':None}
+                price_proof=inquiry['field_sources'].get('rate_pct',{})
+                if price_proof.get('kind')=='matched_quote':
+                    quote=next((q for q in state['quotes'] if q['quote_id']==price_proof.get('quote_id')),None)
+                    quote_ok=bool(quote and _quote_price_eligible(quote,inquiry,state))
+                    if quote and (quote.get('source_text_complete') is False or any(not _proof_complete(quote['field_sources'].get(k,{}),state) for k in ('funding_direction','tenor','rate_pct'))) and 'SOURCE_TEXT_PARTIAL' not in inquiry['issues']:
+                        inquiry['issues'].append('SOURCE_TEXT_PARTIAL')
+                    if quote_ok and message.get('conversation_type')=='group' and not inquiry.get('counterparty_sender_id'):
+                        peers={q['sender_id'] for q in state['quotes'] if q['message_direction']=='received' and _quote_price_eligible(q,inquiry,state)}
+                        if len(peers)>1:
+                            quote_ok=False;inquiry['issues'].append('AMBIGUOUS_GROUP_COUNTERPARTY')
+                    if quote and not quote_ok:
+                        changed['rate_pct']={'old':inquiry['fields']['rate_pct'],'new':None};inquiry['fields']['rate_pct']=None;inquiry['field_sources'].pop('rate_pct',None)
+                    elif quote and quote['message_direction']=='received' and not inquiry.get('counterparty_sender_id'):
+                        inquiry['counterparty_sender_id']=quote['sender_id']
+                if event.get('resolve_issues') is True:
+                    if not changed:raise ContextError('RESOLUTION_NEEDS_NEW_EVIDENCE')
+                    inquiry['issues']=[]
+                    state.setdefault('blocked_inquiries',{}).pop(target,None)
+                old_rate=inquiry['fields'].get('rate_pct');_quote_inheritance(state,inquiry,message)
+                if old_rate!=inquiry['fields'].get('rate_pct'):changed['rate_pct']={'old':old_rate,'new':inquiry['fields']['rate_pct']}
+            if message.get('source_text_complete') is False or any(p.get('evidence_complete') is False for p in inquiry['field_sources'].values()) or any(
+                state['sources'].get(mid,{}).get('source_text_complete') is False
+                for proof in inquiry['field_sources'].values() for mid in proof.get('message_ids',[])):
+                if 'SOURCE_TEXT_PARTIAL' not in inquiry['issues']:inquiry['issues'].append('SOURCE_TEXT_PARTIAL')
+            _confirm(inquiry)
+            if changed or inquiry['status']!=before['status'] or kind=='open':
+                inquiry['version']+=1
+                inquiry['updated_message_id']=message['message_id']
+                inquiry['updated_at']=message['message_time']
+                revision={'version':inquiry['version'],'message_id':message['message_id'],'fields':copy.deepcopy(inquiry['fields']),
+                          'status':inquiry['status'],'changed_fields':changed,'field_sources':copy.deepcopy(inquiry['field_sources'])}
+                inquiry['history'].append(revision);inquiry['history']=inquiry['history'][-2:]
+                changes.append({'event_type':kind,'inquiry_id':target,'revision':revision})
+            state['focus_id']=target
+            if kind in ('open','update'):
+                state['last_topic']='inquiry'
+                pending=state.get('pending_question') or {}
+                answered=pending.get('question_field') in changed
+                field=pending.get('question_field')
+                if not answered and field in event.get('fields',{}) and inquiry['fields'].get(field) is not None:
+                    try:_check_field(field,inquiry['fields'][field],[message],state,inquiry,event);answered=True
+                    except ContextError:pass
+                if kind=='open' or (pending.get('target_id') in (None,target) and answered):
+                    state['pending_question']=None
+        state['version']+=1;state['last_message_id']=message['message_id'];state['last_message_time']=message['message_time']
+        state['seen_message_ids']=(state.get('seen_message_ids',[])+[message['message_id']])[-200:]
+        # Keep evidence referenced by current fields and offers plus recent context.
+        needed={q['source_message_id'] for q in state['quotes']}
+        for quote in state['quotes']:
+            for proof in quote.get('field_sources',{}).values():needed.update(proof.get('message_ids',[]))
+        for inquiry in state['inquiries']:
+            for proof in inquiry['field_sources'].values():needed.update(proof.get('message_ids',[]))
+        needed.update(state['seen_message_ids'][-30:])
+        needed.update(state.get('message_quote_links',{}))
+        state['sources']={mid:s for mid,s in state['sources'].items() if mid in needed}
+        state.pop('explicit_split',None)
+        state.pop('explicit_follow_on',None)
+        return _state_output(state,changes,message)
+    except ContextError as error:
+        original.setdefault('issues',[]).append({'message_id':message['message_id'],'code':str(error)})
+        original['issues']=original['issues'][-20:]
+        targets={e.get('target_id') for e in events if isinstance(e,dict) and e.get('target_id')}
+        targets.intersection_update(i['inquiry_id'] for i in original['inquiries'])
+        original.setdefault('blocked_inquiries',{}).update({i['inquiry_id']:message['message_id'] for i in original['inquiries']
+            if i['status']!='cancelled' and (not targets or i['inquiry_id'] in targets)})
+        out=_state_output(original,[],message,'needs_clarification')
+        out['final_results']=[]
+        return out
+
+
+def _message_model_view(message):
+    keys = ("message_id", "conversation_id", "source_account_id", "sender_id", "message_time",
+            "message_direction", "raw_text", "content_type", "conversation_type", "source_text_complete",
+            "reply_to_message_id", "target_quote_id", "reference_source_account_id", "reference_conversation_id")
+    result = {k: message[k] for k in keys if k in message}
+    reference = message.get("reply_reference")
+    if isinstance(reference, dict):
+        result["reply_reference"] = {k: reference[k] for k in
+            ("message_id", "source_account_id", "conversation_id", "status") if k in reference}
+    return result
+
+
+def model_prompt_payload(message, state, history=None):
+    message = validate_message(copy.deepcopy(message))
+    state = load_state(state, message)
+    history = history or []
+    valid_history = []
+    for old in history[-16:]:
+        if _privacy_filtered(old):
+            continue
+        if old.get('conversation_id') == message['conversation_id'] and old.get('source_account_id') == message['source_account_id'] and (_date(old) in (state['business_date'], _date(message))) and (_instant(old) <= _instant(message)):
+            item = {k: old.get(k) for k in ('message_id', 'sender_id', 'message_direction', 'message_time', 'raw_text')}
+            if len(item.get('raw_text') or '') > 2500:
+                item['raw_text'] = item['raw_text'][:2500]
+                item['history_text_truncated'] = True
+            valid_history.append(item)
+    current_view = []
+    for inquiry in _state_output(state, [], message)['current_results'][-16:]:
+        current_view.append({k: inquiry.get(k) for k in ('inquiry_id', 'version', 'fields', 'status', 'missing_fields', 'issues', 'field_sources', 'counterparty_sender_id')})
+    quotes = []
+    for q in [q for q in state['quotes'] if not q.get('superseded_by_quote_id')][-20:]:
+        item = {k: q.get(k) for k in ('quote_id', 'source_message_id', 'message_time', 'message_direction', 'sender_id', 'source_text_complete', 'min_ticket_wan', 'unresolved_quote_conditions')}
+        item['fields'] = {k: v for k, v in q['fields'].items() if k in CONTEXT_FIELDS and v is not None}
+        item['field_sources'] = {k: p.get('message_ids', []) for k, p in q.get('field_sources', {}).items() if k in CONTEXT_FIELDS}
+        quotes.append(item)
+    return _model_projection({'current_message': _message_model_view(message), 'state_version': state['version'], 'inquiries': current_view, 'focus_id': state.get('focus_id'), 'pending_question': state.get('pending_question'), 'quotes': quotes, 'recent_messages': valid_history, 'local_institution': '华夏理财', 'confirmation_policy': 'complete_evidence_backed_terms'})
+
+
+def finish_context(model_output,message_json,state_json):
+    message=_json(message_json);state=_json(state_json) if state_json else None
+    try:
+        raw=model_output.strip() if isinstance(model_output,str) else model_output
+        if isinstance(raw,str):
+            raw=re.sub(r'^```(?:json)?\s*|\s*```$','',raw.strip())
+            parsed=json.loads(raw)
+        else:parsed=raw
+        if not isinstance(parsed,dict):raise ContextError('MODEL_EVENT_OBJECT_REQUIRED')
+        output=apply_events(message,state,parsed.get('events'))
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError) as exc:
+        message=validate_message(message);state=load_state(state,message)
+        state.setdefault('blocked_inquiries',{}).update({i['inquiry_id']:message['message_id'] for i in state['inquiries'] if i['status']!='cancelled'})
+        output=_state_output(state,[],message,'needs_clarification')
+        output['final_results']=[];output['issues']=[{'message_id':message['message_id'],'code':type(exc).__name__}]
+    return {'result_json':json.dumps({k:v for k,v in output.items() if k!='state'},ensure_ascii=False,allow_nan=False),
+            'state_json':json.dumps(output['state'],ensure_ascii=False,allow_nan=False),'processing_status':output['processing_status']}

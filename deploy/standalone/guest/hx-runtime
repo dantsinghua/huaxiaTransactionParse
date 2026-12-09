@@ -1,0 +1,31 @@
+#!/bin/bash
+set -Eeuo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+run=/run/huaxia-qidian
+[ "$(id -u)" = 0 ] && grep -qx HX_QIDIAN_GUEST_V1 /etc/huaxia/product
+case "${1:-}" in
+prepare)
+    grep -qw binder /proc/filesystems
+    install -d -m 700 "$run" "$run/binder" /var/lib/huaxia-qidian
+    if ! mountpoint -q "$run/netns"; then
+        touch "$run/netns"
+        unshare --net="$run/netns" /bin/true
+    fi
+    [ "$(stat -fc %T "$run/netns")" = nsfs ]
+    if ! mountpoint -q "$run/binder"; then mount -t binder binder "$run/binder"; fi
+    [ "$(findmnt -n -o FSTYPE --target "$run/binder")" = binder ]
+    /opt/huaxia/libexec/binder-setup
+    ;;
+wait-network)
+    for ((attempt=0;attempt<100;attempt++)); do
+        if nsenter --net="$run/netns" ip route show default | grep -q 'dev tap0'; then exit 0; fi
+        sleep 0.2
+    done
+    exit 1
+    ;;
+release)
+    if mountpoint -q "$run/binder"; then umount "$run/binder"; fi
+    if mountpoint -q "$run/netns"; then umount "$run/netns"; fi
+    ;;
+*) exit 2;;
+esac

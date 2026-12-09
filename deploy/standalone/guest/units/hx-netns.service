@@ -1,0 +1,9 @@
+[Unit]
+Description=Huaxia Android private namespaces
+Before=hx-slirp.service hx-containerd.service hx-docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/huaxia/libexec/hx-runtime prepare
+ExecStop=/opt/huaxia/libexec/hx-runtime release

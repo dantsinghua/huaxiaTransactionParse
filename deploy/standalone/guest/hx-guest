@@ -1,0 +1,120 @@
+#!/bin/bash
+set -Eeuo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+die() { echo "HX_ERROR=$1"; exit 1; }
+trap 'die OPERATION_FAILED' ERR
+[ "$(id -u)" = 0 ] || die ROOT_REQUIRED
+[ "$(uname -m)" = x86_64 ] || die ARCH_UNSUPPORTED
+grep -qx HX_QIDIAN_GUEST_V1 /etc/huaxia/product || die WRONG_GUEST
+state=/var/lib/huaxia-qidian
+run=/run/huaxia-qidian
+pkg=com.tencent.qidian
+name=huaxia-qidian
+tag=redroid/redroid:11.0.0-latest
+image=sha256:fd8cf3f520b0b8805f31a60209f394b7c858fb06575c8fe6c3f088c095f0ef59
+tarhash=0c1451fd998440fc6a67c006ea1e250528c77390b50e5043e16dc1459dcfcf61
+apkhash=2cb9564cbeaed5050b2ff03837f514e33594c76773f08fa067523adeb5641ab2
+label=huaxia-qidian-v1
+dc() { docker --host "unix://$run/docker.sock" "$@"; }
+android() { timeout 12 docker --host "unix://$run/docker.sock" exec "$name" "$@"; }
+owned() { [ "$(dc inspect --type container --format '{{index .Config.Labels "com.huaxia.owner"}} {{.Image}}' "$name" 2>/dev/null)" = "$label $image" ]; }
+installed() { android /system/bin/pm path "$pkg" 2>/dev/null | grep -q '^package:'; }
+booted() { [ "$(android /system/bin/getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; }
+check_systemd() { [ -d /run/systemd/system ] || die SYSTEMD_REQUIRED; }
+check_engine() {
+    check_systemd
+    grep -qw binder /proc/filesystems || die BINDER_KERNEL_REQUIRED
+    systemctl start hx-docker.service >/dev/null 2>&1 || die PRIVATE_ENGINE_FAILED
+    [ "$(dc info --format '{{.DockerRootDir}}' 2>/dev/null)" = "$state/docker" ] || die PRIVATE_ENGINE_MISMATCH
+}
+status() {
+    local service=inactive os=stopped app=unknown adb=unavailable
+    if systemctl is-active --quiet hx-docker.service 2>/dev/null; then
+        service=active
+        if owned && [ "$(dc inspect --format '{{.State.Running}}' "$name")" = true ]; then
+            os=starting
+            if booted; then
+                os=ready
+                if installed; then app=installed; else app=missing; fi
+                if systemctl is-active --quiet hx-adb.socket; then adb=ready; fi
+            fi
+        fi
+    fi
+    printf 'HX_SERVICE=%s\nHX_ANDROID=%s\nHX_APP=%s\nHX_ADB=%s\n' "$service" "$os" "$app" "$adb"
+}
+[ "${1:-}" != status ] || { status; exit 0; }
+install -d -m 700 "$state" "$run"
+exec 9>"$run/control.lock"
+flock -w 20 9 || die CONTROL_BUSY
+case "${1:-}" in
+init)
+    [ "$#" -eq 4 ] && [ "$3" = "$tag" ] || die INIT_ARGUMENTS
+    [[ "$2" = /* && "$4" = /* ]] && [ -f "$2" ] && [ -f "$4" ] || die MATERIAL_MISSING
+    [ "$(sha256sum "$2" | cut -d' ' -f1)" = "$tarhash" ] || die IMAGE_ARCHIVE_MISMATCH
+    [ "$(sha256sum "$4" | cut -d' ' -f1)" = "$apkhash" ] || die APK_MISMATCH
+    check_engine
+    if [ "$(dc image inspect --format '{{.Id}}' "$tag" 2>/dev/null || true)" != "$image" ]; then
+        dc image load --input "$2" >"$run/image-load.log" 2>&1 || die IMAGE_LOAD_FAILED
+    fi
+    [ "$(dc image inspect --format '{{.Id}} {{.Os}} {{.Architecture}}' "$tag")" = "$image linux amd64" ] || die IMAGE_IDENTITY_MISMATCH
+    install -m 600 "$4" "$state/qidian.apk.new"
+    [ "$(sha256sum "$state/qidian.apk.new" | cut -d' ' -f1)" = "$apkhash" ] || die APK_COPY_MISMATCH
+    mv -f "$state/qidian.apk.new" "$state/qidian.apk"
+    echo HX_INIT=ready
+    ;;
+start)
+    [ "$#" -eq 1 ] && [ -s "$state/qidian.apk" ] || die INIT_REQUIRED
+    check_engine
+    [ "$(dc image inspect --format '{{.Id}}' "$tag" 2>/dev/null)" = "$image" ] || die INIT_REQUIRED
+    if dc inspect --type container "$name" > /dev/null 2>&1; then
+        owned || die CONTAINER_IDENTITY_MISMATCH
+    else
+        install -d -m 700 "$state/android"
+        dc create --pull=never --name "$name" --label "com.huaxia.owner=$label" \
+            --privileged --memory=3584m --ulimit core=0:0 \
+            --log-opt max-size=16m --log-opt max-file=2 \
+            --publish 127.0.0.1:16789:5555/tcp --volume "$state/android:/data" \
+            --volume "$run/binder/binder:/dev/binder" --volume "$run/binder/hwbinder:/dev/hwbinder" \
+            --volume "$run/binder/vndbinder:/dev/vndbinder" "$image" \
+            androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=320 \
+            androidboot.redroid_gpu_mode=guest androidboot.use_memfd=true \
+            ro.enable.native.bridge.exec=1 ro.dalvik.vm.native.bridge=libnb.so > /dev/null || die CONTAINER_CREATE_FAILED
+    fi
+    dc start "$name" >/dev/null || die ANDROID_START_FAILED
+    deadline=$((SECONDS+180))
+    until booted; do
+        (( SECONDS < deadline )) || die ANDROID_BOOT_TIMEOUT
+        [ "$(dc inspect --format '{{.State.Running}}' "$name")" = true ] || die ANDROID_EXITED
+        sleep 2
+    done
+    [ "$(android /system/bin/getprop ro.dalvik.vm.native.bridge)" = libnb.so ] || die NATIVE_BRIDGE_UNAVAILABLE
+    android /system/bin/test -e /system/lib64/libnb.so || die NATIVE_BRIDGE_UNAVAILABLE
+    if ! installed; then
+        dc cp "$state/qidian.apk" "$name:/data/local/tmp/hx-qidian.apk" || die APK_STAGE_FAILED
+        android /system/bin/chmod 644 /data/local/tmp/hx-qidian.apk || die APK_STAGE_FAILED
+        # Android may spend more than a minute optimizing the official arm64 package.
+        timeout 150 docker --host "unix://$run/docker.sock" exec "$name" /system/bin/pm install -r /data/local/tmp/hx-qidian.apk \
+            >"$run/install.log" 2>&1 || die APK_INSTALL_FAILED
+        installed || die APK_INSTALL_FAILED
+        android /system/bin/rm -f /data/local/tmp/hx-qidian.apk
+    fi
+    android /system/bin/am start -n "$pkg/com.tencent.mobileqq.activity.SplashActivity" >"$run/launch.log" 2>&1 || die APP_LAUNCH_FAILED
+    systemctl start hx-adb.socket >/dev/null 2>&1 || die LOCAL_ADB_PORT_BUSY
+    echo HX_START=ready
+    ;;
+stop)
+    [ "$#" -eq 1 ] || die STOP_ARGUMENTS
+    check_systemd
+    systemctl stop hx-adb.socket hx-adb.service
+    if systemctl is-active --quiet hx-docker.service; then
+        if dc inspect --type container "$name" >/dev/null 2>&1; then
+            owned || die CONTAINER_IDENTITY_MISMATCH
+            dc stop --time 15 "$name" >/dev/null || die ANDROID_STOP_FAILED
+        fi
+    fi
+    systemctl stop hx-docker.service hx-containerd.service hx-slirp.service hx-netns.service || die PRIVATE_STOP_FAILED
+    echo HX_STOP=stopped
+    ;;
+*) die UNKNOWN_ACTION;;
+esac

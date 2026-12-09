@@ -1,0 +1,11 @@
+[Unit]
+Description=Huaxia Android private userspace network
+Requires=hx-netns.service
+After=hx-netns.service
+PartOf=hx-netns.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/slirp4netns --netns-type=path --configure --disable-host-loopback --mtu=1500 /run/huaxia-qidian/netns tap0
+ExecStartPost=/opt/huaxia/libexec/hx-runtime wait-network
+TimeoutStartSec=30

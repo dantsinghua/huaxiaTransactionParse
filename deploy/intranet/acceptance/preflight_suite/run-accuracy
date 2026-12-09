@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+receiver=${HUAXIA_RECEIVER_DIR:-/opt/Huaxia-Receiver-Linux-x86_64}
+if [ ! -x "$receiver/python/bin/python3.12" ]; then
+    echo "RECEIVER_RUNTIME_NOT_FOUND: set HUAXIA_RECEIVER_DIR to the extracted receiver directory" >&2
+    exit 2
+fi
+export HUAXIA_RECEIVER_DIR="$receiver"
+export LD_LIBRARY_PATH="$receiver/python/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$receiver/python/bin/python3.12" -IB "$root/run.py" "$@"

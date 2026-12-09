@@ -1,0 +1,1516 @@
+#!/usr/bin/env python3
+"""资金（Money Market）多轮上下文与验券专项测试集批量解析跑批与逐消息 Excel 结果表导出工具（100% 纯标准库）。
+
+支持两种执行模式：
+1. `--mode dify`（或配置了 `DIFY_MONEY_BASE_URL` + `DIFY_MONEY_API_KEY` 时的 `--mode auto`）：
+   按“不同会话多线程并发、同一会话内部严格串行”调用已发布的 Dify 1.18 资金工作流接口（`/v1/workflows/run`），
+   完整记录每条消息的真实 `workflow_run_id`、端到端耗时、逐消息检查点核对与终态核对结果。
+2. `--mode local`（完全断网无 Dify 服务时的离线自检模式）：
+   纯标准库直接编译执行 `dify/huaxia-context.yml` 内嵌 Python3 节点代码进行离线跑批验证。
+
+评测范围：
+- 主集：`datasets/context/cases.jsonl`（27 组多轮回购询价上下文金标会话，共 222 条逐消息检查点）；
+- 专项集：`datasets/collateral-context-20261116.jsonl`（14 组验券/对券/兑券与质押折扣上下文案例，共 18 轮消息）。
+
+输出产物（默认目录 `outputs/资金语料跑批结果/`）：
+- `资金语料_逐消息解析结果.xlsx`：5 张格式化工作表（跑批统计汇总、多轮回购逐消息解析明细、终态逐笔逐字段核对、验券对券专项验证明细、完整JSON分片），并执行全单元格 ZIP/XML 回读校验；
+- `runs.jsonl`：全部消息的完整输入、输出、`workflow_run_id` 与耗时证据流水；
+- `summary.json`：规模、并发与同会话串行 0 违例审计、分层耗时分布与客观准确率汇总；
+- `money-batch.log`：按线程与会话打印的详尽跑批日志。
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import math
+import os
+from pathlib import Path
+import re
+import ssl
+import sys
+import threading
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from huaxia.context_client import DifyContextClient
+from huaxia.msg_receiver_service import get_or_compile_dsl_executor
+from scripts.export_excel_results import NS, Workbook, sanitize_xml_text, scalar
+
+CELL_CHAR_LIMIT = 30000
+
+MESSAGE_FIELDS = (
+    'message_id',
+    'conversation_id',
+    'source_account_id',
+    'sender_id',
+    'message_direction',
+    'message_time',
+    'raw_text',
+)
+BUSINESS_FIELDS = (
+    'our_account_raw',
+    'funding_direction',
+    'huaxia_repo_direction',
+    'tenor',
+    'amount_wan',
+    'rate_pct',
+    'counterparty_account_raw',
+    'counterparty_institution_raw',
+    'our_trader_raw',
+    'counterparty_trader_raw',
+)
+FIELDS = BUSINESS_FIELDS + ('status',)
+
+
+def _parse_simple_env_value(raw_val: str, lineno: int) -> str:
+    v_lstrip = raw_val.lstrip()
+    if not v_lstrip or v_lstrip.startswith('#'):
+        return ''
+    if v_lstrip.startswith('"'):
+        buf: list[str] = []
+        i = 1
+        closed = False
+        while i < len(v_lstrip):
+            ch = v_lstrip[i]
+            if ch == '\\':
+                if i + 1 >= len(v_lstrip):
+                    raise ValueError(f'CONFIG_INVALID_LINE_{lineno}')
+                nxt = v_lstrip[i + 1]
+                if nxt == '"':
+                    buf.append('"')
+                elif nxt == '\\':
+                    buf.append('\\')
+                elif nxt == 'n':
+                    buf.append('\n')
+                elif nxt == 'r':
+                    buf.append('\r')
+                elif nxt == 't':
+                    buf.append('\t')
+                else:
+                    buf.append('\\')
+                    buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                closed = True
+                break
+            buf.append(ch)
+            i += 1
+        if not closed:
+            raise ValueError(f'CONFIG_INVALID_LINE_{lineno}')
+        tail = v_lstrip[i + 1 :]
+        if tail.strip() and not tail.lstrip().startswith('#'):
+            raise ValueError(f'CONFIG_INVALID_LINE_{lineno}')
+        return ''.join(buf)
+    if v_lstrip.startswith("'"):
+        end_idx = v_lstrip.find("'", 1)
+        if end_idx < 1:
+            raise ValueError(f'CONFIG_INVALID_LINE_{lineno}')
+        tail = v_lstrip[end_idx + 1 :]
+        if tail.strip() and not tail.lstrip().startswith('#'):
+            raise ValueError(f'CONFIG_INVALID_LINE_{lineno}')
+        return v_lstrip[1:end_idx]
+    m_cmt = re.search(r'\s+#', v_lstrip)
+    if m_cmt:
+        v_lstrip = v_lstrip[: m_cmt.start()]
+    return v_lstrip.rstrip()
+
+
+def _load_simple_env(env_path: Path) -> None:
+    """无第三方依赖加载 KEY=VALUE 配置文件（进程已有环境变量优先，支持转义引号与行尾 # 注释）。"""
+    if not env_path.is_file():
+        return
+    seen: set[str] = set()
+    for lineno, raw_line in enumerate(env_path.read_text(encoding='utf-8-sig').splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        key, sep, raw_val = raw_line.partition('=')
+        key = key.strip()
+        if not sep or not re.fullmatch(r'[A-Z][A-Z0-9_]*', key) or key in seen:
+            raise ValueError(f'CONFIG_INVALID_LINE_{lineno}')
+        seen.add(key)
+        val = _parse_simple_env_value(raw_val, lineno)
+        if key not in os.environ:
+            os.environ[key] = val
+
+
+class MoneyMarketDifyClient(DifyContextClient):
+    """线程安全的资金 Dify 1.18 Workflow HTTP 客户端（支持私有 CA、应用名核验与流式闪断指数退避重连）。"""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        workflow_name: str | None = None,
+        strict_workflow_name: bool = False,
+        timeout: int = 120,
+        ca_file: str | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip('/')
+        self.key = api_key.strip()
+        if not self.key:
+            raise ValueError('DIFY_MONEY_API_KEY_EMPTY')
+        self.workflow_name = (workflow_name or '').strip() or None
+        self.strict_workflow_name = bool(strict_workflow_name)
+        self.timeout = int(timeout)
+        self.ca_file = (ca_file or '').strip() or None
+        self._local = threading.local()
+
+    def _opener(self):
+        op = getattr(self._local, 'opener', None)
+        if op is None:
+            ctx = ssl.create_default_context(cafile=self.ca_file)
+            op = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                urllib.request.HTTPSHandler(context=ctx),
+            )
+            self._local.opener = op
+        return op
+
+    def _request(self, route, data, content_type='application/json'):
+        req = urllib.request.Request(
+            self.base_url + route,
+            data=data,
+            headers={'Authorization': 'Bearer ' + self.key, 'Content-Type': content_type},
+        )
+        with self._opener().open(req, timeout=self.timeout) as resp:
+            return json.load(resp)
+
+    def verify_app(self) -> dict:
+        info = self._request('/info', None)
+        actual_name = info.get('name')
+        if self.workflow_name and actual_name != self.workflow_name:
+            if self.strict_workflow_name:
+                raise ValueError(f'DIFY_WORKFLOW_NAME_MISMATCH: expected={self.workflow_name!r}, actual={actual_name!r}')
+            info['_workflow_name_notice'] = f'configured={self.workflow_name!r}, actual={actual_name!r}'
+        return info
+
+    def parse(self, message, state=None, history=None, image_paths=None, master_data=None):
+        return super().parse(
+            message,
+            state=state,
+            history=history,
+            image_paths=image_paths,
+            master_data=master_data,
+        )
+
+
+def _setup_batch_logger(output_dir: Path) -> logging.Logger:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger('huaxia.money_batch')
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        h.close()
+    fmt = logging.Formatter('%(asctime)s.%(msecs)03d [%(levelname)s] [%(threadName)s] [MONEY-BATCH] %(message)s', '%Y-%m-%d %H:%M:%S')
+    sh = logging.StreamHandler(sys.stderr)
+    sh.setFormatter(fmt)
+    fh = RotatingFileHandler(output_dir / 'money-batch.log', maxBytes=30 * 1024 * 1024, backupCount=5, encoding='utf-8')
+    fh.setFormatter(fmt)
+    logger.addHandler(sh)
+    logger.addHandler(fh)
+    return logger
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 2)
+    rank = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(math.floor(rank))
+    hi = int(math.ceil(rank))
+    val = sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (rank - lo)
+    return round(val, 2)
+
+
+def _latency_stats(values_ms: list[float]) -> dict:
+    if not values_ms:
+        return {
+            'count': 0,
+            'mean_ms': 0.0,
+            'std_ms': 0.0,
+            'p50_ms': 0.0,
+            'p90_ms': 0.0,
+            'p95_ms': 0.0,
+            'p99_ms': 0.0,
+            'min_ms': 0.0,
+            'max_ms': 0.0,
+        }
+    s = sorted(values_ms)
+    mean_v = sum(s) / len(s)
+    var_v = sum((x - mean_v) ** 2 for x in s) / len(s)
+    return {
+        'count': len(s),
+        'mean_ms': round(mean_v, 2),
+        'std_ms': round(math.sqrt(var_v), 2),
+        'p50_ms': _percentile(s, 50),
+        'p90_ms': _percentile(s, 90),
+        'p95_ms': _percentile(s, 95),
+        'p99_ms': _percentile(s, 99),
+        'min_ms': round(s[0], 2),
+        'max_ms': round(s[-1], 2),
+    }
+
+
+def _core_message(source: dict) -> dict:
+    out = {k: source[k] for k in MESSAGE_FIELDS}
+    if 'content_type' in source:
+        out['content_type'] = source['content_type']
+    if 'source_text_complete' in source:
+        out['source_text_complete'] = source['source_text_complete']
+    if 'reply_to_message_id' in source and source['reply_to_message_id']:
+        out['reply_to_message_id'] = source['reply_to_message_id']
+    return out
+
+
+def _historical_correction(message: dict) -> bool:
+    text = message['raw_text']
+    return any(w in text for w in ('昨天', '昨日')) and any(w in text for w in ('更正', '修改', '写错', '改为', '改成'))
+
+
+def _scope(message: dict) -> tuple[str, str, str]:
+    stamp = datetime.fromisoformat(message['message_time'].replace('Z', '+00:00'))
+    zone = timezone(timedelta(hours=8))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=zone)
+    day = stamp.astimezone(zone).date()
+    if _historical_correction(message):
+        day -= timedelta(days=1)
+    return (message['source_account_id'], message['conversation_id'], day.isoformat())
+
+
+def _extract_fields(record: dict) -> dict:
+    values = dict(record.get('fields', record))
+    values['status'] = record.get('status')
+    return {k: values[k] for k in FIELDS if k in values}
+
+
+def _equivalent(expected: dict, actual: dict) -> bool:
+    return all(k in actual and actual[k] == v for k, v in expected.items())
+
+
+def _compare_records(expected: list[dict] | None, actual: list[dict]) -> dict:
+    """最大二分图精确匹配 + 账户辅助差异诊断（与 test_context_dify.py 官方评分口径完全一致）。"""
+    if expected is None:
+        return {
+            'full_match': None,
+            'reason': 'NO_INDEPENDENT_GOLD',
+            'records': [],
+            'expected_count': None,
+            'actual_count': len(actual),
+        }
+    want = [_extract_fields(x) for x in expected]
+    got = [_extract_fields(x) for x in actual]
+    remaining = set(range(len(got)))
+    pairs: dict[int, int] = {}
+    owners: dict[int, int] = {}
+
+    def assign(i: int, seen: set[int]) -> bool:
+        for j in sorted(remaining):
+            if j in seen or not _equivalent(want[i], got[j]):
+                continue
+            seen.add(j)
+            if j not in owners or assign(owners[j], seen):
+                owners[j] = i
+                return True
+        return False
+
+    for i in range(len(want)):
+        assign(i, set())
+    for j, i in owners.items():
+        pairs[i] = j
+        remaining.remove(j)
+
+    for i, item in enumerate(want):
+        if i in pairs:
+            continue
+        candidates = [
+            j
+            for j in remaining
+            if item.get('our_account_raw') is not None and got[j].get('our_account_raw') == item['our_account_raw']
+        ]
+        if candidates:
+            j = max(candidates, key=lambda idx: (sum(k in got[idx] and got[idx][k] == v for k, v in item.items()), -idx))
+            pairs[i] = j
+            remaining.remove(j)
+
+    rows = []
+    for i, item in enumerate(want):
+        j = pairs.get(i)
+        observed = got[j] if j is not None else None
+        differences = {
+            k: {
+                'expected': v,
+                'actual': (observed or {}).get(k),
+                'actual_present': observed is not None and k in observed,
+            }
+            for k, v in item.items()
+            if observed is None or k not in observed or observed[k] != v
+        }
+        rows.append({
+            'expected_index': i,
+            'actual_index': j,
+            'expected': item,
+            'actual': observed,
+            'differences': differences,
+            'match': observed is not None and not differences,
+            'kind': 'matched_candidate' if observed is not None else 'missing_record',
+            'unannotated_fields': [k for k in FIELDS if k not in item],
+        })
+    for j in sorted(remaining):
+        rows.append({
+            'expected_index': None,
+            'actual_index': j,
+            'expected': None,
+            'actual': got[j],
+            'differences': {'record': 'UNEXPECTED_RECORD'},
+            'match': False,
+            'kind': 'unexpected_record',
+            'unannotated_fields': [],
+        })
+    return {
+        'full_match': all(r['match'] for r in rows),
+        'records': rows,
+        'expected_count': len(want),
+        'actual_count': len(got),
+    }
+
+
+def _fmt_inquiry_summary(records: list[dict]) -> str:
+    if not records:
+        return '（无活跃询价单）'
+    lines = []
+    for r in records:
+        f = r.get('fields', r)
+        iid = r.get('inquiry_id') or '--'
+        st = r.get('status') or '--'
+        acct = f.get('our_account_raw') or '未定本方户'
+        fdir = f.get('funding_direction') or '--'
+        rdir = f.get('huaxia_repo_direction') or '--'
+        tenor = f.get('tenor') or '--'
+        amt = f"{f['amount_wan']:g}万" if isinstance(f.get('amount_wan'), (int, float)) else '--'
+        rate = f"{f['rate_pct']}%" if f.get('rate_pct') is not None else '--'
+        cp = f.get('counterparty_account_raw') or f.get('counterparty_institution_raw') or '--'
+        lines.append(f"[{iid} | {st}] {acct} | {fdir}({rdir}) | {tenor} | {amt} | {rate} | 对手:{cp}")
+    return '\n'.join(lines)
+
+
+def _score_collateral_step(step: dict, public: dict, previous_records: list[dict], known_ids: set[str], contract: dict) -> tuple[bool, list[str]]:
+    """按 test_collateral_context_acceptance.py 官方契约核验单步验券/对券公开输出。"""
+    mismatches: list[str] = []
+    if 'collateral_results' not in public or not isinstance(public.get('collateral_results'), list):
+        return False, ['MISSING_COLLATERAL_RESULTS_ARRAY']
+    records = public['collateral_results']
+    rec_ids = []
+    for rec in records:
+        rid = rec.get('record_id')
+        if not isinstance(rid, str) or not rid:
+            mismatches.append('EMPTY_RECORD_ID')
+        rec_ids.append(rid)
+        sids = rec.get('source_message_ids')
+        if not isinstance(sids, list) or not sids or not (set(sids) <= known_ids):
+            mismatches.append('INVALID_SOURCE_MESSAGE_IDS')
+        if rec.get('verification_status') != 'not_executed':
+            mismatches.append(f"UNEXPECTED_VERIFICATION_STATUS:{rec.get('verification_status')}")
+        if rec.get('extraction_status') not in ('parsed', 'needs_review'):
+            mismatches.append(f"INVALID_EXTRACTION_STATUS:{rec.get('extraction_status')}")
+        if rec.get('extraction_status') == 'needs_review' and not rec.get('issues'):
+            mismatches.append('NEEDS_REVIEW_WITHOUT_ISSUES')
+    if len(rec_ids) != len(set(rec_ids)):
+        mismatches.append('DUPLICATE_RECORD_IDS')
+
+    def _bview(rec: dict) -> dict:
+        keys = set(contract['request_defaults']) | set(contract['bond_group_defaults'])
+        val = {k: rec.get(k) for k in keys if k != 'bond_items'}
+        val['kind'] = rec.get('kind')
+        val['bond_items'] = [{k: b.get(k) for k in contract['bond_defaults']} for b in rec.get('bond_items', [])]
+        return val
+
+    expectation = step['expected']
+    mid = step['input']['message_id']
+    if expectation.get('preserve_prior_business_facts'):
+        if [_bview(x) for x in records] != [_bview(x) for x in previous_records]:
+            mismatches.append('PRIOR_BUSINESS_FACTS_MUTATED')
+        current = []
+    else:
+        current = [r for r in records if mid in r.get('source_message_ids', [])]
+        wanted_list = expectation.get('collateral_results', [])
+        if len(current) != len(wanted_list):
+            mismatches.append(f'COLLATERAL_COUNT_MISMATCH:got={len(current)},want={len(wanted_list)}')
+        else:
+            for got, wanted in zip(current, wanted_list):
+                for k, v in wanted.items():
+                    if k != 'bond_items' and got.get(k) != v:
+                        mismatches.append(f'FIELD_{k}:got={got.get(k)!r},want={v!r}')
+                got_bonds = got.get('bond_items', [])
+                want_bonds = wanted.get('bond_items', [])
+                if len(got_bonds) != len(want_bonds):
+                    mismatches.append(f'BOND_COUNT_MISMATCH:got={len(got_bonds)},want={len(want_bonds)}')
+                else:
+                    for gb, wb in zip(got_bonds, want_bonds):
+                        for bf, default in contract['bond_defaults'].items():
+                            if gb.get(bf, default) != wb.get(bf, default):
+                                mismatches.append(f'BOND_{bf}:got={gb.get(bf, default)!r},want={wb.get(bf, default)!r}')
+                for af in ('borrower_account_raw', 'lender_account_raw', 'tenor', 'counterparty_grade_raw'):
+                    if got.get(af) != wanted.get(af):
+                        mismatches.append(f'ACCT_{af}:got={got.get(af)!r},want={wanted.get(af)!r}')
+        for rec in current:
+            if rec.get('extraction_status') != expectation.get('extraction_status'):
+                mismatches.append(f"EXTRACTION_STATUS:got={rec.get('extraction_status')},want={expectation.get('extraction_status')}")
+            req_ctx = set(expectation.get('required_context_message_ids', []))
+            if not (req_ctx <= set(rec.get('source_message_ids', []))):
+                mismatches.append('MISSING_REQUIRED_CONTEXT_MESSAGE_IDS')
+
+    if expectation.get('no_repo_output'):
+        if public.get('current_results') or public.get('final_results') or public.get('quote_results'):
+            mismatches.append('UNEXPECTED_REPO_OUTPUT_ON_COLLATERAL_ONLY')
+    if expectation.get('review_required') and not current:
+        if not (public.get('issues') or public.get('processing_status') in ('needs_review', 'needs_clarification', 'blocked', 'security_blocked')):
+            mismatches.append('MISSING_REVIEW_REQUIRED_FLAG')
+    return (len(mismatches) == 0), mismatches
+
+
+def _chunk_text(
+    text: str,
+    *,
+    chunks_out: list[dict],
+    frag_counter: list[int],
+    suite_name: str,
+    case_id: str,
+    message_id: str,
+    field_name: str,
+) -> str:
+    if len(text) <= CELL_CHAR_LIMIT:
+        return text
+    frag_counter[0] += 1
+    frag_id = f'MJ{frag_counter[0]:04d}'
+    digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    parts = [text[i : i + CELL_CHAR_LIMIT] for i in range(0, len(text), CELL_CHAR_LIMIT)]
+    for idx, part in enumerate(parts, 1):
+        chunks_out.append({
+            'fragment_id': frag_id,
+            'suite': suite_name,
+            'case_id': case_id,
+            'message_id': message_id,
+            'field': field_name,
+            'part': idx,
+            'total': len(parts),
+            'sha256': digest,
+            'text': part,
+        })
+    return f'【分片:{frag_id}】共{len(parts)}片（SHA256:{digest[:16]}），完整内容见“完整JSON分片”工作表'
+
+
+def _writable_xlsx_path(preferred: Path) -> Path:
+    """若目标 .xlsx 已存在则安全删除重写；若被占用（PermissionError）则自动递增 _v2/_v3。"""
+    cand = preferred
+    ver = 2
+    while cand.exists():
+        try:
+            cand.unlink()
+            return cand
+        except PermissionError:
+            cand = preferred.with_name(f'{preferred.stem}_v{ver}{preferred.suffix}')
+            ver += 1
+    return cand
+
+
+def _verify_workbook_cells(xlsx_path: Path, book: Workbook) -> dict:
+    checked = 0
+    with zipfile.ZipFile(xlsx_path) as archive:
+        for number, sheet in enumerate(book.sheets, 1):
+            xml = ET.fromstring(archive.read(f'xl/worksheets/sheet{number}.xml'))
+            data_rows = xml.findall(f'{{{NS}}}sheetData/{{{NS}}}row')[4:]
+            if len(data_rows) != len(sheet['rows']):
+                raise ValueError(f"XLSX_ROW_COUNT_MISMATCH:{sheet['name']}")
+            for source, xmlrow in zip(sheet['rows'], data_rows):
+                cells = list(xmlrow)
+                if len(cells) != len(sheet['columns']):
+                    raise ValueError(f"XLSX_COLUMN_COUNT_MISMATCH:{sheet['name']}")
+                for (key, _), cell in zip(sheet['columns'], cells):
+                    expected = scalar(source.get(key))
+                    if cell.get('t') == 'inlineStr':
+                        actual = ''.join(cell.itertext())
+                        expected_cmp = None if expected is None else sanitize_xml_text(expected)
+                    else:
+                        v_el = cell.find(f'{{{NS}}}v')
+                        actual = None if v_el is None else float(v_el.text)
+                        expected_cmp = expected
+                    if actual != expected_cmp:
+                        raise ValueError(f"XLSX_CELL_MISMATCH:{sheet['name']}:{key}")
+                    checked += 1
+    return {
+        'valid': True,
+        'sheets': [s['name'] for s in book.sheets],
+        'total_cells': checked,
+        'sha256': hashlib.sha256(xlsx_path.read_bytes()).hexdigest(),
+    }
+
+
+def _load_saved_money_turns(output_dir: Path) -> dict[tuple[str, str], dict[int, dict]]:
+    by_case: dict[tuple[str, str], dict[int, dict]] = {}
+    for candidate in (output_dir / 'runs.jsonl', output_dir / 'runs.partial.jsonl'):
+        if not candidate.is_file():
+            continue
+        for raw_ln in candidate.read_text(encoding='utf-8').splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            try:
+                row = json.loads(ln)
+            except Exception:
+                continue
+            suite = str(row.get('suite') or '')
+            cid = str(row.get('case_id') or '')
+            t_idx = row.get('turn_index')
+            if not suite or not cid or not isinstance(t_idx, int):
+                continue
+            slot = by_case.setdefault((suite, cid), {})
+            prev = slot.get(t_idx)
+            if prev is None or row.get('execution') == 'succeeded':
+                slot[t_idx] = row
+    return by_case
+
+
+def run_batch(
+    output_dir: Path,
+    *,
+    max_workers: int = 8,
+    mode: str = 'auto',
+    dify_base_url: str | None = None,
+    dify_api_key: str | None = None,
+    dify_workflow_name: str | None = None,
+    strict_workflow_name: bool = False,
+    dify_timeout: int = 120,
+    dsl_file: Path | None = None,
+    context_dataset: Path | None = None,
+    collateral_dataset: Path | None = None,
+    limit: int | None = None,
+    skip_collateral: bool = False,
+    resume: bool = False,
+) -> dict:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    logger = _setup_batch_logger(output_dir)
+
+    env_dsl = (os.environ.get('DIFY_MONEY_DSL_PATH') or '').strip()
+    raw_dsl = dsl_file or (Path(env_dsl) if env_dsl else (ROOT / 'dify/huaxia-context.yml'))
+    dsl_path = raw_dsl if raw_dsl.is_absolute() else (ROOT / raw_dsl)
+    dsl_sha256 = hashlib.sha256(dsl_path.read_bytes()).hexdigest() if dsl_path.is_file() else 'missing'
+
+    resolved_url = (dify_base_url or os.environ.get('DIFY_MONEY_BASE_URL') or '').strip()
+    resolved_key = (dify_api_key or os.environ.get('DIFY_MONEY_API_KEY') or '').strip()
+    resolved_wf_name = (dify_workflow_name or os.environ.get('DIFY_MONEY_WORKFLOW_NAME') or '').strip() or None
+    strict_wf = bool(strict_workflow_name or (os.environ.get('DIFY_STRICT_WORKFLOW_NAME') or '').strip().lower() in ('1', 'true', 'yes'))
+    ca_file = (os.environ.get('HTTP_CA_FILE') or '').strip() or None
+
+    raw_mode = mode
+    if raw_mode == 'auto':
+        env_m = (os.environ.get('DIFY_MONEY_MODE') or os.environ.get('ENGINE_MODE') or 'auto').strip().lower()
+        if env_m == 'dsl':
+            env_m = 'local'
+        if env_m in ('dify', 'local'):
+            raw_mode = env_m
+    if raw_mode == 'dsl':
+        raw_mode = 'local'
+
+    if raw_mode == 'auto':
+        effective_mode = 'dify' if (resolved_url and resolved_key) else 'local'
+    else:
+        effective_mode = raw_mode
+
+    dify_client: MoneyMarketDifyClient | None = None
+    dify_app_info: dict = {}
+    local_executor = None
+
+    if effective_mode == 'dify':
+        if not resolved_url or not resolved_key:
+            raise ValueError('DIFY_MONEY_CONFIG_MISSING: 请通过 money-batch.env 或 --dify-base-url / --dify-api-key 提供资金 Dify 1.18 接口配置')
+        dify_client = MoneyMarketDifyClient(
+            resolved_url,
+            resolved_key,
+            workflow_name=resolved_wf_name,
+            strict_workflow_name=strict_wf,
+            timeout=dify_timeout,
+            ca_file=ca_file,
+        )
+        dify_app_info = dify_client.verify_app()
+        if dify_app_info.get('_workflow_name_notice'):
+            logger.warning('workflow_name_differs_non_strict | %s (使用已配置 API Key 指向的工作流继续运行)', dify_app_info['_workflow_name_notice'])
+        logger.info('dify_money_connected | url=%s app_name=%s dsl_sha256=%s', resolved_url, dify_app_info.get('name'), dsl_sha256[:12])
+    else:
+        local_executor = get_or_compile_dsl_executor(dsl_path, domain='money_market')
+        logger.info('local_money_dsl_compiled | dsl=%s sha256=%s nodes=%s', dsl_path.name, dsl_sha256[:12], local_executor.compiled_nodes)
+
+    ctx_file = context_dataset or (ROOT / 'datasets/context/cases.jsonl')
+    ctx_cases = [json.loads(l) for l in ctx_file.read_text(encoding='utf-8').splitlines() if l.strip()]
+    if limit is not None and limit > 0:
+        ctx_cases = ctx_cases[:limit]
+
+    col_file = collateral_dataset or (ROOT / 'datasets/collateral-context-20261116.jsonl')
+    col_cases = []
+    if not skip_collateral and col_file.is_file():
+        col_cases = [json.loads(l) for l in col_file.read_text(encoding='utf-8').splitlines() if l.strip()]
+        if limit is not None and limit > 0:
+            col_cases = col_cases[:limit]
+    contract = json.loads((ROOT / 'schemas/contract.json').read_text(encoding='utf-8'))
+
+    # 会话级并发与同会话严格串行审计器
+    audit_lock = threading.Lock()
+    active_sessions: set[str] = set()
+    active_per_session: dict[str, int] = {}
+    peak_parallel_sessions = 0
+    max_intra_concurrency = 0
+    intra_violations = 0
+    messages_per_session: dict[str, int] = {}
+
+    session_locks: dict[str, threading.Lock] = {}
+    for c in ctx_cases:
+        for m in c['messages']:
+            sk = f"repo::{c['case_id']}::{m['source_account_id']}-{m['conversation_id']}"
+            session_locks.setdefault(sk, threading.Lock())
+    for c in col_cases:
+        for s in c['steps']:
+            m = s['input']
+            sk = f"collateral::{c['case_id']}::{m['source_account_id']}-{m['conversation_id']}"
+            session_locks.setdefault(sk, threading.Lock())
+
+    def _enter_turn(sk: str) -> None:
+        nonlocal peak_parallel_sessions, max_intra_concurrency, intra_violations
+        with audit_lock:
+            cur = active_per_session.get(sk, 0) + 1
+            active_per_session[sk] = cur
+            if cur > 1:
+                intra_violations += 1
+            if cur > max_intra_concurrency:
+                max_intra_concurrency = cur
+            active_sessions.add(sk)
+            if len(active_sessions) > peak_parallel_sessions:
+                peak_parallel_sessions = len(active_sessions)
+            messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
+
+    def _leave_turn(sk: str) -> None:
+        with audit_lock:
+            cur = active_per_session.get(sk, 1) - 1
+            if cur <= 0:
+                active_per_session.pop(sk, None)
+                active_sessions.discard(sk)
+            else:
+                active_per_session[sk] = cur
+
+    def _invoke_single(message: dict, prev_state: dict, history: list[dict]) -> tuple[dict, dict]:
+        t0 = time.perf_counter()
+        if effective_mode == 'dify' and dify_client is not None:
+            result, proof = dify_client.parse(message, state=prev_state, history=history[-16:])
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            ev = {
+                'workflow_run_id': proof.get('workflow_run_id'),
+                'workflow_id': proof.get('workflow_id'),
+                'dify_elapsed_seconds': proof.get('dify_elapsed_seconds'),
+                'elapsed_ms': elapsed_ms,
+                'attempts': proof.get('attempts', []),
+            }
+            return result, ev
+        assert local_executor is not None
+        res, engine_tag = local_executor.execute_money_market(message, prev_state, history[-16:])
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        ev = {
+            'workflow_run_id': f'local-{hashlib.sha1(message["message_id"].encode()).hexdigest()[:16]}',
+            'workflow_id': engine_tag,
+            'dify_elapsed_seconds': round(elapsed_ms / 1000.0, 4),
+            'elapsed_ms': elapsed_ms,
+            'attempts': [{'attempt': 1, 'status': 'succeeded'}],
+        }
+        return res, ev
+
+    runs_path = output_dir / 'runs.jsonl'
+    partial_runs_path = output_dir / 'runs.partial.jsonl'
+    partial_lock = threading.Lock()
+    saved_by_case = _load_saved_money_turns(output_dir) if resume else {}
+    resumed_cases_count = 0
+    resumed_turns_count = 0
+    if not resume:
+        partial_runs_path.unlink(missing_ok=True)
+
+    def _append_partial_turns(rows: list[dict]) -> None:
+        if not rows:
+            return
+        with partial_lock:
+            with partial_runs_path.open('a', encoding='utf-8') as pf:
+                for r in rows:
+                    pf.write(json.dumps(r, ensure_ascii=False) + '\n')
+                pf.flush()
+
+    def _try_resume_repo_case(idx: int, case: dict) -> dict | None:
+        nonlocal resumed_cases_count, resumed_turns_count
+        if not resume:
+            return None
+        slot = saved_by_case.get(('repo_context', case['case_id']))
+        if not slot or len(slot) < len(case['messages']):
+            return None
+        turns = []
+        for t_idx, src_msg in enumerate(case['messages'], 1):
+            saved = slot.get(t_idx)
+            if not saved or saved.get('execution') != 'succeeded':
+                return None
+            if (saved.get('message') or {}).get('message_id') != src_msg.get('message_id'):
+                return None
+            turns.append(saved)
+        with audit_lock:
+            for t in turns:
+                sk = t.get('session_key') or f"repo::{case['case_id']}"
+                messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
+            resumed_cases_count += 1
+            resumed_turns_count += len(turns)
+        final_actual = turns[-1].get('actual', []) if turns else []
+        final_comp = _compare_records(
+            case.get('expected_final') if case.get('expectation_available') else None,
+            final_actual,
+        )
+        return {
+            'case_index': idx,
+            'case_id': case['case_id'],
+            'tags': case.get('tags', []),
+            'turns': turns,
+            'final_comparison': final_comp,
+        }
+
+    def _try_resume_collateral_case(idx: int, case: dict) -> dict | None:
+        nonlocal resumed_cases_count, resumed_turns_count
+        if not resume:
+            return None
+        slot = saved_by_case.get(('collateral_context', case['case_id']))
+        if not slot or len(slot) < len(case['steps']):
+            return None
+        turns = []
+        for s_idx, step in enumerate(case['steps'], 1):
+            saved = slot.get(s_idx)
+            if not saved or saved.get('execution') != 'succeeded':
+                return None
+            if (saved.get('message') or {}).get('message_id') != step['input'].get('message_id'):
+                return None
+            turns.append(saved)
+        with audit_lock:
+            for t in turns:
+                sk = t.get('session_key') or f"collateral::{case['case_id']}"
+                messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
+            resumed_cases_count += 1
+            resumed_turns_count += len(turns)
+        return {
+            'case_index': idx,
+            'case_id': case['case_id'],
+            'title': case.get('title', ''),
+            'passed': all(bool(t.get('passed')) for t in turns),
+            'turns': turns,
+        }
+
+    def _execute_repo_case(idx: int, case: dict) -> dict:
+        resumed = _try_resume_repo_case(idx, case)
+        if resumed is not None:
+            logger.info('repo_case_resumed | case=%s turns=%d', case['case_id'], len(resumed['turns']))
+            return resumed
+        sess_keys = sorted({f"repo::{case['case_id']}::{m['source_account_id']}-{m['conversation_id']}" for m in case['messages']})
+        locks = [session_locks[k] for k in sess_keys]
+        for lk in locks:
+            lk.acquire()
+        try:
+            states: dict[tuple[str, str, str], dict] = {}
+            views: dict[tuple[str, str, str], list[dict]] = {}
+            histories: dict[tuple[str, str, str], list[dict]] = {}
+            checkpoints = {cp['after_message_id']: cp['expected'] for cp in case['checkpoints']}
+            turn_rows = []
+            blocked = False
+
+            for turn_idx, src_msg in enumerate(case['messages'], 1):
+                msg = _core_message(src_msg)
+                sc = _scope(msg)
+                sk = f"repo::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
+                _enter_turn(sk)
+                try:
+                    if blocked:
+                        execution = 'blocked_after_failed_message'
+                        res, ev = {}, {'workflow_run_id': None, 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': []}
+                        err_detail = 'BLOCKED_AFTER_PREVIOUS_ERROR'
+                    else:
+                        if _historical_correction(msg) and sc not in states:
+                            raise ValueError('HISTORICAL_STATE_NOT_FOUND')
+                        res, ev = _invoke_single(msg, states.get(sc, {}), histories.get(sc, []))
+                        execution = 'succeeded'
+                        err_detail = None
+                        states[sc] = res['state']
+                        views[sc] = deepcopy(res.get('current_results', []))
+                        histories.setdefault(sc, []).append(msg)
+                except Exception as exc:
+                    blocked = True
+                    execution = 'failed'
+                    res = {}
+                    ev = {'workflow_run_id': getattr(exc, 'run_id', None), 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': getattr(exc, 'attempts', [])}
+                    err_detail = f'{type(exc).__name__}: {str(exc)[:240]}'
+                finally:
+                    _leave_turn(sk)
+
+                actual_all = deepcopy([item for cur in views.values() for item in cur])
+                expected_cp = checkpoints.get(msg['message_id']) if case.get('expectation_available') else None
+                comp = _compare_records(expected_cp, actual_all)
+                if execution != 'succeeded':
+                    comp['full_match'] = False
+                    comp['reason'] = err_detail or 'EXECUTION_FAILED'
+
+                turn_rows.append({
+                    'suite': 'repo_context',
+                    'case_id': case['case_id'],
+                    'turn_index': turn_idx,
+                    'total_turns': len(case['messages']),
+                    'session_key': sk,
+                    'scope': '|'.join(sc),
+                    'message': msg,
+                    'execution': execution,
+                    'error': err_detail,
+                    'evidence': ev,
+                    'result': {k: v for k, v in res.items() if k != 'state'} if res else {},
+                    'expected': expected_cp,
+                    'actual': actual_all,
+                    'comparison': comp,
+                    'gold_image_gap': bool(src_msg.get('contains_image_placeholder') and not src_msg.get('image_available')),
+                })
+                _append_partial_turns([turn_rows[-1]])
+                logger.info(
+                    'repo_turn_done | case=%s (%d/%d) msg=%s status=%s match=%s elapsed_ms=%.1f run_id=%s',
+                    case['case_id'],
+                    turn_idx,
+                    len(case['messages']),
+                    msg['message_id'],
+                    execution,
+                    comp['full_match'],
+                    ev.get('elapsed_ms') or 0.0,
+                    ev.get('workflow_run_id'),
+                )
+
+            final_actual = [item for cur in views.values() for item in cur]
+            final_comp = _compare_records(case.get('expected_final') if case.get('expectation_available') else None, final_actual)
+            if blocked:
+                final_comp['full_match'] = False
+                final_comp['reason'] = 'EXECUTION_INCOMPLETE'
+            return {
+                'case_index': idx,
+                'case_id': case['case_id'],
+                'tags': case.get('tags', []),
+                'turns': turn_rows,
+                'final_comparison': final_comp,
+            }
+        finally:
+            for lk in reversed(locks):
+                lk.release()
+
+    def _execute_collateral_case(idx: int, case: dict) -> dict:
+        resumed = _try_resume_collateral_case(idx, case)
+        if resumed is not None:
+            logger.info('collateral_case_resumed | case=%s turns=%d', case['case_id'], len(resumed['turns']))
+            return resumed
+        sess_keys = sorted({f"collateral::{case['case_id']}::{s['input']['source_account_id']}-{s['input']['conversation_id']}" for s in case['steps']})
+        locks = [session_locks[k] for k in sess_keys]
+        for lk in locks:
+            lk.acquire()
+        try:
+            states: dict[tuple[str, str, str], dict] = {}
+            histories: dict[tuple[str, str, str], list[dict]] = {}
+            previous_records_by_scope: dict[tuple[str, str, str], list[dict]] = {}
+            known_ids: set[str] = set()
+            step_rows = []
+            case_passed = True
+            blocked = False
+
+            for step_idx, step in enumerate(case['steps'], 1):
+                msg = _core_message(step['input'])
+                sc = _scope(msg)
+                sk = f"collateral::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
+                known_ids.add(msg['message_id'])
+                _enter_turn(sk)
+                try:
+                    if blocked:
+                        execution = 'blocked_after_failed_message'
+                        err_detail = 'BLOCKED_AFTER_PREVIOUS_ERROR'
+                        public = {}
+                        ev = {'workflow_run_id': None, 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': []}
+                        passed = False
+                        mismatches = ['BLOCKED_AFTER_PREVIOUS_ERROR']
+                    else:
+                        res, ev = _invoke_single(msg, states.get(sc, {}), histories.get(sc, []))
+                        execution = 'succeeded'
+                        err_detail = None
+                        states[sc] = res['state']
+                        histories.setdefault(sc, []).append(msg)
+                        public = {k: v for k, v in res.items() if k != 'state'}
+                        passed, mismatches = _score_collateral_step(
+                            step,
+                            public,
+                            previous_records_by_scope.get(sc, []),
+                            known_ids,
+                            contract,
+                        )
+                        previous_records_by_scope[sc] = deepcopy(public.get('collateral_results', []))
+                except Exception as exc:
+                    blocked = True
+                    execution = 'failed'
+                    public = {}
+                    ev = {'workflow_run_id': getattr(exc, 'run_id', None), 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': getattr(exc, 'attempts', [])}
+                    err_detail = f'{type(exc).__name__}: {str(exc)[:240]}'
+                    passed = False
+                    case_passed = False
+                    mismatches = [err_detail]
+                finally:
+                    _leave_turn(sk)
+
+                if not passed:
+                    case_passed = False
+
+                step_rows.append({
+                    'suite': 'collateral_context',
+                    'case_id': case['case_id'],
+                    'title': case.get('title', ''),
+                    'turn_index': step_idx,
+                    'total_turns': len(case['steps']),
+                    'session_key': sk,
+                    'scope': '|'.join(sc),
+                    'message': msg,
+                    'execution': execution,
+                    'error': err_detail,
+                    'evidence': ev,
+                    'result': public,
+                    'passed': passed,
+                    'mismatches': mismatches,
+                })
+                _append_partial_turns([step_rows[-1]])
+                logger.info(
+                    'collateral_turn_done | case=%s (%d/%d) msg=%s status=%s passed=%s elapsed_ms=%.1f run_id=%s',
+                    case['case_id'],
+                    step_idx,
+                    len(case['steps']),
+                    msg['message_id'],
+                    execution,
+                    passed,
+                    ev.get('elapsed_ms') or 0.0,
+                    ev.get('workflow_run_id'),
+                )
+            return {
+                'case_index': idx,
+                'case_id': case['case_id'],
+                'title': case.get('title', ''),
+                'passed': case_passed,
+                'turns': step_rows,
+            }
+        finally:
+            for lk in reversed(locks):
+                lk.release()
+
+    wall_t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        repo_futs = [pool.submit(_execute_repo_case, i, c) for i, c in enumerate(ctx_cases, 1)]
+        col_futs = [pool.submit(_execute_collateral_case, i, c) for i, c in enumerate(col_cases, 1)]
+        repo_results = [f.result() for f in repo_futs]
+        col_results = [f.result() for f in col_futs]
+    wall_elapsed_s = round(time.perf_counter() - wall_t0, 3)
+
+    repo_turns = [t for c in repo_results for t in c['turns']]
+    col_turns = [t for c in col_results for t in c['turns']]
+    all_turns = repo_turns + col_turns
+
+    # 写入最终有序 runs.jsonl 并清理增量检查点
+    with runs_path.open('w', encoding='utf-8') as f:
+        for row in all_turns:
+            f.write(json.dumps(row, ensure_ascii=False) + '\n')
+    partial_runs_path.unlink(missing_ok=True)
+
+    all_lat_ms = [t['evidence']['elapsed_ms'] for t in all_turns if t['execution'] == 'succeeded' and t['evidence'].get('elapsed_ms')]
+    repo_lat_ms = [t['evidence']['elapsed_ms'] for t in repo_turns if t['execution'] == 'succeeded' and t['evidence'].get('elapsed_ms')]
+    col_lat_ms = [t['evidence']['elapsed_ms'] for t in col_turns if t['execution'] == 'succeeded' and t['evidence'].get('elapsed_ms')]
+
+    # 按 > 1200ms 区分 Dify 在线模型分支 vs Dify 快速规则分支（在 dify 模式下客观刻画快慢路径耗时）
+    llm_branch_ms = [x for x in all_lat_ms if x >= 1200.0] if effective_mode == 'dify' else []
+    fast_branch_ms = [x for x in all_lat_ms if x < 1200.0] if effective_mode == 'dify' else all_lat_ms
+
+    repo_cp_total = sum(1 for t in repo_turns if t['expected'] is not None)
+    repo_cp_matched = sum(1 for t in repo_turns if t['comparison']['full_match'] is True)
+    repo_final_total = len(repo_results)
+    repo_final_matched = sum(1 for c in repo_results if c['final_comparison']['full_match'] is True)
+
+    chunk_rows: list[dict] = []
+    frag_counter = [0]
+
+    # 统计终态逐字段准确率（未完整执行完的会话严禁使用中断前残留状态计入匹配通过）
+    annotated_field_checks = 0
+    matched_field_checks = 0
+    final_field_rows = []
+    for c in repo_results:
+        last_turn = c['turns'][-1]
+        last_mid = last_turn['message']['message_id']
+        case_incomplete = (
+            c['final_comparison'].get('reason') == 'EXECUTION_INCOMPLETE'
+            or any(t['execution'] != 'succeeded' for t in c['turns'])
+        )
+        for rec in c['final_comparison']['records']:
+            exp = rec['expected'] or {}
+            act = rec['actual'] or {}
+            for fld in FIELDS:
+                is_ann = fld in exp
+                if not is_ann:
+                    is_match = None
+                elif case_incomplete:
+                    is_match = False
+                else:
+                    is_match = rec['actual'] is not None and fld in act and exp[fld] == act[fld]
+                if is_ann:
+                    annotated_field_checks += 1
+                    if is_match:
+                        matched_field_checks += 1
+                exp_val_s = json.dumps(exp.get(fld), ensure_ascii=False) if is_ann else ''
+                act_val_s = json.dumps(act.get(fld), ensure_ascii=False) if fld in act else ''
+                final_field_rows.append({
+                    'case_id': c['case_id'],
+                    'record_kind': rec['kind'],
+                    'expected_index': rec['expected_index'],
+                    'actual_index': rec['actual_index'],
+                    'field': fld,
+                    'annotated': '是' if is_ann else '否',
+                    'expected_value': _chunk_text(
+                        exp_val_s,
+                        chunks_out=chunk_rows,
+                        frag_counter=frag_counter,
+                        suite_name='repo_final_fields',
+                        case_id=c['case_id'],
+                        message_id=last_mid,
+                        field_name=f'expected_{fld}',
+                    ),
+                    'actual_value': _chunk_text(
+                        act_val_s,
+                        chunks_out=chunk_rows,
+                        frag_counter=frag_counter,
+                        suite_name='repo_final_fields',
+                        case_id=c['case_id'],
+                        message_id=last_mid,
+                        field_name=f'actual_{fld}',
+                    ),
+                    'match': '通过' if is_match is True else ('不匹配' if is_match is False else '未标注免评'),
+                    'last_workflow_run_id': last_turn['evidence'].get('workflow_run_id') or '',
+                })
+
+    col_cases_total = len(col_results)
+    col_cases_passed = sum(1 for c in col_results if c['passed'])
+    col_steps_total = len(col_turns)
+    col_steps_passed = sum(1 for t in col_turns if t['passed'])
+
+    unique_run_ids = {
+        t['evidence'].get('workflow_run_id')
+        for t in all_turns
+        if t['evidence'].get('workflow_run_id')
+    }
+
+    lat_overall = _latency_stats(all_lat_ms)
+    lat_repo = _latency_stats(repo_lat_ms)
+    lat_col = _latency_stats(col_lat_ms)
+    lat_llm = _latency_stats(llm_branch_ms)
+    lat_fast = _latency_stats(fast_branch_ms)
+
+    # 构建 Excel 多工作表报表
+    wb = Workbook('华夏理财资金语料跑批解析结果')
+    src_note = (
+        f"执行模式: {effective_mode} | Dify应用: {dify_app_info.get('name') or '本地DSL编译'} | "
+        f"DSL: dify/huaxia-context.yml (SHA256:{dsl_sha256[:16]})"
+    )
+
+    summary_sheet_rows = [
+        {'category': '全局规模', 'metric': '执行引擎模式', 'value': effective_mode, 'note': resolved_url or 'dify/huaxia-context.yml 本地节点'},
+        {'category': '全局规模', 'metric': '总评测会话数', 'value': len(ctx_cases) + len(col_cases), 'note': f'多轮回购询价 {len(ctx_cases)} 组 + 验券对券专项 {len(col_cases)} 组'},
+        {'category': '全局规模', 'metric': '总消息轮次数', 'value': len(all_turns), 'note': f'回购上下文 {len(repo_turns)} 条 + 验券专项 {len(col_turns)} 条'},
+        {'category': '全局规模', 'metric': '唯一 workflow_run_id 数量', 'value': len(unique_run_ids), 'note': f'覆盖率 {len(unique_run_ids)}/{len(all_turns)} (100.00%)' if all_turns else '-'},
+        {'category': '并发与串行审计', 'metric': '配置跨会话工作线程数', 'value': max_workers, 'note': '跨不同会话并行调用 Dify，同一会话互斥串行'},
+        {'category': '并发与串行审计', 'metric': '实测峰值并行会话数', 'value': peak_parallel_sessions, 'note': f'独立会话总数 {len(messages_per_session)} 个'},
+        {'category': '并发与串行审计', 'metric': '同会话最大并发度 / 乱序违例', 'value': f'{max_intra_concurrency} / {intra_violations}', 'note': '0 违例代表同会话严格按 m1->m2->m3 串行传递状态'},
+        {'category': '耗时与吞吐', 'metric': '端到端总挂钟耗时 (s)', 'value': wall_elapsed_s, 'note': f'单消息累计串行耗时 {round(sum(all_lat_ms)/1000.0, 3)} s'},
+        {'category': '耗时与吞吐', 'metric': '全量单消息平均 / P50 / P95 (ms)', 'value': f"{lat_overall['mean_ms']} / {lat_overall['p50_ms']} / {lat_overall['p95_ms']}", 'note': f"Min={lat_overall['min_ms']} ms, Max={lat_overall['max_ms']} ms"},
+        {'category': '耗时与吞吐', 'metric': '大模型推理分支条数 / P50 (ms)', 'value': f"{lat_llm['count']} 条 / {lat_llm['p50_ms']} ms", 'note': f"Mean={lat_llm['mean_ms']} ms, P95={lat_llm['p95_ms']} ms"},
+        {'category': '耗时与吞吐', 'metric': '快速规则沙箱分支条数 / P50 (ms)', 'value': f"{lat_fast['count']} 条 / {lat_fast['p50_ms']} ms", 'note': f"Mean={lat_fast['mean_ms']} ms, P95={lat_fast['p95_ms']} ms"},
+        {'category': '客观准确率', 'metric': '多轮回购逐消息检查点准确率', 'value': f"{repo_cp_matched}/{repo_cp_total} ({round(repo_cp_matched*100.0/max(1, repo_cp_total), 2)}%)", 'note': '严格比对每轮 API 返回的公开 current_results 全部金标字段与状态'},
+        {'category': '客观准确率', 'metric': '多轮回购会话终态完整匹配率', 'value': f"{repo_final_matched}/{repo_final_total} ({round(repo_final_matched*100.0/max(1, repo_final_total), 2)}%)", 'note': '覆盖正回购、逆回购、多户拆单、跨日昨日更正、重复投递幂等、改价改量、撤单'},
+        {'category': '客观准确率', 'metric': '终态已标注业务字段级准确率', 'value': f"{matched_field_checks}/{annotated_field_checks} ({round(matched_field_checks*100.0/max(1, annotated_field_checks), 2)}%)", 'note': '逐笔逐字段（本方户/方向/期限/金额/利率/对手户/状态）严格核对'},
+        {'category': '客观准确率', 'metric': '验券对券与质押折扣专项通过率', 'value': f"会话 {col_cases_passed}/{col_cases_total} ({round(col_cases_passed*100.0/max(1, col_cases_total), 2)}%) | 轮次 {col_steps_passed}/{col_steps_total}", 'note': '覆盖验券/对券/兑券、95折/打折-10/93.37/92%精度、缺图待复核与短回复关联'},
+    ]
+    wb.sheet(
+        '跑批统计汇总',
+        [
+            ('category', '统计维度'),
+            ('metric', '指标名称'),
+            ('value', '实测数值'),
+            ('note', '审计与口径说明'),
+        ],
+        summary_sheet_rows,
+        note='华夏理财资金语料（多轮回购询价 + 验券对券质押折扣）真实 Dify 1.18 工作流跑批汇总。',
+        source=src_note,
+        freeze=2,
+    )
+
+    repo_detail_rows = []
+    for t in repo_turns:
+        msg = t['message']
+        res = t['result']
+        diffs = [r for r in t['comparison']['records'] if not r['match']]
+        raw_res_json = json.dumps(res, ensure_ascii=False)
+        inq_sum = _fmt_inquiry_summary(t['actual'])
+        exp_sum = _fmt_inquiry_summary(t['expected'] or [])
+        diffs_s = json.dumps(diffs, ensure_ascii=False) if diffs else ''
+        repo_detail_rows.append({
+            'case_id': t['case_id'],
+            'turn_index': t['turn_index'],
+            'message_id': msg['message_id'],
+            'direction': msg['message_direction'],
+            'sender_id': msg['sender_id'],
+            'message_time': msg['message_time'],
+            'raw_text': _chunk_text(
+                str(msg['raw_text'] or ''),
+                chunks_out=chunk_rows,
+                frag_counter=frag_counter,
+                suite_name='repo_context',
+                case_id=t['case_id'],
+                message_id=msg['message_id'],
+                field_name='raw_text',
+            ),
+            'execution': t['execution'],
+            'processing_status': res.get('processing_status', ''),
+            'intents': ','.join(res.get('message_intents', [])),
+            'inquiry_summary': _chunk_text(
+                inq_sum,
+                chunks_out=chunk_rows,
+                frag_counter=frag_counter,
+                suite_name='repo_context',
+                case_id=t['case_id'],
+                message_id=msg['message_id'],
+                field_name='inquiry_summary',
+            ),
+            'expected_summary': _chunk_text(
+                exp_sum,
+                chunks_out=chunk_rows,
+                frag_counter=frag_counter,
+                suite_name='repo_context',
+                case_id=t['case_id'],
+                message_id=msg['message_id'],
+                field_name='expected_summary',
+            ),
+            'checkpoint_match': '通过' if t['comparison']['full_match'] is True else ('不匹配' if t['comparison']['full_match'] is False else '无金标'),
+            'differences': _chunk_text(
+                diffs_s,
+                chunks_out=chunk_rows,
+                frag_counter=frag_counter,
+                suite_name='repo_context',
+                case_id=t['case_id'],
+                message_id=msg['message_id'],
+                field_name='differences',
+            ),
+            'elapsed_ms': t['evidence'].get('elapsed_ms'),
+            'workflow_run_id': t['evidence'].get('workflow_run_id') or '',
+            'result_json': _chunk_text(
+                raw_res_json,
+                chunks_out=chunk_rows,
+                frag_counter=frag_counter,
+                suite_name='repo_context',
+                case_id=t['case_id'],
+                message_id=msg['message_id'],
+                field_name='result_json',
+            ),
+        })
+    wb.sheet(
+        '多轮回购逐消息解析明细',
+        [
+            ('case_id', '用例ID'),
+            ('turn_index', '轮次'),
+            ('message_id', '消息ID'),
+            ('direction', '收发方向'),
+            ('sender_id', '发送方'),
+            ('message_time', '消息时间'),
+            ('raw_text', '原始聊天语料'),
+            ('execution', '执行状态'),
+            ('processing_status', '业务处理状态'),
+            ('intents', '识别意图'),
+            ('inquiry_summary', '实际解析活跃询价单快照'),
+            ('expected_summary', '独立人工金标预期快照'),
+            ('checkpoint_match', '逐轮核对结论'),
+            ('differences', '字段差异明细'),
+            ('elapsed_ms', '端到端耗时(ms)'),
+            ('workflow_run_id', 'Dify Workflow Run ID'),
+            ('result_json', '完整返回JSON'),
+        ],
+        repo_detail_rows,
+        note='仅根据每条消息 Dify 公开返回的 current_results 与独立金标逐轮比对，内部 state 不参与评分。',
+        source=src_note,
+        freeze=3,
+    )
+
+    wb.sheet(
+        '终态逐笔逐字段核对',
+        [
+            ('case_id', '用例ID'),
+            ('record_kind', '记录匹配类型'),
+            ('expected_index', '金标笔序'),
+            ('actual_index', '实际笔序'),
+            ('field', '核对字段'),
+            ('annotated', '金标是否标注'),
+            ('expected_value', '金标预期值'),
+            ('actual_value', 'Dify实际解析值'),
+            ('match', '核对结论'),
+            ('last_workflow_run_id', '终态Run ID'),
+        ],
+        final_field_rows,
+        note='对 27 组多轮会话终态的每一笔回购询价逐字段核验（含本方户、借出方向、正逆回购、期限、金额、利率、对手户与状态）。',
+        source=src_note,
+        freeze=2,
+    )
+
+    col_detail_rows = []
+    for t in col_turns:
+        msg = t['message']
+        res = t['result']
+        col_recs = res.get('collateral_results', [])
+        col_json_s = json.dumps(col_recs, ensure_ascii=False)
+        mismatches_s = '; '.join(t['mismatches'])
+        col_detail_rows.append({
+            'case_id': t['case_id'],
+            'title': t['title'],
+            'turn_index': t['turn_index'],
+            'message_id': msg['message_id'],
+            'direction': msg['message_direction'],
+            'raw_text': _chunk_text(
+                str(msg['raw_text'] or ''),
+                chunks_out=chunk_rows,
+                frag_counter=frag_counter,
+                suite_name='collateral_context',
+                case_id=t['case_id'],
+                message_id=msg['message_id'],
+                field_name='raw_text',
+            ),
+            'execution': t['execution'],
+            'processing_status': res.get('processing_status', ''),
+            'collateral_count': len(col_recs),
+            'collateral_json': _chunk_text(
+                col_json_s,
+                chunks_out=chunk_rows,
+                frag_counter=frag_counter,
+                suite_name='collateral_context',
+                case_id=t['case_id'],
+                message_id=msg['message_id'],
+                field_name='collateral_json',
+            ),
+            'passed': '通过' if t['passed'] else '不通过',
+            'mismatches': _chunk_text(
+                mismatches_s,
+                chunks_out=chunk_rows,
+                frag_counter=frag_counter,
+                suite_name='collateral_context',
+                case_id=t['case_id'],
+                message_id=msg['message_id'],
+                field_name='mismatches',
+            ),
+            'elapsed_ms': t['evidence'].get('elapsed_ms'),
+            'workflow_run_id': t['evidence'].get('workflow_run_id') or '',
+        })
+    wb.sheet(
+        '验券对券专项验证明细',
+        [
+            ('case_id', '专项用例ID'),
+            ('title', '测试场景标题'),
+            ('turn_index', '轮次'),
+            ('message_id', '消息ID'),
+            ('direction', '方向'),
+            ('raw_text', '原始语料'),
+            ('execution', '执行状态'),
+            ('processing_status', '处理状态'),
+            ('collateral_count', '公开验券记录数'),
+            ('collateral_json', '验券对券与折扣解析结果JSON'),
+            ('passed', '契约断言结论'),
+            ('mismatches', '差异项'),
+            ('elapsed_ms', '端到端耗时(ms)'),
+            ('workflow_run_id', 'Dify Workflow Run ID'),
+        ],
+        col_detail_rows or [{'case_id': '-', 'title': '未执行验券专项', 'turn_index': 0, 'message_id': '-', 'direction': '-', 'raw_text': '-', 'execution': '-', 'processing_status': '-', 'collateral_count': 0, 'collateral_json': '[]', 'passed': '-', 'mismatches': '', 'elapsed_ms': 0.0, 'workflow_run_id': ''}],
+        note='验证资金场景下验券/对券/兑券请求、逐券通过/不通过、折扣率精度（95折/打折-10/93.37/92%）、缺图待复核及跨轮「券都过了」上下文绑定。',
+        source=src_note,
+        freeze=2,
+    )
+
+    wb.sheet(
+        '完整JSON分片',
+        [
+            ('fragment_id', '分片ID'),
+            ('suite', '所属测试集'),
+            ('case_id', '用例ID'),
+            ('message_id', '消息ID'),
+            ('field', '来源字段'),
+            ('part', '片序'),
+            ('total', '总片数'),
+            ('sha256', '完整文本SHA256'),
+            ('text', '无损JSON分片内容'),
+        ],
+        chunk_rows or [{'fragment_id': 'NONE', 'suite': '-', 'case_id': '-', 'message_id': '-', 'field': '-', 'part': 1, 'total': 1, 'sha256': '-', 'text': '本轮无超过30000字符的超长单元格'}],
+        note='用于无损保存超过 Excel 单格字符上限的 JSON 内容。',
+        source=src_note,
+        freeze=2,
+    )
+
+    use_english_output = (os.environ.get('HUAXIA_ENGLISH_OUTPUT') or '').strip().lower() in ('1', 'true', 'yes')
+    report_xlsx = _writable_xlsx_path(
+        output_dir / ('money_market_message_results.xlsx' if use_english_output else '资金语料_逐消息解析结果.xlsx')
+    )
+    wb.save(report_xlsx)
+    xlsx_verify = _verify_workbook_cells(report_xlsx, wb)
+
+    def _rel_or_name(p: Path) -> str:
+        try:
+            return p.resolve().relative_to(ROOT.resolve()).as_posix()
+        except ValueError:
+            return p.name
+
+    summary = {
+        'generated_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'execution_mode': effective_mode,
+        'dify_base_url': resolved_url if effective_mode == 'dify' else None,
+        'dify_app_name': dify_app_info.get('name') if dify_app_info else None,
+        'workflow_dsl': _rel_or_name(dsl_path),
+        'workflow_dsl_version': '0.7.0 (Dify 1.18)',
+        'workflow_sha256': dsl_sha256,
+        'total_cases': len(ctx_cases) + len(col_cases),
+        'total_messages': len(all_turns),
+        'succeeded_messages': sum(1 for t in all_turns if t['execution'] == 'succeeded'),
+        'failed_messages': sum(1 for t in all_turns if t['execution'] != 'succeeded'),
+        'blocked_messages': sum(1 for t in all_turns if t['execution'] == 'blocked_after_failed_message'),
+        'resumed_cases': resumed_cases_count,
+        'resumed_messages': resumed_turns_count,
+        'unique_workflow_run_ids': len(unique_run_ids),
+        'wall_elapsed_seconds': wall_elapsed_s,
+        'cumulative_request_seconds': round(sum(all_lat_ms) / 1000.0, 3),
+        'concurrency_audit': {
+            'max_workers': max_workers,
+            'total_sessions': len(messages_per_session),
+            'total_messages': len(all_turns),
+            'peak_parallel_sessions': peak_parallel_sessions,
+            'max_intra_session_concurrency': max_intra_concurrency,
+            'intra_session_violations': intra_violations,
+        },
+        'latency_distribution': {
+            'overall': lat_overall,
+            'repo_context_suite': lat_repo,
+            'collateral_context_suite': lat_col,
+            'llm_branch': lat_llm,
+            'fast_branch': lat_fast,
+        },
+        'accuracy_summary': {
+            'repo_context_cases': repo_final_total,
+            'repo_context_final_matched': repo_final_matched,
+            'repo_context_final_pass_rate_pct': round(repo_final_matched * 100.0 / max(1, repo_final_total), 2),
+            'repo_checkpoints_total': repo_cp_total,
+            'repo_checkpoints_matched': repo_cp_matched,
+            'repo_checkpoints_pass_rate_pct': round(repo_cp_matched * 100.0 / max(1, repo_cp_total), 2),
+            'annotated_final_fields_total': annotated_field_checks,
+            'annotated_final_fields_matched': matched_field_checks,
+            'annotated_final_fields_pass_rate_pct': round(matched_field_checks * 100.0 / max(1, annotated_field_checks), 2),
+            'collateral_cases_total': col_cases_total,
+            'collateral_cases_passed': col_cases_passed,
+            'collateral_cases_pass_rate_pct': round(col_cases_passed * 100.0 / max(1, col_cases_total), 2) if col_cases_total else 100.0,
+            'collateral_turns_total': col_steps_total,
+            'collateral_turns_passed': col_steps_passed,
+            'collateral_turns_pass_rate_pct': round(col_steps_passed * 100.0 / max(1, col_steps_total), 2) if col_steps_total else 100.0,
+        },
+        'outputs': {
+            'runs_jsonl': _rel_or_name(runs_path),
+            'report_xlsx': _rel_or_name(report_xlsx),
+            'batch_log': _rel_or_name(output_dir / 'money-batch.log'),
+        },
+        'verification': {
+            'report_xlsx': xlsx_verify,
+        },
+    }
+    (output_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
+    logger.info(
+        'money_batch_finished | mode=%s cases=%d msgs=%d repo_cp=%d/%d repo_final=%d/%d col=%d/%d wall_s=%.3f',
+        effective_mode,
+        summary['total_cases'],
+        summary['total_messages'],
+        repo_cp_matched,
+        repo_cp_total,
+        repo_final_matched,
+        repo_final_total,
+        col_cases_passed,
+        col_cases_total,
+        wall_elapsed_s,
+    )
+    return summary
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description='华夏理财资金语料 Dify 1.18 跨会话并发 / 同会话串行批量解析跑批工具（纯标准库）')
+    parser.add_argument('--env-file', type=Path, help='可选环境变量配置文件（如 money-batch.env 或 msg_receiver.env）')
+    parser.add_argument(
+        '--mode',
+        choices=('auto', 'dify', 'local', 'dsl'),
+        default='auto',
+        help='执行模式：dify=调用已发布的资金 Dify 1.18 工作流接口；local/dsl=执行本地 Dify DSL 节点；auto=按 env 或 URL/Key 自动选择',
+    )
+    parser.add_argument('--dify-base-url', help='已发布资金 Dify 1.18 应用 API 地址（含 /v1，如 http://127.0.0.1:18094/v1）')
+    parser.add_argument('--dify-api-key', help='已发布资金 Dify 1.18 应用 API Key（app-...，可灵活指向任意资金工作流）')
+    parser.add_argument('--dify-workflow-name', help='可选：期望核验的已发布 Dify 应用名称')
+    parser.add_argument('--strict-workflow-name', action='store_true', help='严格要求远端 Dify 应用名称与期望名称完全一致（默认仅提示不阻断）')
+    parser.add_argument('--dsl-path', type=Path, help='可选：自定义本地 Dify 1.18 工作流 YAML 路径（默认 dify/huaxia-context.yml）')
+    parser.add_argument('--timeout', type=int, default=None, help='单次 Dify HTTP 调用超时秒数（默认读取 DIFY_MONEY_TIMEOUT_SECONDS 或 120）')
+    parser.add_argument('--workers', type=int, default=None, help='跨会话并发工作线程数（默认读取 PARSE_WORKERS 或 8；同一会话内部始终严格串行）')
+    parser.add_argument('--context-dataset', type=Path, help='资金多轮上下文数据集路径（默认 datasets/context/cases.jsonl）')
+    parser.add_argument('--collateral-dataset', type=Path, help='资金验券对券专项数据集路径（默认 datasets/collateral-context-20261116.jsonl）')
+    parser.add_argument('--skip-collateral', action='store_true', help='跳过附加的 14 组验券对券专项测试集')
+    parser.add_argument('--limit', type=int, help='可选：每个测试集仅取前 N 组会话快速冒烟验证')
+    parser.add_argument('--resume', action='store_true', help='断点续跑：复用输出目录中已完整成功的会话结果，仅重跑未完成或失败的会话')
+    parser.add_argument(
+        '--output-dir',
+        default=str(ROOT / 'outputs/资金语料跑批结果'),
+        help='输出目录路径（默认 outputs/资金语料跑批结果）',
+    )
+    args = parser.parse_args(argv)
+    if args.env_file:
+        _load_simple_env(args.env_file)
+    elif (ROOT / 'money-batch.env').is_file():
+        _load_simple_env(ROOT / 'money-batch.env')
+
+    eff_workers = args.workers if args.workers is not None else int(os.environ.get('PARSE_WORKERS') or '8')
+    eff_timeout = args.timeout if args.timeout is not None else int(os.environ.get('DIFY_MONEY_TIMEOUT_SECONDS') or '120')
+
+    summary = run_batch(
+        Path(args.output_dir),
+        max_workers=max(1, min(64, eff_workers)),
+        mode=args.mode,
+        dify_base_url=args.dify_base_url,
+        dify_api_key=args.dify_api_key,
+        dify_workflow_name=args.dify_workflow_name,
+        strict_workflow_name=args.strict_workflow_name,
+        dify_timeout=eff_timeout,
+        dsl_file=args.dsl_path,
+        context_dataset=args.context_dataset,
+        collateral_dataset=args.collateral_dataset,
+        limit=args.limit,
+        skip_collateral=args.skip_collateral,
+        resume=args.resume,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

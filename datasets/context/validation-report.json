@@ -1,0 +1,287 @@
+{
+  "schema_version": "context-dataset-1.0",
+  "original_cases_total": 46,
+  "original_messages_total": 848,
+  "original_cases_annotated": 9,
+  "original_cases_pending_business_review": 37,
+  "synthetic_cases": 18,
+  "scored_cases": 27,
+  "scored_messages": 222,
+  "checkpoints": 222,
+  "scenario_tags": {
+    "account_correction": 1,
+    "ack_no_reopen": 1,
+    "ack_not_completeness": 1,
+    "ambiguous_target": 1,
+    "amount_correction": 1,
+    "amount_decrease": 5,
+    "amount_increase": 3,
+    "bare_account": 3,
+    "bare_number": 1,
+    "borrow_requires_counterparty": 3,
+    "cancellation": 3,
+    "collateral_ack": 1,
+    "collateral_no_price_change": 4,
+    "complete_terms": 2,
+    "conflicting_terms": 1,
+    "context_accumulation": 5,
+    "cross_day": 2,
+    "duplicate_delivery": 1,
+    "explicit_delta": 2,
+    "explicit_historical_correction": 1,
+    "explicit_multiple_accounts": 2,
+    "full_27_messages": 1,
+    "idempotence": 1,
+    "interleaved": 1,
+    "lend_optional_counterparty": 2,
+    "matched_quote": 3,
+    "missing_image": 1,
+    "multiple_inquiries": 6,
+    "needs_clarification": 3,
+    "new_inquiry": 1,
+    "no_automatic_allocation": 3,
+    "no_extra_ok": 12,
+    "no_fabrication": 2,
+    "no_stale_price": 2,
+    "original": 9,
+    "percent_display": 2,
+    "price_change": 9,
+    "repeated_text_distinct_ids": 1,
+    "synthetic_holdout": 18,
+    "tenor_correction": 2,
+    "third_party_isolation": 1,
+    "unbound_fragments": 1,
+    "unrelated_broadcast": 1
+  },
+  "builder_validation": "passed",
+  "product_model_run": "not_executed",
+  "accuracy": null,
+  "old_single_message_491_result_reused": false,
+  "independent_business_acceptance": "not_executed",
+  "confirmation_scope": "parsed_terms_not_executed_trade",
+  "pending_cases": [
+    {
+      "case_id": "original_positive_case2",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_positive_case4",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_positive_case5",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_positive_case7",
+      "reason": [
+        "撤回标记、追加取消与原B机构笔需逐笔业务核对；不把被撤回文本当有效完整单。"
+      ]
+    },
+    {
+      "case_id": "original_positive_case8",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_positive_case9",
+      "reason": [
+        "隔夜询价的本方具体账户与K205裸户名关联尚待确认；不因表名或发送者机构补本方户。"
+      ]
+    },
+    {
+      "case_id": "original_positive_case10",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_positive_case11",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_positive_case12",
+      "reason": [
+        "借入询价、出资行情及两户出资交错；需逐笔核对，不强合一、不自动分户。"
+      ]
+    },
+    {
+      "case_id": "original_positive_case13",
+      "reason": [
+        "K289为图片占位，原图不可用；K293文本完整单可供后续逐字段标注，本期未声明整例完成。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case2",
+      "reason": [
+        "K36的3700w与K39的1.07亿存在数量/分笔关联疑问，待业务确认，不直接套用L27。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case3",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case4",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case5",
+      "reason": [
+        "K92说原先两笔里面一笔，当前摘录未完整给出两笔关联；加300w及1.14e已保留，待业务确认。",
+        "K99只有图片占位，无原图，不猜图中户名或金额。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case6",
+      "reason": [
+        "隔夜、7D交错，隔夜明示两对手户；需逐笔标注，不自动分配至本方账户。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case8",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case9",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case11",
+      "reason": [
+        "最终明示4.5亿与2.5亿两笔；后续标注必须替换总量草稿，不能累计成14亿。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case12",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case13",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case15",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case16",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case17",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case19",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case20",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case21",
+      "reason": [
+        "明示四笔对手户与全称映射，需分别保留并核对别名；不能只出一条4亿结果。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case22",
+      "reason": [
+        "K451的1.585与K453显示1.58%的更正关系需业务确认；本期不擅自裁决。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case23",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case24",
+      "reason": [
+        "3+3+0.8亿后又提出拆笔，最终拆法不明；保留原文，不自行分配。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case25",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case27",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case28",
+      "reason": [
+        "文本折扣更正与K599图片占位需区分；无原图，不能假造图中值。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case29",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case30",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case31",
+      "reason": [
+        "K682完整原文明确9200万与10300万两笔，合计19500万；待逐笔独立标注，不误认单笔减至9200。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case32",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    },
+    {
+      "case_id": "original_reverse_case33",
+      "reason": [
+        "已保留完整原始序列；尚未独立逐字段标注，不进入评分分母。"
+      ]
+    }
+  ]
+}

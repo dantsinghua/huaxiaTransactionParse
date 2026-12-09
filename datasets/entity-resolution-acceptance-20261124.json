@@ -1,0 +1,41 @@
+{
+  "description": "独立实体匹配验收；全部机构、产品、人名和债券均为虚构，不引用或修改旧gold。",
+  "snapshot_version": "fictional-acceptance-20261124-v1",
+  "records": [
+    {"entity_id":"i-a","entity_type":"institution","name":"银汀理财有限责任公司","aliases":["银汀理财"],"reviewed":true,"version":1,"metadata":{"institution_id":"i-a","active":true}},
+    {"entity_id":"i-b","entity_type":"institution","name":"银汀资产管理有限责任公司","aliases":["银汀资管"],"reviewed":true,"version":1,"metadata":{"institution_id":"i-b","active":true}},
+    {"entity_id":"a-3","entity_type":"account","name":"银汀稳享3号A类理财产品","aliases":["银汀稳享三号A","银汀稳享"],"reviewed":true,"version":1,"metadata":{"institution_id":"i-a","active":true}},
+    {"entity_id":"a-13","entity_type":"account","name":"银汀稳享13号A类理财产品","aliases":["银汀稳享"],"reviewed":true,"version":1,"metadata":{"institution_id":"i-a","active":true}},
+    {"entity_id":"a-03","entity_type":"account","name":"银汀稳享03号A类理财产品","aliases":[],"reviewed":true,"version":1,"metadata":{"institution_id":"i-a","active":true}},
+    {"entity_id":"a-b","entity_type":"account","name":"银汀稳享3号B类理财产品","aliases":[],"reviewed":true,"version":1,"metadata":{"institution_id":"i-a","active":true}},
+    {"entity_id":"a-unknown","entity_type":"account","name":"银汀安心8号理财产品","aliases":[],"reviewed":true,"version":1,"metadata":{"active":true}},
+    {"entity_id":"t-a","entity_type":"trader","name":"林小舟","aliases":["小舟"],"reviewed":true,"version":1,"metadata":{"institution_id":"i-a","active":true}},
+    {"entity_id":"t-b","entity_type":"trader","name":"林小舟","aliases":["小舟"],"reviewed":true,"version":1,"metadata":{"institution_id":"i-b","active":true}},
+    {"entity_id":"b-26","entity_type":"bond","name":"2026银汀债01","aliases":["260001"],"reviewed":true,"version":1,"metadata":{"institution_id":"i-a","active":true}},
+    {"entity_id":"b-25","entity_type":"bond","name":"2025银汀债01","aliases":["250001"],"reviewed":true,"version":1,"metadata":{"institution_id":"i-a","active":true}},
+    {"entity_id":"p-a","entity_type":"product","name":"银汀稳享3号A类理财产品","aliases":["银汀产品三号A"],"reviewed":true,"version":1,"metadata":{"institution_id":"i-a","active":true}},
+    {"entity_id":"p-b","entity_type":"product","name":"银汀稳享3号A类理财产品","aliases":["银汀产品三号A"],"reviewed":true,"version":1,"metadata":{"institution_id":"i-b","active":true}}
+  ],
+  "cases": [
+    {"case_id":"exact-full","raw_name":"银汀稳享3号A类理财产品","entity_type":"account","record_ids":["a-3","a-13","a-03","a-b"],"statuses":["matched"],"entity_id":"a-3"},
+    {"case_id":"exact-alias","raw_name":"银汀稳享三号A","entity_type":"account","record_ids":["a-3","a-13"],"statuses":["matched"],"entity_id":"a-3"},
+    {"case_id":"nfkc","raw_name":"银汀稳享３号Ａ类理财产品","entity_type":"account","record_ids":["a-3","a-13","a-03","a-b"],"statuses":["matched"],"entity_id":"a-3"},
+    {"case_id":"fuzzy-typo","raw_name":"银汀稳享3号A类理财产吕","entity_type":"account","record_ids":["a-3"],"statuses":["review_required"],"candidate_ids":["a-3"]},
+    {"case_id":"duplicate-full","raw_name":"林小舟","entity_type":"trader","record_ids":["t-a","t-b"],"statuses":["ambiguous"],"candidate_ids":["t-a","t-b"]},
+    {"case_id":"duplicate-alias","raw_name":"银汀稳享","entity_type":"account","record_ids":["a-3","a-13"],"statuses":["ambiguous"],"candidate_ids":["a-3","a-13"]},
+    {"case_id":"unrelated","raw_name":"火星探险纪念票","entity_type":"account","record_ids":["a-3"],"statuses":["unmatched"],"candidate_ids":[]},
+    {"case_id":"context-resolves","raw_name":"林小舟","entity_type":"trader","record_ids":["t-a","t-b"],"context":{"institution_id":"i-b"},"statuses":["matched"],"entity_id":"t-b"},
+    {"case_id":"context-excludes","raw_name":"银汀稳享3号A类理财产品","entity_type":"account","record_ids":["a-3"],"context":{"institution_id":"i-b"},"statuses":["unmatched"],"candidate_ids":[]},
+    {"case_id":"context-missing-metadata","raw_name":"银汀安心8号理财产品","entity_type":"account","record_ids":["a-unknown"],"context":{"institution_id":"i-a"},"statuses":["unmatched"],"candidate_ids":[]},
+    {"case_id":"product-number","raw_name":"银汀稳享3号A类理财产品","entity_type":"account","record_ids":["a-13"],"statuses":["review_required","unmatched"]},
+    {"case_id":"leading-zero","raw_name":"银汀稳享03号A类理财产品","entity_type":"account","record_ids":["a-3"],"statuses":["review_required","unmatched"]},
+    {"case_id":"product-class","raw_name":"银汀稳享3号C类理财产品","entity_type":"account","record_ids":["a-3","a-b"],"statuses":["review_required","ambiguous","unmatched"]},
+    {"case_id":"bond-year","raw_name":"2026银汀债01","entity_type":"bond","record_ids":["b-25"],"statuses":["review_required","unmatched"]},
+    {"case_id":"bond-code","raw_name":"260002","entity_type":"bond","record_ids":["b-26"],"statuses":["review_required","unmatched"]},
+    {"case_id":"legal-person","raw_name":"银汀理财股份有限公司","entity_type":"institution","record_ids":["i-a","i-b"],"statuses":["review_required","ambiguous","unmatched"]},
+    {"case_id":"product-full-no-context","raw_name":"银汀稳享3号A类理财产品","entity_type":"product","record_ids":["p-a","a-3"],"statuses":["matched"],"entity_id":"p-a"},
+    {"case_id":"product-alias-no-context","raw_name":"银汀产品三号A","entity_type":"product","record_ids":["p-a"],"statuses":["matched"],"entity_id":"p-a"},
+    {"case_id":"product-abbreviation-review","raw_name":"银汀稳享","entity_type":"product","record_ids":["p-a"],"statuses":["review_required"],"candidate_ids":["p-a"]},
+    {"case_id":"product-scope-collision","raw_name":"银汀产品三号A","entity_type":"product","record_ids":["p-a","p-b"],"statuses":["ambiguous"],"candidate_ids":["p-a","p-b"]}
+  ]
+}

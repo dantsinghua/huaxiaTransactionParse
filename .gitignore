@@ -1,0 +1,33 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local run artifacts, evaluation outputs & offline delivery bundles
+artifacts/
+outputs/
+deliveries/
+1207离线包/
+1207离线包.zip
+*.tmp
+*.log
+
+# Local secrets & environment files
+.env
+*.env
+!*.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,751 @@
+"""Run the intranet QiDian -> MySQL -> published Dify workflow consumer."""
+import argparse
+import http.client
+import json
+import os
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from huaxia.context_client import DifyContextClient, DifyRunError
+from huaxia.entity_resolution import prepare_master
+from runtime import feed
+from runtime.es_search import EsLookupError, load_es
+from runtime.feed import ContractError, endpoint, fetch_json, integer, make_opener, required
+from runtime.obs_log import log_debug, log_error, log_info, log_warn, redact_url, setup_logging, short_id
+from runtime.redis_client import RedisError, load_redis
+
+
+class BankClient(DifyContextClient):
+    """Reuse the production workflow payload, original-image upload and output decoder."""
+
+    def __init__(self, opener=None):
+        self.base_url = endpoint('DIFY_BASE_URL').rstrip('/')
+        if urllib.parse.urlsplit(self.base_url).query:
+            raise ContractError('DIFY_BASE_URL_INVALID')
+        self.key = feed.api_token('DIFY_API_KEY')
+        self.name = required('DIFY_WORKFLOW_NAME')
+        self.timeout = integer('HTTP_TIMEOUT_SECONDS', 60, 1, 600)
+        self.info_cache_ttl = integer('DIFY_INFO_CACHE_SECONDS', 60, 0, 3600)
+        self._info_verified_at = None
+        self.opener = opener if opener is not None else make_opener()
+
+    def _request(self, route, data, content_type='application/json'):
+        request = urllib.request.Request(self.base_url + route, data=data,
+                                         headers={'Authorization': 'Bearer ' + self.key,
+                                                  'Content-Type': content_type})
+        return fetch_json(self.opener, request, self.timeout)
+
+    def check_name(self, force=False):
+        ttl = integer('DIFY_INFO_CACHE_SECONDS', 60, 0, 3600)
+        now = time.monotonic()
+        if not force and ttl > 0 and self._info_verified_at is not None and (now - self._info_verified_at) < ttl:
+            return
+        started = now
+        info = self._request('/info', None)
+        actual = info.get('name')
+        if actual != self.name:
+            self._info_verified_at = None
+            log_error(
+                "DIFY",
+                "dify_workflow_name_mismatch",
+                base_url=redact_url(self.base_url),
+                expected=self.name,
+                actual=actual,
+                elapsed_ms=(time.monotonic() - started) * 1000,
+            )
+            raise ContractError('DIFY_WORKFLOW_NAME_MISMATCH')
+        self._info_verified_at = time.monotonic()
+        log_debug(
+            "DIFY",
+            "dify_workflow_verified",
+            base_url=redact_url(self.base_url),
+            workflow=self.name,
+            elapsed_ms=(self._info_verified_at - started) * 1000,
+        )
+
+    def parse(self, message, state, history, original_images=(), master_data=None):
+        started = time.monotonic()
+        session = f"{message.get('source_account_id', '?')}->{message.get('conversation_id', '?')}"
+        img_bytes = sum(len(item.get('bytes', b'')) for item in (original_images or ()) if isinstance(item, dict))
+        log_info(
+            "DIFY",
+            "dify_workflow_call_start",
+            message_id=message.get('message_id'),
+            session=session,
+            state_version=state.get('version') if isinstance(state, dict) else None,
+            history_count=len(history or ()),
+            images=len(original_images or ()),
+            image_bytes=img_bytes if img_bytes else None,
+            has_master=master_data is not None,
+        )
+        result, proof = super().parse(message, state, history, original_images, master_data=master_data)
+        log_info(
+            "DIFY",
+            "dify_workflow_call_ok",
+            message_id=message.get('message_id'),
+            session=session,
+            workflow_run_id=proof.get('workflow_run_id'),
+            processing_status=result.get('processing_status') if isinstance(result, dict) else None,
+            changes=len(result.get('changes', [])) if isinstance(result, dict) else None,
+            next_version=result.get('state', {}).get('version') if isinstance(result, dict) and isinstance(result.get('state'), dict) else None,
+            dify_elapsed_s=proof.get('elapsed_seconds'),
+            wall_ms=(time.monotonic() - started) * 1000,
+        )
+        return result, proof
+
+
+def load_master():
+    path = os.environ.get('MASTER_DATA_FILE')
+    if not path:
+        return None
+    with Path(path).open(encoding='utf-8-sig') as stream:
+        snapshot = json.load(stream)
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get('records'), list):
+        raise ContractError('MASTER_DATA_INVALID')
+    prepare_master(snapshot)
+    # The R6 Start node accepts at most 1,000,000 characters in this field.
+    if len(json.dumps(snapshot, ensure_ascii=False)) > 1_000_000:
+        raise ContractError('MASTER_DATA_TOO_LARGE')
+    return snapshot
+
+
+def project(message):
+    return {k: v for k, v in message.items() if k not in ('original_images', 'source_evidence')}
+
+
+def original_images(message):
+    images = message.get('original_images', [])
+    if not isinstance(images, list):
+        raise ContractError('IMAGE_LIST_INVALID')
+    if len(images) > 16:
+        raise ContractError('IMAGE_COUNT_LIMIT')
+    originals = []
+    for image in images:
+        if not isinstance(image, dict) or image.get('status') != 'available':
+            # R6 handles partial attachment sets as missing evidence. Never infer from a subset.
+            return []
+        originals.append(feed.decode_image(image))
+    return originals
+
+
+RESULT_ERRORS = {
+    'RESPONSE_MESSAGE_MISMATCH', 'RESPONSE_SCOPE_MISMATCH', 'RESPONSE_DATE_MISMATCH',
+    'SECURITY_BLOCK_STATE_CHANGED', 'STATE_VERSION_INVALID', 'ELAPSED_SECONDS_INVALID',
+}
+
+
+def error_detail(error):
+    if isinstance(error, (ContractError, EsLookupError, RedisError)):
+        return str(error)
+    if isinstance(error, urllib.error.HTTPError):
+        return 'HTTP_' + str(error.code)
+    if type(error) is ValueError and str(error) in RESULT_ERRORS | {
+            'MESSAGE_ID_CONTENT_CONFLICT', 'MYSQL_PORT_INVALID',
+            'MYSQL_HOST_REQUIRED', 'MYSQL_DATABASE_REQUIRED', 'MYSQL_USER_REQUIRED',
+            'MYSQL_PASSWORD_REQUIRED', 'MYSQL_TLS_CONFIGURATION_INVALID', 'MYSQL_TLS_FILE_UNAVAILABLE'}:
+        return str(error)
+    # Other exception messages can include response bodies, database values or credentials.
+    return type(error).__name__
+
+
+def emit(event, **safe):
+    print(json.dumps({'event': event, **safe}, ensure_ascii=True), flush=True)
+
+
+class _WakeSignal:
+    """Broadcast wakeup with generation tracking so multi-worker pools never miss an arrival."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._gen = 0
+
+    def snapshot(self):
+        with self._cond:
+            return self._gen
+
+    def notify_all(self):
+        with self._cond:
+            self._gen += 1
+            self._cond.notify_all()
+
+    def wait(self, seen_gen, timeout, stopping):
+        if stopping.is_set():
+            return
+        with self._cond:
+            if self._gen == seen_gen and not stopping.is_set():
+                self._cond.wait(timeout=timeout)
+
+
+class ScopeCoordinator:
+    """Ensure different sessions (scope_key = a1-b1 / a1-b2 / a1-b3) run in parallel while each session runs strictly serially."""
+
+    def __init__(self, redis_client=None):
+        self._parse_lock = threading.Lock()
+        self._deliver_lock = threading.Lock()
+        self._active_parse = {}
+        self._active_deliver = {}
+        self.redis = redis_client
+        self.parse_wakeup = _WakeSignal()
+        self.deliver_wakeup = _WakeSignal()
+
+    def active_counts(self):
+        with self._parse_lock:
+            p = len(self._active_parse)
+        with self._deliver_lock:
+            d = len(self._active_deliver)
+        return p, d
+
+    def claim_parse(self, store, lease_seconds):
+        with self._parse_lock:
+            try:
+                claim = store.claim(lease_seconds=lease_seconds, exclude_scopes=tuple(self._active_parse))
+            except TypeError:
+                claim = store.claim(lease_seconds=lease_seconds)
+            if not claim:
+                return None
+            scope = claim.get('scope_key')
+            token = claim.get('lease_id') or 'local'
+            if scope:
+                if scope in self._active_parse:
+                    store.release(claim)
+                    return None
+                if self.redis is not None and not self.redis.acquire_session_lock('parse', scope, token, lease_seconds):
+                    store.release(claim)
+                    return None
+                self._active_parse[scope] = token
+            return claim
+
+    def finish_parse(self, scope_key):
+        if not scope_key:
+            return
+        with self._parse_lock:
+            token = self._active_parse.pop(scope_key, None)
+        if token is not None and self.redis is not None:
+            self.redis.release_session_lock('parse', scope_key, token)
+
+    def claim_deliver(self, outbox_mod, store, lease_seconds):
+        with self._deliver_lock:
+            try:
+                row = outbox_mod.claim_delivery(store, lease_seconds, exclude_scopes=tuple(self._active_deliver))
+            except TypeError:
+                row = outbox_mod.claim_delivery(store, lease_seconds)
+            if not row:
+                return None
+            scope = row.get('scope_key')
+            token = row.get('lease_id') or 'local'
+            if scope:
+                if scope in self._active_deliver:
+                    release_fn = getattr(outbox_mod, 'release_delivery', None)
+                    if callable(release_fn):
+                        release_fn(store, row)
+                    return None
+                if self.redis is not None and not self.redis.acquire_session_lock('deliver', scope, token, lease_seconds):
+                    release_fn = getattr(outbox_mod, 'release_delivery', None)
+                    if callable(release_fn):
+                        release_fn(store, row)
+                    return None
+                self._active_deliver[scope] = token
+            return row
+
+    def finish_deliver(self, scope_key):
+        if not scope_key:
+            return
+        with self._deliver_lock:
+            token = self._active_deliver.pop(scope_key, None)
+        if token is not None and self.redis is not None:
+            self.redis.release_session_lock('deliver', scope_key, token)
+
+    def wake_all(self):
+        self.parse_wakeup.notify_all()
+        self.deliver_wakeup.notify_all()
+
+
+def _release_claim(store, claim, backoff_seconds=0):
+    try:
+        store.release(claim, backoff_seconds=backoff_seconds)
+    except TypeError:
+        store.release(claim)
+
+
+def drain(store, client, master_data, limit, stopping, coordinator=None):
+    handled = 0
+    failed = 0
+    max_attempts = integer('PARSE_MAX_ATTEMPTS', 8, 1, 100)
+    retry_base = integer('PARSE_RETRY_BASE_SECONDS', 2, 0, 300)
+
+    def _handle_transient(claim_obj, session_label, msg_obj, started_ts, reason_code, warn_event, **warn_fields):
+        nonlocal failed
+        attempt_no = int(claim_obj.get('attempts') or 1)
+        elapsed_ms = (time.monotonic() - started_ts) * 1000
+        if attempt_no >= max_attempts:
+            log_error(
+                "PARSE",
+                "message_parse_retries_exhausted",
+                session=session_label,
+                message_id=msg_obj.get('message_id'),
+                attempt=attempt_no,
+                max_attempts=max_attempts,
+                reason=reason_code,
+                elapsed_ms=elapsed_ms,
+                **warn_fields,
+            )
+            store.fail(claim_obj, reason_code, retry=False)
+            failed += 1
+            return False
+        backoff_s = min(300, retry_base * (2 ** max(0, attempt_no - 1))) if retry_base > 0 else 0
+        log_warn(
+            "PARSE",
+            warn_event,
+            session=session_label,
+            message_id=msg_obj.get('message_id'),
+            attempt=attempt_no,
+            backoff_s=backoff_s,
+            elapsed_ms=elapsed_ms,
+            **warn_fields,
+        )
+        _release_claim(store, claim_obj, backoff_seconds=backoff_s)
+        return True
+
+    for _ in range(limit):
+        if stopping.is_set():
+            break
+        # Allow up to 16 original uploads and the three workflow attempts used by the client.
+        lease_seconds = 20 * client.timeout + 60
+        claim = (coordinator.claim_parse(store, lease_seconds)
+                 if coordinator is not None else store.claim(lease_seconds=lease_seconds))
+        if not claim:
+            break
+        scope = claim.get('scope_key')
+        message = claim['message']
+        session = f"{message.get('source_account_id', '?')}->{message.get('conversation_id', '?')}"
+        msg_started = time.monotonic()
+        active_p, _ = coordinator.active_counts() if coordinator is not None else (1, 0)
+        log_info(
+            "PARSE",
+            "message_parse_start",
+            scope=short_id(scope),
+            session=session,
+            message_id=message.get('message_id'),
+            attempt=claim.get('attempts'),
+            state_version=claim.get('version'),
+            history_count=len(claim.get('history') or ()),
+            active_parallel_sessions=active_p,
+        )
+        try:
+            try:
+                result, proof = client.parse(project(message), claim['state'], [project(x) for x in claim['history']],
+                                             original_images(message), master_data=master_data)
+                if not isinstance(result.get('state'), dict) or result.get('processing_status') not in (
+                        'ok', 'duplicate', 'needs_clarification', 'security_blocked'):
+                    raise ContractError('DIFY_RESULT_SHAPE_INVALID')
+                if not isinstance(result.get('changes', []), list):
+                    raise ContractError('DIFY_RESULT_SHAPE_INVALID')
+                run_id = proof.get('workflow_run_id')
+                if not isinstance(run_id, str) or not run_id.strip():
+                    raise ContractError('DIFY_RUN_ID_MISSING')
+            except urllib.error.HTTPError as error:
+                if error.code not in (400, 413, 415, 422):
+                    if _handle_transient(
+                        claim, session, message, msg_started,
+                        'HTTP_' + str(error.code),
+                        "message_parse_transient_http",
+                        http_status=error.code,
+                    ):
+                        raise
+                else:
+                    log_error("PARSE", "message_parse_permanent_http", session=session,
+                              message_id=message.get('message_id'), http_status=error.code,
+                              elapsed_ms=(time.monotonic() - msg_started) * 1000)
+                    store.fail(claim, 'HTTP_' + str(error.code), retry=False)
+                    failed += 1
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+                if _handle_transient(
+                    claim, session, message, msg_started,
+                    error_detail(error),
+                    "message_parse_network_retry",
+                    error_type=type(error).__name__,
+                ):
+                    raise
+            except DifyRunError as error:
+                if any(attempt.get('transient') for attempt in getattr(error, 'attempts', [])):
+                    if _handle_transient(
+                        claim, session, message, msg_started,
+                        'DIFY_WORKFLOW_FAILED',
+                        "message_parse_dify_transient",
+                        attempts=len(getattr(error, 'attempts', [])),
+                    ):
+                        raise
+                else:
+                    log_error("PARSE", "message_parse_dify_failed", session=session,
+                              message_id=message.get('message_id'), attempts=len(getattr(error, 'attempts', [])),
+                              elapsed_ms=(time.monotonic() - msg_started) * 1000)
+                    store.fail(claim, 'DIFY_WORKFLOW_FAILED', retry=False)
+                    failed += 1
+            except (ValueError, TypeError, KeyError, AttributeError) as error:
+                reason = error_detail(error)
+                log_error("PARSE", "message_parse_contract_failed", session=session,
+                          message_id=message.get('message_id'), reason=reason,
+                          elapsed_ms=(time.monotonic() - msg_started) * 1000)
+                store.fail(claim, reason, retry=False)
+                failed += 1
+            else:
+                try:
+                    store.commit_result(claim, result, proof['elapsed_seconds'], run_id)
+                except ValueError as error:
+                    if str(error) == 'STALE_RESPONSE_NOT_COMMITTED':
+                        # Attachment/quality evidence updated mid-flight; re-claim cleanly on next pass.
+                        log_info("PARSE", "message_parse_stale_requeued", session=session,
+                                 message_id=message.get('message_id'),
+                                 elapsed_ms=(time.monotonic() - msg_started) * 1000)
+                        if coordinator is not None:
+                            coordinator.parse_wakeup.notify_all()
+                        continue
+                    if str(error) not in RESULT_ERRORS:
+                        raise
+                    store.fail(claim, error_detail(error), retry=False)
+                    failed += 1
+                except (KeyError, TypeError, AttributeError):
+                    # A malformed nested revision was rolled back by the store.
+                    store.fail(claim, 'DIFY_RESULT_SHAPE_INVALID', retry=False)
+                    failed += 1
+                else:
+                    log_info(
+                        "PARSE",
+                        "message_parse_completed",
+                        scope=short_id(scope),
+                        session=session,
+                        message_id=message.get('message_id'),
+                        run_id=run_id,
+                        status=result.get('processing_status'),
+                        changes=len(result.get('changes', [])),
+                        next_version=result.get('state', {}).get('version'),
+                        elapsed_ms=(time.monotonic() - msg_started) * 1000,
+                    )
+                    if coordinator is not None:
+                        coordinator.deliver_wakeup.notify_all()
+            handled += 1
+        finally:
+            if coordinator is not None:
+                coordinator.finish_parse(scope)
+    return handled, failed
+
+
+class Downstream:
+    def __init__(self, opener):
+        self.opener = opener
+        self.url = endpoint('DOWNSTREAM_URL')
+        self.token = feed.api_token('DOWNSTREAM_API_KEY')
+        self.timeout = integer('HTTP_TIMEOUT_SECONDS', 60, 1, 600)
+
+    def send(self, row):
+        delivery_id = row['delivery_id']
+        request = urllib.request.Request(self.url, data=row['payload_json'].encode('utf-8'), headers={
+            'Authorization': 'Bearer ' + self.token,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': delivery_id,
+        })
+        response = fetch_json(self.opener, request, self.timeout)
+        if response.get('accepted') is not True or response.get('delivery_id') != delivery_id:
+            raise ContractError('DOWNSTREAM_ACK_MISMATCH')
+
+
+def deliver(store, destination, limit, stopping, coordinator=None):
+    from runtime import outbox
+    sent = failed = 0
+    for _ in range(limit):
+        if stopping.is_set():
+            break
+        lease_seconds = destination.timeout + 60
+        row = (coordinator.claim_deliver(outbox, store, lease_seconds)
+               if coordinator is not None else outbox.claim_delivery(store, lease_seconds))
+        if row is None:
+            break
+        scope = row.get('scope_key')
+        dlv_started = time.monotonic()
+        msg_id = None
+        try:
+            msg_id = json.loads(row.get('payload_json', '{}')).get('message_id')
+        except Exception:
+            pass
+        try:
+            try:
+                destination.send(row)
+            except Exception as error:
+                reason = error_detail(error)
+                log_warn(
+                    "DELIVER",
+                    "downstream_delivery_failed",
+                    delivery_id=short_id(row.get('delivery_id'), 16),
+                    message_id=msg_id,
+                    scope=short_id(scope),
+                    attempt=row.get('attempts'),
+                    downstream=redact_url(getattr(destination, 'url', '')),
+                    reason=reason,
+                    elapsed_ms=(time.monotonic() - dlv_started) * 1000,
+                )
+                outbox.finish_delivery(store, row, reason)
+                failed += 1
+            else:
+                outbox.finish_delivery(store, row)
+                log_info(
+                    "DELIVER",
+                    "downstream_delivery_succeeded",
+                    delivery_id=short_id(row.get('delivery_id'), 16),
+                    message_id=msg_id,
+                    scope=short_id(scope),
+                    attempt=row.get('attempts'),
+                    downstream=redact_url(getattr(destination, 'url', '')),
+                    elapsed_ms=(time.monotonic() - dlv_started) * 1000,
+                )
+                sent += 1
+        finally:
+            if coordinator is not None:
+                coordinator.finish_deliver(scope)
+    return sent, failed
+
+
+def work_once(lane, store_factory, client, master, destination, limit, stopping, coordinator=None):
+    try:
+        store = store_factory()
+        try:
+            if lane == 'parse':
+                has_pending = getattr(store, 'has_pending', None)
+                if callable(has_pending) and not has_pending():
+                    return True
+                client.check_name()
+                count, failed = drain(store, client, master, limit, stopping, coordinator=coordinator)
+            else:
+                count, failed = deliver(store, destination, limit, stopping, coordinator=coordinator)
+        finally:
+            store.close()
+        if count or failed:
+            emit(lane, handled=count, failed=failed)
+        return not failed
+    except Exception as error:
+        emit(lane + '_error', reason=error_detail(error))
+        return False
+
+
+def run_lane_parallel(lane, worker_count, store_factory, client_factory, master, destination_factory, limit, stopping,
+                      coordinator):
+    results = [True] * worker_count
+
+    def _target(index):
+        thread_client = client_factory() if lane == 'parse' else None
+        thread_dest = destination_factory() if lane == 'deliver' else None
+        results[index] = work_once(lane, store_factory, thread_client, master, thread_dest, limit, stopping,
+                                   coordinator=coordinator)
+
+    if worker_count <= 1:
+        _target(0)
+        return results[0]
+    threads = [
+        threading.Thread(target=_target, args=(idx,), name=f'{lane}-once-{idx + 1}')
+        for idx in range(worker_count)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return all(results)
+
+
+def main(argv=None):
+    command = argparse.ArgumentParser(description=__doc__)
+    command.add_argument(
+        'action',
+        choices=['check-config', 'check-dify', 'check-db', 'check-es', 'check-redis', 'init-schema', 'once', 'run'],
+    )
+    action = command.parse_args(argv).action
+    log_dir = setup_logging('receiver')
+    from runtime import outbox
+    from runtime.mysql_store import MySQLStore, mysql_options_from_env
+    try:
+        if action == 'check-redis':
+            redis_client = load_redis(log_when_disabled=False)
+            if redis_client is None:
+                raise ContractError('REDIS_NOT_CONFIGURED')
+            info = redis_client.ping_info()
+            emit(action, status='ok', redis_version=info.get('redis_version'), latency_ms=info.get('latency_ms'))
+            return 0
+        if action in ('check-db', 'init-schema'):
+            store = MySQLStore.from_env()
+            try:
+                if action == 'init-schema':
+                    store.init_schema()
+                    outbox.init_schema(store)
+                store.check_schema()
+                outbox.check_schema(store)
+            finally:
+                store.close()
+            emit(action, status='ok')
+            return 0
+        opener = make_opener()
+        if action == 'check-es':
+            es = load_es(opener)
+            if es is None:
+                raise ContractError('ES_BASE_URL_REQUIRED')
+            es.ping()
+            emit(action, status='ok')
+            return 0
+        client = BankClient(opener)
+        if action == 'check-dify':
+            client.check_name(force=True)
+            emit(action, status='ok')
+            return 0
+        mysql_opts = mysql_options_from_env()
+        receiver = feed.ReceiverConfig()
+        destination = Downstream(opener)
+        master = load_master()
+        es = load_es(opener)
+        redis_client = load_redis(log_when_disabled=True)
+        interval = integer('POLL_INTERVAL_SECONDS', 5, 1, 3600)
+        limit = integer('WORKER_BATCH_SIZE', 20, 1, 100)
+        parse_workers = integer('PARSE_WORKERS', 4, 1, 32)
+        deliver_workers = integer('DELIVER_WORKERS', 4, 1, 32)
+        log_info(
+            "CONFIG",
+            "receiver_config_loaded",
+            action=action,
+            listen=f"{receiver.host}:{receiver.port}",
+            tls_ingress=receiver.tls is not None,
+            sources=len(receiver.tokens),
+            mysql=f"{mysql_opts['user']}@{mysql_opts['host']}:{mysql_opts['port']}/{mysql_opts['database']}",
+            dify_url=redact_url(client.base_url),
+            dify_workflow=client.name,
+            downstream_url=redact_url(destination.url),
+            es_url=redact_url(es.base) if es is not None else "disabled",
+            es_index=es.index if es is not None else None,
+            redis=redis_client.display_url if redis_client is not None else "disabled",
+            master_snapshot=bool(master),
+            parse_workers=parse_workers,
+            deliver_workers=deliver_workers,
+            poll_interval_s=interval,
+            batch_limit=limit,
+            log_dir=str(log_dir),
+        )
+        if action == 'check-config':
+            emit(action, status='ok')
+            return 0
+        # Probe Redis if configured; warn and fall back cleanly rather than blocking message receipt.
+        if redis_client is not None:
+            try:
+                redis_client.ping_info()
+            except RedisError as rerr:
+                log_warn("REDIS", "redis_startup_probe_degraded", reason=rerr.code,
+                         detail="启动时 Redis 暂不可达，已自动降级为 MySQL InnoDB 锁继续运行")
+        # A partial or incompatible installation must be detected before accepting an inbound batch.
+        store = MySQLStore.from_env()
+        try:
+            store.check_schema()
+            outbox.check_schema(store)
+        finally:
+            store.close()
+        coordinator = ScopeCoordinator(redis_client=redis_client)
+        stopping = threading.Event()
+
+        def _stop(signum=None, *_):
+            log_info("LIFECYCLE", "shutdown_signal_received", signal=signum)
+            stopping.set()
+            coordinator.wake_all()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, _stop)
+        if action == 'once':
+            log_info("LIFECYCLE", "receiver_once_started", parse_workers=parse_workers, deliver_workers=deliver_workers)
+            parsed = run_lane_parallel(
+                'parse', parse_workers, MySQLStore.from_env, lambda: BankClient(make_opener()),
+                master, lambda: Downstream(make_opener()), limit, stopping, coordinator,
+            )
+            delivered = run_lane_parallel(
+                'deliver', deliver_workers, MySQLStore.from_env, lambda: BankClient(make_opener()),
+                master, lambda: Downstream(make_opener()), limit, stopping, coordinator,
+            )
+            log_info("LIFECYCLE", "receiver_once_finished", parsed_ok=parsed, delivered_ok=delivered)
+            return 0 if parsed and delivered else 1
+
+        def worker(lane, thread_client=None, thread_destination=None):
+            active_client = thread_client or client
+            active_dest = thread_destination or destination
+            wakeup = coordinator.parse_wakeup if lane == 'parse' else coordinator.deliver_wakeup
+            log_info("LIFECYCLE", "worker_thread_started", lane=lane)
+            while not stopping.is_set():
+                seen = wakeup.snapshot()
+                work_once(lane, MySQLStore.from_env, active_client, master, active_dest, limit, stopping,
+                          coordinator=coordinator)
+                wakeup.wait(seen, interval, stopping)
+            log_info("LIFECYCLE", "worker_thread_stopped", lane=lane)
+
+        with feed.make_server(receiver, MySQLStore.from_env) as server:
+            server.es = es
+            server.redis = redis_client
+            server.on_batch_accepted = coordinator.parse_wakeup.notify_all
+            # 不同会话（scope_key = a1-b1 / a1-b2 / a1-b3）由多个 parse / deliver 线程并行认领处理；
+            # 同一会话内部由 hx_conversations 租约锁 + ScopeCoordinator + Outbox 会话队头约束保证严格串行。
+            workers = [
+                threading.Thread(
+                    target=worker,
+                    args=('parse', BankClient(make_opener()), None),
+                    name=f'parse-{idx + 1}',
+                )
+                for idx in range(parse_workers)
+            ]
+            workers.extend(
+                threading.Thread(
+                    target=worker,
+                    args=('deliver', None, Downstream(make_opener())),
+                    name=f'deliver-{idx + 1}',
+                )
+                for idx in range(deliver_workers)
+            )
+            for thread in workers:
+                thread.start()
+            try:
+                log_info(
+                    "LIFECYCLE",
+                    "receiver_ready",
+                    listen=f"{receiver.host}:{receiver.port}",
+                    parse_workers=parse_workers,
+                    deliver_workers=deliver_workers,
+                )
+                emit('receiver_ready', status='ok', parse_workers=parse_workers, deliver_workers=deliver_workers)
+                last_telemetry = time.monotonic()
+                while not stopping.is_set():
+                    server.handle_request()
+                    now_mono = time.monotonic()
+                    if now_mono - last_telemetry >= 60.0:
+                        last_telemetry = now_mono
+                        active_p, active_d = coordinator.active_counts()
+                        log_info(
+                            "LIFECYCLE",
+                            "receiver_runtime_heartbeat",
+                            active_parse_sessions=active_p,
+                            active_deliver_sessions=active_d,
+                        )
+                        if redis_client is not None:
+                            try:
+                                redis_client.ping_info()
+                            except RedisError:
+                                pass
+            finally:
+                stopping.set()
+                coordinator.wake_all()
+                for thread in workers:
+                    thread.join()
+                log_info("LIFECYCLE", "receiver_shutdown_complete")
+        return 0
+    except Exception as error:
+        reason = error_detail(error)
+        log_error("LIFECYCLE", "receiver_fatal_error", action=action, reason=reason, error_type=type(error).__name__)
+        emit('error', reason=reason)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

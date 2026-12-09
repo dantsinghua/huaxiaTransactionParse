@@ -1,0 +1,49 @@
+{
+  "schema_version": "quote-conditions-1.0",
+  "additional_conditions": {
+    "collateral": "allowed_types/issuer_tags/excluded_types arrays",
+    "rating": "raw,values,target,operator; unspecified target/operator null",
+    "account": "raw,allowed_types,operator",
+    "lot": "mode and original tags",
+    "repayment": "early_return and original tags; no repayment-time calculation",
+    "collateral_review": "policy and raw; not a verification request",
+    "maturity_requirements": "raw,value,unit,operator,target; unknown target null",
+    "other_raw": "unmapped original qualifiers",
+    "unresolved": "paths which require business interpretation"
+  },
+  "pricing_conditions_item": {
+    "amount_condition": {
+      "field": "single_amount_wan",
+      "operator": [
+        "lt",
+        "lte",
+        "gt",
+        "gte"
+      ],
+      "value": "number",
+      "unit": "万元"
+    },
+    "amount_lt_wan": "optional strict upper bound",
+    "amount_lte_wan": "optional inclusive upper bound",
+    "amount_gt_wan": "optional strict lower bound",
+    "amount_gte_wan": "optional inclusive lower bound",
+    "base_rate_pct": "number or null",
+    "add_bp": "explicit additive basis points",
+    "add_rate_pct": "add_bp/100 in percentage points",
+    "rate_expression": "display-only exact decimal expression such as 1.55+0.02 or x.xx+0.02",
+    "effective_rate_pct": "computed number or null if base unknown",
+    "rate_origin": [
+      "derived",
+      "explicit"
+    ],
+    "basis_status": [
+      "known",
+      "missing",
+      "not_required"
+    ],
+    "condition_raw": "exact original condition",
+    "base_source_message_ids": "IDs grounding the base rate",
+    "condition_source_message_ids": "IDs grounding the predicate and adjustment"
+  },
+  "note": "Base quote rate_pct remains unchanged. Qualifiers are extracted facts, not proof of collateral eligibility. Conditional base prices cannot be copied as unconditional inquiry prices."
+}

@@ -1,0 +1,13 @@
+[Unit]
+Description=Huaxia Android dedicated Docker engine
+Requires=hx-containerd.service
+After=hx-containerd.service
+PartOf=hx-netns.service
+
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=/usr/bin/nsenter --no-fork --net=/run/huaxia-qidian/netns /usr/bin/dockerd --config-file=/etc/huaxia/dockerd.json --host=unix:///run/huaxia-qidian/docker.sock --pidfile=/run/huaxia-qidian/docker.pid --data-root=/var/lib/huaxia-qidian/docker --exec-root=/run/huaxia-qidian/docker --containerd=/run/huaxia-qidian/containerd.sock --containerd-namespace=huaxia-android --containerd-plugins-namespace=huaxia-plugins --dns=10.0.2.3 --mtu=1500 --storage-driver=overlay2
+Delegate=yes
+TimeoutStartSec=120
+TasksMax=infinity

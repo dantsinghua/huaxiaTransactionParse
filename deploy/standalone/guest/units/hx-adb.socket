@@ -1,0 +1,9 @@
+[Unit]
+Description=Huaxia local Android display connection
+Requires=hx-docker.service
+After=hx-docker.service
+PartOf=hx-netns.service
+
+[Socket]
+ListenStream=127.0.0.1:16789
+NoDelay=yes

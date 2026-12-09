@@ -1,0 +1,119 @@
+{
+  "renderer": "Pillow",
+  "pillow_version": "12.3.0",
+  "font_path": "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+  "font_sha256": "79c18ebe7b811951e8311bad7103ebeae8c337ed9988ea69e8a78a66cfe029b9",
+  "font_size": 32,
+  "images": [
+    {
+      "case_id": "synthetic_image_01",
+      "parent_case_id": "original_quote_lend_B2",
+      "split": "dev",
+      "image_path": "datasets/synthetic_images/synthetic_01.png",
+      "sha256": "966bc6e3c33bf0e9a4f62ee35acce77c9a77987e01849f27dd46eb87d64984e4",
+      "width": 1024,
+      "height": 144,
+      "rendered_text": "早~ 出隔夜  2e  1.54",
+      "origin": "synthetic_text_rendering"
+    },
+    {
+      "case_id": "synthetic_image_02",
+      "parent_case_id": "expanded_unit_thousand_lower_借_sent",
+      "split": "dev",
+      "image_path": "datasets/synthetic_images/synthetic_02.png",
+      "sha256": "d7faafb5b94af0de1b0c5bd1cc1493aca4ec1fa60db2fe2e63e7bf55304f3c88",
+      "width": 1024,
+      "height": 144,
+      "rendered_text": "借7天 7k 1.5%",
+      "origin": "synthetic_text_rendering"
+    },
+    {
+      "case_id": "synthetic_image_03",
+      "parent_case_id": "expanded_tenor_month3_directed",
+      "split": "dev",
+      "image_path": "datasets/synthetic_images/synthetic_03.png",
+      "sha256": "23871a3ec84577db4603314b173388a833140cc62607784ec3e3df910b8ba707",
+      "width": 1024,
+      "height": 144,
+      "rendered_text": "出3m 2500万 1.65%",
+      "origin": "synthetic_text_rendering"
+    },
+    {
+      "case_id": "synthetic_image_04",
+      "parent_case_id": "expanded_tenor_month1_missing",
+      "split": "dev",
+      "image_path": "datasets/synthetic_images/synthetic_04.png",
+      "sha256": "2dc0c7b046cfb0507a2d602a9feb479d5db822b6aadc1f978ccdf29f30b64fb1",
+      "width": 1024,
+      "height": 144,
+      "rendered_text": "1M 2500万 1.65%",
+      "origin": "synthetic_text_rendering"
+    },
+    {
+      "case_id": "synthetic_image_05",
+      "parent_case_id": "expanded_elements_no_direction",
+      "split": "test",
+      "image_path": "datasets/synthetic_images/synthetic_05.png",
+      "sha256": "26b7ea83a26068412b2dd15a2693426b0788b07d9ff11a082254a8a53943233f",
+      "width": 1024,
+      "height": 160,
+      "rendered_text": "本方户：华夏一号；对手方户：对手二号；期限：1M；金额：2500万；利率：1.8%",
+      "origin": "synthetic_text_rendering"
+    },
+    {
+      "case_id": "synthetic_image_06",
+      "parent_case_id": "expanded_condition_two_tiers",
+      "split": "dev",
+      "image_path": "datasets/synthetic_images/synthetic_06.png",
+      "sha256": "4e9a6de3244c99d14ece5f504f485a29c91bfdc94c3ed75ce97cfeaac5c39ff4",
+      "width": 1024,
+      "height": 144,
+      "rendered_text": "出隔夜1.68%，单笔2e以上1.67%，单笔3e以上1.66%",
+      "origin": "synthetic_text_rendering"
+    },
+    {
+      "case_id": "synthetic_image_07",
+      "parent_case_id": "original_collateral_result_B5",
+      "split": "test",
+      "image_path": "datasets/synthetic_images/synthetic_07.png",
+      "sha256": "11a1b8e87263facc53464044442433b0c6a43b0ef7f41483d5ea4a9cb74d4b34",
+      "width": 1024,
+      "height": 160,
+      "rendered_text": "1105001.IB  11工行01   不通过\n1680102.IB  16鄂科投债  95折 通过",
+      "origin": "synthetic_text_rendering"
+    },
+    {
+      "case_id": "synthetic_image_08",
+      "parent_case_id": "original_collateral_result_B16",
+      "split": "dev",
+      "image_path": "datasets/synthetic_images/synthetic_08.png",
+      "sha256": "26917a2d23227ee01c24056ebc463c0015fdbcf7a746a035306d0ee79243502d",
+      "width": 1024,
+      "height": 304,
+      "rendered_text": "032100750.IB  21郴投集团PPN002  90\n032300345.IB  23莆田城投PPN001  90\n032380215.IB  23常德城投PPN003B  90\n032380311.IB  23常德城投PPN005  90\n032580466.IB  25上饶城投PPN003  89",
+      "origin": "synthetic_text_rendering"
+    },
+    {
+      "case_id": "synthetic_image_09",
+      "parent_case_id": "expanded_bond_table_quantity",
+      "split": "dev",
+      "image_path": "datasets/synthetic_images/synthetic_09.png",
+      "sha256": "694c51ffd5f1f1128edcad928708c96a304140959955ef752952ec8de304fcea",
+      "width": 1024,
+      "height": 160,
+      "rendered_text": "债券代码 债券简称 数量(张)\n102580870 25瘦西湖旅MTN001 5000",
+      "origin": "synthetic_text_rendering"
+    },
+    {
+      "case_id": "synthetic_image_10",
+      "parent_case_id": "expanded_request_with_accounts",
+      "split": "dev",
+      "image_path": "datasets/synthetic_images/synthetic_10.png",
+      "sha256": "c1aa6efd437a45235a28165d7950ff142bc3e58a60e010bd89000d624fe5de06",
+      "width": 1024,
+      "height": 160,
+      "rendered_text": "请对券，借入账户：专户，借出账户：华夏一号，期限7D。\n032380746.IB 23武夷投资PPN001",
+      "origin": "synthetic_text_rendering"
+    }
+  ]
+}

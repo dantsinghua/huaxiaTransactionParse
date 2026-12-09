@@ -1,0 +1,239 @@
+"""Conservative, I/O-free event proposals; the reducer remains authoritative.
+
+Only stdlib imports: this file can be embedded directly in a Dify Code node.
+No inference from focus, message IDs, training examples or external state.
+"""
+import math as fast_math
+import re as fast_re
+import unicodedata as fast_unicode
+
+
+FAST_AMOUNT = r'(?:[0-9]+(?:\.[0-9]+)?\s*(?:kw|k|w|e|亿元|万元|亿|万|元)|[1-9][0-9]*)'
+FAST_RATE = r'(?:[0-9]+\.[0-9]+\s*%?|[0-9]+\s*%)'
+FAST_TENOR = r'(?:隔夜|O/N|(?<![A-Za-z])ON(?![A-Za-z])|[1-9][0-9]*\s*(?:个月|[dDmM天日月]))'
+
+
+def fast_match(pattern, text):
+    return fast_re.fullmatch(pattern, text, fast_re.I)
+
+
+def fast_number(token, engine, rate=False):
+    values = engine['_rates' if rate else '_amounts'](token if rate else '金额 ' + token)
+    if len(values) != 1 or not fast_math.isfinite(values[0]):
+        return None
+    return values[0] if values[0] >= 0 and (rate or values[0] > 0) else None
+
+
+def fast_event(kind, fields, message, target=None):
+    event = {'event_type': kind, 'fields': fields,
+             'field_sources': {key: [message['message_id']] for key in fields}}
+    if target is not None:
+        event['target_id'] = target['inquiry_id']
+    return event
+
+
+def fast_can_update(target, message):
+    if message['message_direction'] != 'received':
+        return True
+    sender = target.get('counterparty_sender_id')
+    return sender in (None, message['sender_id']) and not (
+        message.get('conversation_type') == 'group' and not sender)
+
+
+def fast_target(prefix, inquiries, engine):
+    active = [item for item in inquiries if item.get('status') != 'cancelled']
+    prefix = prefix.strip().rstrip(',，:：').strip()
+    if prefix in ('', '这笔', '上面这笔', '还是这笔'):
+        return active[0] if len(active) == 1 else None
+    ordinal = fast_match(r'第([0-9]+|[一二三四五六七八九十]+)笔\s*(' + FAST_TENOR + ')?', prefix)
+    if ordinal:
+        words = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十',
+                 '十一', '十二', '十三', '十四', '十五', '十六']
+        token = ordinal[1]
+        number = int(token) if token.isascii() and token.isdigit() else words.index(token) + 1 if token in words else 0
+        if 1 <= number <= len(inquiries):
+            item = inquiries[number - 1]
+            if ordinal[2] and item['fields'].get('tenor') != engine['_tenor'](ordinal[2]):
+                return None
+            return item if item.get('status') != 'cancelled' else None
+        return None
+    tenor = fast_match('(' + FAST_TENOR + r')(?:那笔|这笔)', prefix)
+    if tenor:
+        candidates = [item for item in active if item['fields'].get('tenor') == engine['_tenor'](tenor[1])]
+    else:
+        candidates = [item for item in active if prefix in
+                      (item['fields'].get('our_account_raw'), item['fields'].get('counterparty_account_raw'))]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def fast_update(raw, message, state, engine):
+    patterns = [
+        ('amount_wan', r'(?:金额\s*)?(?:改成|改为|改到|更正为|更正成|减到|减至|合计|总计)\s*(' + FAST_AMOUNT + ')'),
+        ('rate_pct', r'(?:利率|价格)\s*(?:改成|改为|改到|更正为|更正成|调到)\s*(' + FAST_RATE + ')'),
+        ('tenor', r'期限\s*(?:改成|改为|改到|更正为|更正成)\s*(' + FAST_TENOR + ')'),
+        ('rate_pct', r'(?:更正为|更正成)\s*(' + FAST_RATE + ')'),
+        ('tenor', r'(?:更正为|更正成)\s*(' + FAST_TENOR + ')'),
+        ('delta', r'(?:金额\s*)?(加|增加|减|减少)\s*(' + FAST_AMOUNT + ')'),
+    ]
+    for field, pattern in patterns:
+        match = fast_match(r'(.*?)' + pattern, raw)
+        if not match:
+            continue
+        target = fast_target(match[1], state['inquiries'], engine)
+        if target is None or not fast_can_update(target, message):
+            return None
+        if field == 'delta':
+            value = fast_number(match[3], engine)
+            old = target['fields'].get('amount_wan')
+            if value is None or isinstance(old, bool) or not isinstance(old, (float, int)) or not fast_math.isfinite(old) or old <= 0:
+                return None
+            if match[2] == '减少' and not engine['_amounts'](message['raw_text']):
+                return None
+            delta = -value if match[2] in ('减', '减少') else value
+            if old + delta <= 0 or not fast_math.isfinite(old + delta):
+                return None
+            event = fast_event('update', {}, message, target)
+            event['amount_delta_wan'] = delta
+            event['source_message_ids'] = [message['message_id']]
+            return [event]
+        value = engine['_tenor'](match[2]) if field == 'tenor' else fast_number(match[2], engine, field == 'rate_pct')
+        if value is None:
+            return None
+        # Do not propose a number the unchanged reducer cannot ground.
+        if field == 'amount_wan' and value not in engine['_amounts'](message['raw_text']):
+            return None
+        return [fast_event('update', {field: value}, message, target)]
+    return None
+
+
+def fast_reply(raw, message, state, engine):
+    # A bare integer percentage can be a collateral discount, not a repo rate.
+    rate = fast_match(r'[0-9]+\.[0-9]+\s*%?', raw)
+    tenor = fast_match('(' + FAST_TENOR + r')\s*吧?\s*~*', raw)
+    if not rate and not tenor:
+        return None
+    target = fast_target('', state['inquiries'], engine)
+    if target is None or not fast_can_update(target, message):
+        return None
+    field = 'rate_pct' if rate else 'tenor'
+    if state.get('last_topic') == 'collateral':
+        old_rate = target['fields'].get('rate_pct')
+        if not rate or isinstance(old_rate, bool) or not isinstance(old_rate, (int, float)) or not fast_math.isfinite(old_rate):
+            return None
+    pending = state.get('pending_question') or {}
+    # Typed values override a stale amount question; actual collateral/unknown
+    # questions and references to another inquiry still require interpretation.
+    if pending and (pending.get('question_field') not in (field, 'amount_wan') or
+                    pending.get('target_id') not in (None, target['inquiry_id'])):
+        return None
+    value = fast_number(raw, engine, True) if rate else engine['_tenor'](tenor[1])
+    if value is None:
+        return None
+    return [fast_event('update', {field: value}, message, target)]
+
+
+def fast_bond_list(raw):
+    lines = raw.splitlines()
+    if len(lines) < 2:
+        return False
+    for line in lines:
+        # Compact dated bond names only; quantities and free prose are not names.
+        match = fast_match(r'[0-9]{6,9}[ \t]+([0-9]{2,4}[\u4e00-\u9fff]{1,20}[A-Za-z0-9-]{0,20}[0-9](?:\([\u4e00-\u9fffA-Za-z0-9-]{1,40}\))?)', line.strip())
+        if not match or fast_re.search(r'借|出资|融入|融出|金额|利率|期限|更正|取消|合计|改为|改成|发给|收款|付款|[0-9](?:万|亿|元)', match[1]):
+            return False
+    return True
+
+
+def fast_account(value):
+    # Explicit account labels still cannot turn collateral classes into accounts.
+    if not fast_match(r'[\w\u4e00-\u9fff()（）-]{2,80}', value):
+        return False
+    if fast_re.search(r'借|出|融入|融出|发|待定|未知|取消|或者|分别|不是', value):
+        return False
+    if fast_match(r'(?:(?:上清|中债|银行间)?(?:利率|信用)(?:债|券)?|.*(?:CD|存单|利率债|信用券)|AAA|AA\+?)', value):
+        return False
+    return bool(fast_re.search(r'户|产品|计划|基金|理财|[0-9一二三四五六七八九十]+号', value))
+
+
+def fast_terms(raw, message, state, engine):
+    labels = {'本方账户': 'our_account_raw', '对手账户': 'counterparty_account_raw',
+              '方向': 'funding_direction', '金额': 'amount_wan', '期限': 'tenor', '利率': 'rate_pct'}
+    fields = {}
+    for line in raw.splitlines():
+        match = fast_match(r'([^:：]+)[:：]\s*(.+)', line.strip())
+        if not match or match[1] not in labels or labels[match[1]] in fields:
+            return None
+        key, value = labels[match[1]], match[2].strip()
+        if key.endswith('_raw'):
+            if not fast_account(value):
+                return None
+        elif key == 'funding_direction':
+            if value not in ('借', '出'):
+                return None
+            value = engine['_direction_from_source'](message, 'sender')
+        elif key == 'tenor':
+            if not fast_match(FAST_TENOR, value):
+                return None
+            value = engine['_tenor'](value)
+        else:
+            if not fast_match(FAST_RATE if key == 'rate_pct' else FAST_AMOUNT, value):
+                return None
+            value = fast_number(value, engine, key == 'rate_pct')
+        if value is None:
+            return None
+        fields[key] = value
+    if not {'funding_direction', 'amount_wan', 'tenor', 'rate_pct', 'our_account_raw'} <= fields.keys():
+        return None
+    active = [i for i in state['inquiries'] if i.get('status') != 'cancelled']
+    if not active:
+        return [fast_event('open', fields, message)]
+    candidates = [i for i in active if all(i['fields'].get(k) in (None, fields[k]) for k in
+                  ('our_account_raw', 'tenor', 'funding_direction'))]
+    if len(candidates) != 1:
+        return None
+    target = candidates[0]
+    if not fast_can_update(target, message):
+        return None
+    if len(active) > 1 and target['fields'].get('our_account_raw') != fields['our_account_raw']:
+        return None
+    if target['fields'].get('counterparty_account_raw') and fields.get('counterparty_account_raw') not in (None, target['fields']['counterparty_account_raw']):
+        return None
+    return [fast_event('update', {k: v for k, v in fields.items() if target['fields'].get(k) != v}, message, target)]
+
+
+def context_fast_events(message, state, engine) -> list[dict] | None:
+    """Return grounded event candidates or None to defer the whole message.
+
+    Caller supplies validated message/state and the context_engine function dict.
+    Never applies events, mutates inputs, sends messages or executes trades.
+    """
+    if message.get('content_type', 'text') != 'text' or message.get('source_text_complete') is False:
+        return None
+    if message.get('message_direction') not in ('sent', 'received'):
+        return None
+    original = message.get('raw_text')
+    inquiries = state.get('inquiries')
+    if not isinstance(original, str) or len(original) > 4000 or not isinstance(inquiries, list) or len(inquiries) > 16:
+        return None
+    raw = fast_unicode.normalize('NFKC', original).strip().rstrip('。!').strip()
+    if not raw:
+        return None
+    if fast_match(r'(?:请)?对券(?:通过|通过了)?', raw):
+        return [{'event_type': 'collateral'}]
+    if fast_match(r'券清单\s*\n[0-9]{6,9}(?:\s*\n[0-9]{6,9})*', raw):
+        return [{'event_type': 'collateral'}]
+    if fast_bond_list(raw):
+        return [{'event_type': 'collateral'}]
+    if '\n' in raw:
+        return fast_terms(original.strip(), message, state, engine)
+    # Entire message must be a sender-side inventory broadcast, without accounts.
+    quote = fast_match(r'(借|出)\s*(' + FAST_TENOR + r')\s+(' + FAST_AMOUNT + r')\s+(' + FAST_RATE + ')', raw)
+    if quote:
+        direction = engine['_direction_from_source'](message, 'sender')
+        amount = fast_number(quote[3], engine)
+        rate = fast_number(quote[4], engine, True)
+        if direction is None or amount is None or rate is None:
+            return None
+        return [fast_event('quote', {'funding_direction': direction, 'tenor': engine['_tenor'](quote[2]),
+                                    'amount_wan': amount, 'rate_pct': rate}, message)]
+    return fast_reply(raw, message, state, engine) or fast_update(raw, message, state, engine)

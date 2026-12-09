@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>企点工作台 · 华夏理财</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/client.js"></script>
+</head>
+<body>
+<header class="mast">
+  <div class="mast-inner"><span class="brand-mark" aria-hidden="true">华</span><span class="brand">华夏理财</span><span class="brand-divider"></span><span class="product">企点工作台</span></div>
+</header>
+<main>
+  <div class="top">
+    <div><h1>企点工作台</h1><p>管理本机的企点运行环境，并打开客户端进行登录和操作。</p></div>
+    <button class="btn quiet refresh" id="refresh" data-action="Status"><span aria-hidden="true">↻</span>刷新状态</button>
+  </div>
+  <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
+  <section class="app-card" aria-labelledby="qidian-title">
+    <div class="app-main"><div class="app-icon" aria-hidden="true">企</div><div><h2 id="qidian-title">腾讯企点</h2><p id="client-description">正在读取本机状态…</p></div></div>
+    <div class="app-controls">
+      <button class="btn primary" data-action="Screen">打开企点画面 <span aria-hidden="true">↗</span></button>
+      <button class="btn" data-action="Start">启动企点</button><button class="btn" data-action="Stop">停止企点</button>
+    </div>
+  </section>
+  <div class="columns">
+    <section class="panel" aria-labelledby="environment">
+      <div class="panel-head"><h2 id="environment">运行环境</h2></div>
+      <dl class="facts">
+        <div><dt>Windows 虚拟化组件</dt><dd id="features">待检查</dd></div>
+        <div><dt>WSL 运行时</dt><dd id="wsl">待检查</dd></div>
+        <div><dt>专用 Linux 环境</dt><dd id="linux">待检查</dd></div>
+        <div><dt>企点运行状态</dt><dd id="android">待检查</dd></div>
+      </dl>
+      <div class="env-actions"><button class="btn soft" data-action="Prepare">准备环境</button><button class="btn flat" data-action="Check">检查环境</button></div>
+    </section>
+    <section class="panel" aria-labelledby="activity">
+      <div class="panel-head"><h2 id="activity">最近操作</h2></div>
+      <div id="busy" role="status" aria-live="polite" hidden></div>
+      <ol id="history" class="history"></ol><p id="empty" class="empty">本次工作台尚无操作记录。</p>
+    </section>
+  </div>
+</main>
+</body>
+</html>

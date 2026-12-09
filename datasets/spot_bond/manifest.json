@@ -1,0 +1,44 @@
+{
+  "dataset_version": "spot-bond-1.0",
+  "source_workbook": "现券语料验证场景.xlsx",
+  "source_workbook_sha256": "6e2383f81f2b0ae955e52799375f59bd11084d37537038e2dc5453fc763b6058",
+  "sheet_names": [
+    "二次确认",
+    "现券测试场景",
+    "case统计",
+    "case1.0-0401",
+    "case2.0-0410",
+    "批量语料",
+    "全流程3.0case"
+  ],
+  "sheet_note": "原表第5个sheet名称为 case2.0-0410（对应需求中的 case2.0-0401，已在 batch_aliases 中双向映射）",
+  "counts": {
+    "total_cases": 101,
+    "total_messages": 1138,
+    "by_sheet_cases": {
+      "case1.0-0401": 11,
+      "case2.0-0410": 42,
+      "全流程3.0case": 42,
+      "二次确认": 6
+    },
+    "by_sheet_messages": {
+      "case1.0-0401": 101,
+      "case2.0-0410": 372,
+      "全流程3.0case": 591,
+      "批量语料": 29,
+      "现券测试场景": 19,
+      "二次确认": 26
+    },
+    "case_statistics_rows": 94,
+    "spot_test_scenarios": 19,
+    "batch_corpus_populated": 29,
+    "batch_corpus_empty_placeholders": 16,
+    "double_confirmation_populated": 3
+  },
+  "files": {
+    "source-extract.json": "f2a92b987854f7075b6227960bea1f3a9a6ad3f329ac40da285e2c6a52787dbf",
+    "cases.jsonl": "8f7b6b1f01649ed0d0dd7e02478b5291971f24fd38eb008778dab3239c0c9e32",
+    "messages.jsonl": "090f24326421c5a612f3c7eb1b256ff8c9c0d63da6cebf81cb554fe2c2185fbc",
+    "scenarios_and_stats.json": "3c9a36061f2076bffdc817be55a0bdad1491576709d919e00c14df4a00e4811f"
+  }
+}

@@ -1,0 +1,13 @@
+[Unit]
+Description=Huaxia master data sync to Elasticsearch
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/Huaxia-Receiver-Linux-x86_64
+ExecStart=/opt/Huaxia-Receiver-Linux-x86_64/entity-sync sync
+User=huaxia
+Group=huaxia
+NoNewPrivileges=true
+PrivateTmp=true

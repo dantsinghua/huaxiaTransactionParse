@@ -1,0 +1,16 @@
+{
+  "schema_version": "context-dataset-1.0",
+  "source_extract_sha256": "50142e0ad0197ee71b9a3818a247c65ebc8ea7c6f93122a3d2b766c874f9d023",
+  "source_workbook_sha256": "b9984c072eda24452d9a9d30b749a2ccf9420eba80d69a6a908aa4958ffcdd55",
+  "display_metadata_sha256": "ff2dba421ffdff67de4cbbbc6c60810f79dffbaeaffe73401447bc902e9207b7",
+  "contract_sha256": "01bbce7cd60a3b661c578e4632317ccb30031aef3119f4fa460b4037633ac06e",
+  "builder_sha256": "2f9b74e1d0449aee45b879346663638c54dd83a0627c241afa54dc4d732f8c68",
+  "manual_annotations_sha256": "1f7a991439ef2816612835b8c9b66b389f1d24f1de9054d85d7bcf2df5a2d5f6",
+  "artifacts": {
+    "source-inventory.jsonl": "29516773a893277ef582be34db8ffa59656878e230fa922b36ad56cb44796ed3",
+    "cases.jsonl": "68b0c8aa051401ad4df6d2e794911783ee829defc97c4c0ee49a41f3117fabde",
+    "validation-report.json": "e45e6d869d751271d4b196913f68ff75c99874be4f34cf37693b1b93082cf42d"
+  },
+  "answer_authoring": "independent_manual_transitions_no_system_under_test",
+  "routing": "conversation_id_is_test_only_never_an_answer_key_or_prompt_hint"
+}
