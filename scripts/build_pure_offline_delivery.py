@@ -262,8 +262,8 @@ def audit_zero_secrets_cdn_and_ascii_names(root_dir: Path) -> int:
     """Audit delivery tree: 100% ASCII English filenames/archive members, zero leaked API keys, zero host paths, zero site-packages, zero external CDN URLs."""
     secret_pat = re.compile(r'\b(?:app|sk)-[A-Za-z0-9]{18,}\b')
     host_path_pat = re.compile(r'(?:/mnt/c/Users/|/home/[a-zA-Z0-9._-]+/)')
-    text_scan_suffixes = {'.py', '.sh', '.md', '.html', '.example', '.yml', '.json', '.jsonl', '.txt', '.csv'}
-    host_path_suffixes = {'.json', '.jsonl', '.py', '.sh', '.md', '.html', '.example', '.yml'}
+    text_scan_suffixes = {'.py', '.sh', '.md', '.html', '.js', '.css', '.conf', '.example', '.yml', '.json', '.jsonl', '.txt', '.csv'}
+    host_path_suffixes = {'.json', '.jsonl', '.py', '.sh', '.md', '.html', '.js', '.css', '.conf', '.example', '.yml'}
 
     spot_bundled_dsl = root_dir / '05-dify-1.18-workflows/huaxia-spot-bond-context.yml'
     money_bundled_dsl = root_dir / '05-dify-1.18-workflows/huaxia-context.yml'
@@ -301,15 +301,15 @@ def audit_zero_secrets_cdn_and_ascii_names(root_dir: Path) -> int:
                 doc = json.loads(p.read_text(encoding='utf-8'))
                 if doc.get('workflow_sha256') != money_expected_sha:
                     raise RuntimeError(f'WORKFLOW_SHA256_MISMATCH in {p}: {doc.get("workflow_sha256")} != {money_expected_sha}')
-        if p.name == 'tester_ui.html':
+        if p.name in {'tester_ui.html', 'index.html', 'aurora.css'} or (p.suffix == '.js' and 'frontend' in rel.parts):
             txt = p.read_text(encoding='utf-8')
             urls = [
                 u
-                for u in re.findall(r'https?://[^\s"\'<>]+', txt)
-                if not u.startswith('http://127.0.0.1') and not u.startswith('http://localhost')
+                for u in re.findall(r'https?://[^\s"\'<>`]+', txt)
+                if not u.startswith(('http://127.0.0.1', 'http://localhost', 'https://oms.bank.internal'))
             ]
             if urls:
-                raise RuntimeError(f'EXTERNAL_URL_IN_TESTER_UI: {urls}')
+                raise RuntimeError(f'EXTERNAL_URL_IN_FRONTEND_ASSET [{p.name}]: {urls}')
         if p.name.endswith('.tar.gz'):
             with tarfile.open(p, 'r:gz') as tf:
                 for member in tf.getmembers():
@@ -419,8 +419,8 @@ else
 fi
 export PYTHONPATH="$BASE"
 
-RUN_DIR="$BASE/run"
-LOG_DIR="$BASE/logs"
+RUN_DIR="${MSG_RECEIVER_RUN_DIR:-$BASE/run}"
+LOG_DIR="${MSG_RECEIVER_LOG_DIR:-$BASE/logs}"
 PID_FILE="$RUN_DIR/msg_receiver.pid"
 ENV_FILE="${MSG_RECEIVER_ENV_FILE:-$BASE/msg_receiver.env}"
 mkdir -p "$RUN_DIR" "$LOG_DIR"
@@ -616,6 +616,28 @@ def build_module_02_tester_web(bundle_root: Path, portable_py: Path) -> dict:
             write_text_file(d / rel, '')
 
     copy_file(ROOT / 'msg_tester_web.env.example', d / 'msg_tester_web.env.example')
+    if (ROOT / 'frontend').is_dir():
+        copy_tree_clean(ROOT / 'frontend', d / 'frontend')
+    if (ROOT / 'deploy/nginx/huaxia-separated.conf').is_file():
+        copy_file(ROOT / 'deploy/nginx/huaxia-separated.conf', d / 'deploy/nginx/huaxia-separated.conf')
+    write_text_file(
+        d / 'serve-frontend-static.sh',
+        """#!/bin/sh
+# Pure-offline separated static frontend server (zero Python BFF state; frontend/ talks directly to msg_receiver /v1/*)
+set -eu
+BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -x "$BASE/python/bin/python3.12" ]; then
+    export LD_LIBRARY_PATH="$BASE/python/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    PY_BIN="$BASE/python/bin/python3.12"
+else
+    PY_BIN=$(command -v python3)
+fi
+HOST="${FRONTEND_HOST:-0.0.0.0}"
+PORT="${FRONTEND_PORT:-8080}"
+exec "$PY_BIN" -I -S -B -m http.server "$PORT" --bind "$HOST" --directory "$BASE/frontend"
+""",
+        executable=True,
+    )
     copy_file(ROOT / 'datasets/spot_bond/现券语料验证场景.xlsx', d / 'datasets/spot_bond/spot_bond_validation_cases.xlsx')
     if (ROOT / 'datasets/spot_bond/messages.jsonl').is_file():
         copy_file(ROOT / 'datasets/spot_bond/messages.jsonl', d / 'datasets/spot_bond/messages.jsonl')
@@ -651,8 +673,8 @@ else
 fi
 export PYTHONPATH="$BASE"
 
-RUN_DIR="$BASE/run"
-LOG_DIR="$BASE/logs"
+RUN_DIR="${MSG_TESTER_RUN_DIR:-$BASE/run}"
+LOG_DIR="${MSG_TESTER_LOG_DIR:-$BASE/logs}"
 PID_FILE="$RUN_DIR/msg_tester_web.pid"
 ENV_FILE="${MSG_TESTER_ENV_FILE:-$BASE/msg_tester_web.env}"
 mkdir -p "$RUN_DIR" "$LOG_DIR"

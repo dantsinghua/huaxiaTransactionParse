@@ -1455,7 +1455,9 @@ function toggleEsTypeFilter(etype) {
 }
 
 function runEsPreset(idx) {
-  document.getElementById('es-query-input').value = ES_QUERY_PRESETS[idx] || ES_QUERY_PRESETS[0];
+  const customPresets = window.HUAXIA_FRONTEND_CONFIG?.esQueryPresets;
+  const list = Array.isArray(customPresets) && customPresets.length ? customPresets : ES_QUERY_PRESETS;
+  document.getElementById('es-query-input').value = list[idx] || list[0];
   esSelectedTypes = [];
   document.querySelectorAll('#es-type-filter-bar .es-filter-chip').forEach((btn) => {
     btn.classList.toggle('active', btn.getAttribute('data-etype') === 'ALL');
@@ -1492,18 +1494,20 @@ async function runEsFuzzyQuery() {
   const text = (document.getElementById('es-query-input').value || '').trim();
   if (!text) return;
   const btn = document.getElementById('btn-es-run');
-  btn.disabled = true;
-  document.getElementById('es-latency-badge').textContent = '检索中...';
+  if (btn && btn.disabled) return;
+  if (btn) btn.disabled = true;
+  const badgeEl = document.getElementById('es-latency-badge');
+  badgeEl.textContent = '检索中...';
   try {
     const reqBody = { text, size: 10 };
     if (esSelectedTypes.length > 0) reqBody.entity_types = esSelectedTypes;
     const { ok, status, data } = await api.fuzzyMatch(reqBody);
     if (!ok) {
-      alert('模糊匹配请求失败: ' + (data.error || status));
+      badgeEl.textContent = `❌ 检索失败: ${(data && data.error) || status}`;
       return;
     }
     const matches = data.matches || [];
-    document.getElementById('es-latency-badge').textContent = `${data.driver || 'es'} · ${data.elapsed_ms ?? 0}ms · 候选词片 ${data.candidate_span_count ?? 0}`;
+    badgeEl.textContent = `${data.driver || 'es'} · ${data.elapsed_ms ?? 0}ms · 候选词片 ${data.candidate_span_count ?? 0}`;
     document.getElementById('es-highlighted-text').innerHTML = buildHighlightedQueryHtml(text, matches);
     document.getElementById('es-matches-summary').textContent =
       `共识别 ${matches.length} 条命中（覆盖范围：${(data.searched_type_labels || []).join(' / ')}）`;
@@ -1532,8 +1536,10 @@ async function runEsFuzzyQuery() {
       }).join('');
     }
     document.getElementById('es-raw-json').innerHTML = syntaxHighlight(data);
+  } catch (err) {
+    badgeEl.textContent = `❌ 请求异常: ${(err && err.message) || err}`;
   } finally {
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
   }
 }
 

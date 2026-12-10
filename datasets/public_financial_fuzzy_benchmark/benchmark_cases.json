@@ -1,0 +1,933 @@
+[
+  {
+    "cat": "inst_disambig",
+    "query": "国泰海通",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601211.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "国泰-海通",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601211.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "国泰——海通",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601211.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "国泰--海通证券",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601211.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "海通证券",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "600837.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "国泰证券",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "ORG_GTJA"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "国君",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "ORG_GTJA"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "国君证券",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "ORG_GTJA"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "国泰君安",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "ORG_GTJA"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "国君资管",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "ORG_GTJAZG"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "国泰海通资管",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "80156175"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "海通资管",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "80184574"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "海通期货",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "ORG_HTQH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "国泰基金",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "80000224"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "中信证券",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "600030.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "中信资管",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "80971976"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "中信建投",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601066.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "建投证券",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601066.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "中信银行",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601998.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "中信信托",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "ORG_ZXTR"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "中金",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601995.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "中金公司",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601995.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "申万证券",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "000166.SZ"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "申银万国",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "000166.SZ"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "东财证券",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "300059.SZ"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "华泰资管",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "80391977"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "招商资管",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "80431710"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "广发资管",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "80357951"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "工行",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601398.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "农行",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601288.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "建行",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601939.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "交行",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "601328.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "招行",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "600036.SH"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "口行",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "ORG_EXIM"
+    ]
+  },
+  {
+    "cat": "inst_disambig",
+    "query": "农发行",
+    "entity_types": [
+      "institution"
+    ],
+    "expected_codes": [
+      "ORG_ADBC"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "中信-福临广盈7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "中信--福临广盈7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "中信——福临广盈7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "中信―福临广盈7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "中信 - 福临广盈 - 7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "福临广盈7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "福临广盈07",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "福临7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "福临-7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "福临--7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "福临——7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "广盈-7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "广盈--7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "广盈——7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "广盈–7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "广盈_7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "广盈#7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "广盈7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "星云117",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXXY117"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "全天候-7",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXQTH07"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "君享精选8",
+    "entity_types": null,
+    "expected_codes": [
+      "GTJAJX08"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "中融宝-1",
+    "entity_types": null,
+    "expected_codes": [
+      "HTZJZR01"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "嘉实鼎安39",
+    "entity_types": null,
+    "expected_codes": [
+      "WK_JSDA39"
+    ]
+  },
+  {
+    "cat": "prod_prefix_missing",
+    "query": "申万鼎安--150",
+    "entity_types": null,
+    "expected_codes": [
+      "WK_SWDA150"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "外贸信托--邮盈11号",
+    "entity_types": null,
+    "expected_codes": [
+      "FOTIC_YY11"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "邮盈【11】号",
+    "entity_types": null,
+    "expected_codes": [
+      "FOTIC_YY11"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "邮盈-11",
+    "entity_types": null,
+    "expected_codes": [
+      "FOTIC_YY11"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "邮盈11",
+    "entity_types": null,
+    "expected_codes": [
+      "FOTIC_YY11"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "中粮--安惠1号",
+    "entity_types": null,
+    "expected_codes": [
+      "ZLAH01"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "安惠-1",
+    "entity_types": null,
+    "expected_codes": [
+      "ZLAH01"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "中粮惠信117号2期",
+    "entity_types": null,
+    "expected_codes": [
+      "ZLHX117_2"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "惠信117号-2期",
+    "entity_types": null,
+    "expected_codes": [
+      "ZLHX117_2"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "惠信117-2",
+    "entity_types": null,
+    "expected_codes": [
+      "ZLHX117_2"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "上海信托-红宝石19",
+    "entity_types": null,
+    "expected_codes": [
+      "SHTR_HBS19"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "红宝石安心--19",
+    "entity_types": null,
+    "expected_codes": [
+      "SHTR_HBS19"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "长城-玄武红利3",
+    "entity_types": null,
+    "expected_codes": [
+      "CCCF_XW03"
+    ]
+  },
+  {
+    "cat": "special_chars",
+    "query": "★中信——福临广盈7号★",
+    "entity_types": null,
+    "expected_codes": [
+      "ZXFL07"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "南银财富牛120天1号",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7003224000203"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "财富牛-120D-1号",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7003224000203"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "财富牛28天1号A",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7003225000398"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "财富牛540天1",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7003225000058"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "兴银稳添利季盈53号3个月",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7002025000053"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "稳添利季盈53号3M",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7002025000053"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "稳添利半年盈12号",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7002025000112"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "招睿金葵18个月1号",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7001620000128"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "招睿金葵18M-2号",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7001620000129"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "招睿卓远1年定开12",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7001621000212"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "安盈象稳利14天1号A",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7002626002297"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "安盈象稳利14D-1号B",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7002626002298"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "安盈象稳利30天1号A",
+    "entity_types": null,
+    "expected_codes": [
+      "Z7002626002301"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "华夏悦慧90D A款",
+    "entity_types": null,
+    "expected_codes": [
+      "251011340000"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "悦慧90天M",
+    "entity_types": null,
+    "expected_codes": [
+      "251011340001"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "悦慧30D-M",
+    "entity_types": null,
+    "expected_codes": [
+      "251011340002"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "中信债券增强6个月A",
+    "entity_types": null,
+    "expected_codes": [
+      "900015"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "中信债券增强6M-C",
+    "entity_types": null,
+    "expected_codes": [
+      "900155"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "国泰海通中债1-3年政金债A",
+    "entity_types": null,
+    "expected_codes": [
+      "952003"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "国泰海通1-3年政金债C",
+    "entity_types": null,
+    "expected_codes": [
+      "952303"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "国泰海通君得鑫2年A",
+    "entity_types": null,
+    "expected_codes": [
+      "952009"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "君得鑫两年持有C",
+    "entity_types": null,
+    "expected_codes": [
+      "952099"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "国泰海通30天滚动中短债A",
+    "entity_types": null,
+    "expected_codes": [
+      "013281"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "国泰海通60天滚动中短债B",
+    "entity_types": null,
+    "expected_codes": [
+      "952050"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "南方稳利一年持有A",
+    "entity_types": null,
+    "expected_codes": [
+      "000086"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "南方稳利1Y-C",
+    "entity_types": null,
+    "expected_codes": [
+      "000720"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "博时岁岁增利1年A",
+    "entity_types": null,
+    "expected_codes": [
+      "000200"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "中银惠利6个月定开债A",
+    "entity_types": null,
+    "expected_codes": [
+      "000372"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "银华安颐2个月持有C",
+    "entity_types": null,
+    "expected_codes": [
+      "000791"
+    ]
+  },
+  {
+    "cat": "serial_and_tenor",
+    "query": "光大阳光优选1年D",
+    "entity_types": null,
+    "expected_codes": [
+      "025535"
+    ]
+  },
+  {
+    "cat": "negative_conflict_gate",
+    "query": "福临广盈8号",
+    "entity_types": [
+      "plan",
+      "product"
+    ],
+    "expected_codes": []
+  },
+  {
+    "cat": "negative_conflict_gate",
+    "query": "广盈-9",
+    "entity_types": [
+      "plan",
+      "product"
+    ],
+    "expected_codes": []
+  },
+  {
+    "cat": "negative_conflict_gate",
+    "query": "南银财富牛90天1号",
+    "entity_types": [
+      "plan",
+      "product"
+    ],
+    "expected_codes": []
+  },
+  {
+    "cat": "negative_conflict_gate",
+    "query": "国泰海通90天滚动持有中短债A",
+    "entity_types": [
+      "plan",
+      "product"
+    ],
+    "expected_codes": []
+  },
+  {
+    "cat": "negative_conflict_gate",
+    "query": "惠信117号第5期",
+    "entity_types": [
+      "plan",
+      "product"
+    ],
+    "expected_codes": []
+  }
+]

@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -265,7 +266,16 @@ def decode_uploaded_messages(filename: str, raw: bytes) -> list[dict]:
 
 
 def build_preset_catalog() -> list[dict]:
-    """构建现券与资金真实原始对话语料目录（仅含原始文本，零预置解析结果）。"""
+    """构建现券与资金真实原始对话语料目录（支持通过环境变量 `PRESET_FILE` 指定自定义 JSON 示例文件覆盖，零预置解析结果）。"""
+    custom_preset_path = (os.environ.get('PRESET_FILE') or '').strip()
+    if custom_preset_path:
+        cp = Path(custom_preset_path) if Path(custom_preset_path).is_absolute() else (ROOT / custom_preset_path)
+        if cp.is_file():
+            loaded = json.loads(cp.read_text(encoding='utf-8-sig'))
+            if isinstance(loaded, list) and loaded:
+                return loaded
+            if isinstance(loaded, dict) and isinstance(loaded.get('presets'), list) and loaded['presets']:
+                return loaded['presets']
     c2_text = (
         'ofr: 1.59Y+2Y 256250.SH 24湖产06 中债1.7705 AAA/AAA 1.72*出2200 '
         '2.74Y 281148.SH 25松阳01 中债2.0732 AA/-- 2.03*出3000 '

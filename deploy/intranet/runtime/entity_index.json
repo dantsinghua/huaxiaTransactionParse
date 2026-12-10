@@ -4,10 +4,23 @@
       "number_of_shards": 1,
       "number_of_replicas": 1,
       "analysis": {
+        "tokenizer": {
+          "hx_gram_tok": {
+            "type": "ngram",
+            "min_gram": 1,
+            "max_gram": 2,
+            "token_chars": ["letter", "digit"]
+          }
+        },
         "analyzer": {
           "hx_name": {
             "type": "custom",
             "tokenizer": "keyword",
+            "filter": ["lowercase"]
+          },
+          "hx_gram": {
+            "type": "custom",
+            "tokenizer": "hx_gram_tok",
             "filter": ["lowercase"]
           }
         }
@@ -22,14 +35,20 @@
       "name": {
         "type": "text",
         "analyzer": "hx_name",
-        "fields": {"keyword": {"type": "keyword", "ignore_above": 512}}
+        "fields": {
+          "keyword": {"type": "keyword", "ignore_above": 512},
+          "gram": {"type": "text", "analyzer": "hx_gram"}
+        }
       },
       "short_name": {"type": "keyword", "ignore_above": 512},
       "code": {"type": "keyword", "ignore_above": 256},
       "aliases": {
         "type": "text",
         "analyzer": "hx_name",
-        "fields": {"keyword": {"type": "keyword", "ignore_above": 512}}
+        "fields": {
+          "keyword": {"type": "keyword", "ignore_above": 512},
+          "gram": {"type": "text", "analyzer": "hx_gram"}
+        }
       },
       "codes": {"type": "keyword"},
       "version": {"type": "integer"},
