@@ -39,7 +39,13 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from huaxia.context_client import DifyContextClient
+from huaxia.bond_parser import (
+    BOND_BUSINESS_COLUMNS,
+    build_bond_business_rows,
+    build_bond_parser_driver,
+)
+from huaxia.context_client import DifyContextClient, DifyRunError
+from huaxia.es_sync_fuzzy import EsFuzzyService
 from huaxia.session_dispatcher import derive_session_key, run_spot_bond_sessions
 from scripts.build_and_test_multi_quote_single_reply import build_cases as build_mq_cases, evaluate_cases as evaluate_mq_cases
 from scripts.export_excel_results import NS, RNS, Workbook, colname
@@ -181,14 +187,27 @@ class SpotBondDifyClient(DifyContextClient):
             info['_workflow_name_notice'] = f'configured={self.workflow_name!r}, actual={actual_name!r}'
         return info
 
+    # 上游大模型临时不可用（本地测试经 ibquote shim 转调 dify-test 大模型，shim 只允许 2 个并发，超出即 503 SHIM_BUSY）：
+    # 只对“工作流已运行但 LLM 节点上游临时失败”（DifyRunError）按退避重试；HTTP 传输层错误由基类自己的 3 次上限处理，不叠加。
+    _TRANSIENT_MARKERS = ('SHIM_BUSY', 'status code 502', 'status code 503', 'status code 504', 'status code 429')
+
     def parse(self, message, state=None, history=None, image_paths=None, master_data=None):
-        return super().parse(
-            message,
-            state=state,
-            history=history,
-            image_paths=image_paths,
-            master_data=master_data,
-        )
+        attempts = int(os.environ.get('SPOT_BATCH_DIFY_RETRIES') or 8)
+        delay = 2.0
+        for i in range(attempts):
+            try:
+                return super().parse(
+                    message,
+                    state=state,
+                    history=history,
+                    image_paths=image_paths,
+                    master_data=master_data,
+                )
+            except DifyRunError as exc:
+                if i == attempts - 1 or not any(mk in str(exc) for mk in self._TRANSIENT_MARKERS):
+                    raise
+                time.sleep(delay)
+                delay = min(30.0, delay * 2)
 
 
 def _setup_batch_logger(output_dir: Path) -> logging.Logger:
@@ -564,10 +583,12 @@ def run_batch(
 
     raw_mode = mode
     if raw_mode == 'auto':
-        env_m = (os.environ.get('DIFY_SPOT_BOND_MODE') or os.environ.get('ENGINE_MODE') or 'auto').strip().lower()
+        env_m = (os.environ.get('DIFY_SPOT_BOND_MODE') or os.environ.get('SPOT_ENGINE_DRIVER') or os.environ.get('ENGINE_MODE') or 'auto').strip().lower()
         if env_m == 'dsl':
             env_m = 'local'
-        if env_m in ('dify', 'local'):
+        elif env_m == 'msg_parser':
+            env_m = 'bond_parser'
+        if env_m in ('dify', 'local', 'bond_parser'):
             raw_mode = env_m
     if raw_mode == 'dsl':
         raw_mode = 'local'
@@ -582,6 +603,8 @@ def run_batch(
     dify_client = None
     dify_pre_main = None
     dify_app_info = None
+    bond_driver = None
+    bond_step_handler = None
     _, dsl_sha256 = _compile_dify_pre_node(dsl_path)
     if effective_mode == 'dify':
         dify_client = SpotBondDifyClient(
@@ -602,6 +625,38 @@ def run_batch(
             max_workers,
             dify_timeout,
         )
+    elif effective_mode == 'bond_parser':
+        bond_driver = build_bond_parser_driver()
+        bp_histories: dict[str, list[dict]] = {}
+        bp_hist_lock = threading.Lock()
+
+        def _bond_parser_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
+            conv_key = derive_session_key(message)
+            with bp_hist_lock:
+                hist_slice = list(bp_histories.get(conv_key, ()))
+            prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
+            wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
+            drv_res = bond_driver.parse(wire_msg, prev_state, hist_slice)
+            eng_out = drv_res.engine_out
+            is_blocked = eng_out.get('processing_status') == 'security_blocked'
+            if is_blocked:
+                next_st = prev_state_json or '{}'
+            else:
+                next_st = json.dumps(eng_out.get('state', {}), ensure_ascii=False, allow_nan=False)
+                with bp_hist_lock:
+                    arr = bp_histories.setdefault(conv_key, [])
+                    arr.append(wire_msg)
+                    if len(arr) > 16:
+                        del arr[:-16]
+            clean_res = {k: v for k, v in eng_out.items() if k != 'state'}
+            clean_res['_parser_meta'] = {
+                'parser_trace': drv_res.parser_trace,
+                'review_flags': drv_res.review_flags,
+            }
+            return clean_res, next_st
+
+        bond_step_handler = _bond_parser_step
+        logger.info('bond_parser_engine_ready | driver=%s workers=%d', getattr(bond_driver, 'mode', 'embedded'), max_workers)
     else:
         dify_pre_main, dsl_sha256 = _compile_dify_pre_node(dsl_path)
         logger.info('local_dify_node_engine_ready | dsl=%s sha256=%s workers=%d', dsl_path.name, dsl_sha256[:16], max_workers)
@@ -638,7 +693,20 @@ def run_batch(
         partial_runs_path.unlink(missing_ok=True)
 
     run_records: list[dict] = []
+    business_table_rows: list[dict] = []
     msg_table_rows: list[dict] = []
+    fast_path_msg_count = 0
+    risk_flagged_msg_count = 0
+    es_fuzzy_svc = EsFuzzyService(
+        sync_dir=ROOT / 'datasets/es_sync_samples',
+        storage_path=output_dir / '.batch_es_master_cache.json',
+        preserve_existing=True,
+    )
+    try:
+        if (es_fuzzy_svc.status_snapshot().get('total_entities') or 0) == 0 and (ROOT / 'datasets/es_sync_samples').is_dir():
+            es_fuzzy_svc.sync_from_directory(replace_type=False, push_remote=False)
+    except Exception:
+        pass
     core_walkthrough_rows: list[dict] = []
     full30_session_rows: list[dict] = []
     quote_detail_rows: list[dict] = []
@@ -727,6 +795,7 @@ def run_batch(
             max_workers=max_workers,
             dsl_pre_fn=dify_pre_main,
             dify_client=dify_client,
+            step_handler=bond_step_handler,
             session_key_fn=derive_session_key,
             on_step_done=_on_step_done,
             halt_session_on_error=True,
@@ -767,7 +836,35 @@ def run_batch(
         exec_counts[step_exec] += 1
         raw_result = step_out['result']
         dify_proof = raw_result.get('_dify_proof') if isinstance(raw_result, dict) else None
-        result = {k: v for k, v in raw_result.items() if k != '_dify_proof'}
+        parser_meta = raw_result.get('_parser_meta') if isinstance(raw_result, dict) else None
+        result = {k: v for k, v in raw_result.items() if k not in ('_dify_proof', '_parser_meta')}
+        p_trace = (parser_meta or {}).get('parser_trace') or {'fast_path': effective_mode != 'dify'}
+        r_flags = (parser_meta or {}).get('review_flags') or []
+        if bool(p_trace.get('fast_path', True)):
+            fast_path_msg_count += 1
+        if r_flags or p_trace.get('risk_flags'):
+            risk_flagged_msg_count += 1
+        try:
+            state_for_biz = json.loads(step_out.get('state_json') or '{}')
+        except Exception:
+            state_for_biz = {}
+        biz_items = build_bond_business_rows(
+            {**result, 'state': state_for_biz},
+            message=msg,
+            parser_trace=p_trace,
+            review_flags=r_flags,
+            fuzzy_service=es_fuzzy_svc,
+        )
+        speaker_lbl = '我方' if msg.get('message_direction') == 'sent' else '对方'
+        for b_it in biz_items:
+            business_table_rows.append({
+                'source_sheet': msg.get('source_sheet') or 'custom',
+                'session_pair': sess_pair,
+                'session_seq': sess_seq,
+                'speaker_role': speaker_lbl,
+                'raw_text': str(msg.get('raw_text') or '')[:CELL_CHAR_LIMIT],
+                **b_it,
+            })
         analysis = result['message_analysis']
         sh_name = msg.get('source_sheet') or 'custom'
         status_counts[result['processing_status']] += 1
@@ -889,33 +986,41 @@ def run_batch(
         # 核心三大多轮会话 Sheet 演进对照表（case1.0-0401 / case2.0-0410 / 全流程3.0case）
         # 严格按「本消息命中询价单 -> 本消息产出报价单 -> 本消息模糊询盘 -> 本消息成交单 -> 无实体留空」选取主实体，严禁回退覆盖为无关旧活跃询价！
         if sh_name in ('case1.0-0401', 'case2.0-0410', '全流程3.0case'):
-            focus_inq = None
-            if analysis.get('target_inquiry_ids'):
-                tid0 = analysis['target_inquiry_ids'][0]
-                focus_inq = next(
-                    (x for x in [*result['current_results'], *result['final_results']] if x['inquiry_id'] == tid0),
-                    None,
-                )
+            matched_inqs: list[dict] = []
+            all_res_inqs = [*result['current_results'], *result['final_results']]
+            seen_walk_iids: set[str] = set()
+            for tid in (analysis.get('target_inquiry_ids') or []):
+                if tid in seen_walk_iids:
+                    continue
+                found_inq = next((x for x in all_res_inqs if x.get('inquiry_id') == tid), None)
+                if found_inq is not None:
+                    matched_inqs.append(found_inq)
+                    seen_walk_iids.add(tid)
             q_list = result.get('quote_results') or []
             fz_list = result.get('fuzzy_inquiry_results') or []
             dl_list = result.get('deal_results') or []
 
-            if focus_inq is not None:
-                ff = focus_inq['fields']
-                pfid = focus_inq.get('parent_fuzzy_inquiry_id') or ff.get('parent_fuzzy_inquiry_id')
-                ent_id = f"{focus_inq['inquiry_id']} (源自 {pfid})" if pfid else focus_inq['inquiry_id']
-                b_code = ff.get('bond_code') or ''
-                b_mkt = ff.get('market') or ''
-                b_name = ff.get('bond_name') or ''
-                our_d = ff.get('our_direction') or ''
-                y_val = ff.get('yield_pct')
-                cy_val = ff.get('counter_yield_pct')
-                v_val = ff.get('volume_wan')
-                cv_val = ff.get('counter_volume_wan')
-                fv_val = ff.get('filled_volume_wan')
-                st_val = focus_inq['status']
-                acc_val = ff.get('our_account_raw') or ''
-                set_val = ff.get('settlement_raw') or ''
+            walk_specs: list[tuple] = []
+            if matched_inqs:
+                for focus_inq in matched_inqs:
+                    ff = focus_inq['fields']
+                    pfid = focus_inq.get('parent_fuzzy_inquiry_id') or ff.get('parent_fuzzy_inquiry_id')
+                    ent_id = f"{focus_inq['inquiry_id']} (源自 {pfid})" if pfid else focus_inq['inquiry_id']
+                    walk_specs.append((
+                        ent_id,
+                        ff.get('bond_code') or '',
+                        ff.get('market') or '',
+                        ff.get('bond_name') or '',
+                        ff.get('our_direction') or '',
+                        ff.get('yield_pct'),
+                        ff.get('counter_yield_pct'),
+                        ff.get('volume_wan'),
+                        ff.get('counter_volume_wan'),
+                        ff.get('filled_volume_wan'),
+                        focus_inq['status'],
+                        ff.get('our_account_raw') or '',
+                        ff.get('settlement_date_display') or ff.get('settlement_raw') or '',
+                    ))
             elif q_list:
                 q0 = q_list[0]
                 ff = q0['fields']
@@ -928,82 +1033,90 @@ def run_batch(
                     ent_id = f"{q0['quote_id']}..{q_list[-1]['quote_id']} (共{len(q_list)}条)" + (f" [关联 {pfid}]" if pfid else '')
                     b_code = ', '.join(x['fields'].get('bond_code') or '-' for x in q_list[:3]) + (f' 等{len(q_list)}只' if len(q_list) > 3 else '')
                     b_name = ', '.join(x['fields'].get('bond_name') or '-' for x in q_list[:3]) + (f' 等{len(q_list)}只' if len(q_list) > 3 else '')
-                b_mkt = ff.get('market') or ''
-                our_d = ff.get('quote_side') or ''
-                y_val = ff.get('bid_yield_pct')
-                cy_val = ff.get('ofr_yield_pct') if ff.get('ofr_yield_pct') is not None else ff.get('yield_pct')
-                v_val = ff.get('bid_volume_wan')
-                cv_val = ff.get('ofr_volume_wan') if ff.get('ofr_volume_wan') is not None else ff.get('volume_wan')
-                fv_val = None
-                st_val = 'candidate_quote' if pfid else 'quote_only'
-                acc_val = ''
-                set_val = ff.get('settlement_raw') or ''
+                walk_specs.append((
+                    ent_id,
+                    b_code,
+                    ff.get('market') or '',
+                    b_name,
+                    ff.get('quote_side') or '',
+                    ff.get('bid_yield_pct'),
+                    ff.get('ofr_yield_pct') if ff.get('ofr_yield_pct') is not None else ff.get('yield_pct'),
+                    ff.get('bid_volume_wan'),
+                    ff.get('ofr_volume_wan') if ff.get('ofr_volume_wan') is not None else ff.get('volume_wan'),
+                    None,
+                    'candidate_quote' if pfid else 'quote_only',
+                    '',
+                    ff.get('settlement_date_display') or ff.get('settlement_raw') or '',
+                ))
             elif fz_list:
                 fz0 = fz_list[0]
                 ff = fz0['fields']
-                ent_id = fz0['fuzzy_inquiry_id']
-                b_code = ''
-                b_mkt = ''
-                b_name = f"[模糊询盘] 品种:{ff.get('category')} (寻{ff.get('seeking_side')})"
-                our_d = ff.get('our_direction') or ''
-                y_val, cy_val, v_val, cv_val, fv_val = None, None, None, None, None
-                st_val = fz0.get('status') or 'open'
-                acc_val = ''
-                set_val = ''
+                walk_specs.append((
+                    fz0['fuzzy_inquiry_id'],
+                    '',
+                    '',
+                    f"[模糊询盘] 品种:{ff.get('category')} (寻{ff.get('seeking_side')})",
+                    ff.get('our_direction') or '',
+                    None, None, None, None, None,
+                    fz0.get('status') or 'open',
+                    '',
+                    '',
+                ))
             elif dl_list:
-                dl0 = dl_list[0]
-                ff = dl0['fields']
-                ent_id = dl0['deal_id']
-                b_code = ff.get('bond_code') or ''
-                b_mkt = ff.get('market') or ''
-                b_name = ff.get('bond_name') or ''
-                our_d = ff.get('our_direction') or ''
-                y_val = ff.get('yield_pct')
-                cy_val = None
-                v_val = ff.get('volume_wan')
-                cv_val = None
-                fv_val = ff.get('volume_wan')
-                st_val = dl0.get('status') or 'confirmed'
-                acc_val = ''
-                set_val = ff.get('clearing_time') or ff.get('settlement_raw') or ''
+                for dl_it in dl_list:
+                    ff = dl_it['fields']
+                    walk_specs.append((
+                        dl_it['deal_id'],
+                        ff.get('bond_code') or '',
+                        ff.get('market') or '',
+                        ff.get('bond_name') or '',
+                        ff.get('our_direction') or '',
+                        ff.get('yield_pct'),
+                        None,
+                        ff.get('volume_wan'),
+                        None,
+                        ff.get('volume_wan'),
+                        dl_it.get('status') or 'confirmed',
+                        '',
+                        ff.get('settlement_date_display') or ff.get('clearing_time') or ff.get('settlement_raw') or '',
+                    ))
             else:
-                ent_id, b_code, b_mkt, b_name, our_d = '', '', '', '', ''
-                y_val, cy_val, v_val, cv_val, fv_val = None, None, None, None, None
-                st_val, acc_val, set_val = '', '', ''
+                walk_specs.append(('', '', '', '', '', None, None, None, None, None, '', '', ''))
 
-            walk_row = {
-                'source_sheet': 'case2.0-0410 (对应case2.0-0401)' if sh_name == 'case2.0-0410' else sh_name,
-                'source_cell': msg['source_cell'],
-                'session_pair': sess_pair,
-                'session_seq': sess_seq,
-                'case_id': msg.get('case_id'),
-                'step_index': msg.get('step_no'),
-                'message_time': msg.get('message_time') or '',
-                'message_direction': '本方' if msg.get('message_direction') == 'sent' else '对手方',
-                'raw_text': chunked_raw_text,
-                'message_intents': ', '.join(result['message_intents']),
-                'entity_id': ent_id,
-                'attribution_level': analysis['attribution_level'],
-                'attribution_reason': flat_row['attribution_reason'],
-                'bond_code': b_code,
-                'market': b_mkt,
-                'bond_name': b_name,
-                'our_direction': our_d,
-                'yield_pct': y_val,
-                'counter_yield_pct': cy_val,
-                'volume_wan': v_val,
-                'counter_volume_wan': cv_val,
-                'filled_volume_wan': fv_val,
-                'inquiry_status': st_val,
-                'our_account_raw': acc_val,
-                'settlement_raw': set_val,
-                'shorthand_summary': chunked_sh_summary,
-                'amendment_summary': chunked_am_summary,
-                'reference_test_text': chunked_ref_text or chunked_qa_note,
-            }
-            core_walkthrough_rows.append(walk_row)
-            if sh_name == '全流程3.0case':
-                full30_session_rows.append(walk_row)
+            for (ent_id, b_code, b_mkt, b_name, our_d, y_val, cy_val, v_val, cv_val, fv_val, st_val, acc_val, set_val) in walk_specs:
+                walk_row = {
+                    'source_sheet': 'case2.0-0410 (对应case2.0-0401)' if sh_name == 'case2.0-0410' else sh_name,
+                    'source_cell': msg['source_cell'],
+                    'session_pair': sess_pair,
+                    'session_seq': sess_seq,
+                    'case_id': msg.get('case_id'),
+                    'step_index': msg.get('step_no'),
+                    'message_time': msg.get('message_time') or '',
+                    'message_direction': '本方' if msg.get('message_direction') == 'sent' else '对手方',
+                    'raw_text': chunked_raw_text,
+                    'message_intents': ', '.join(result['message_intents']),
+                    'entity_id': ent_id,
+                    'attribution_level': analysis['attribution_level'],
+                    'attribution_reason': flat_row['attribution_reason'],
+                    'bond_code': b_code,
+                    'market': b_mkt,
+                    'bond_name': b_name,
+                    'our_direction': our_d,
+                    'yield_pct': y_val,
+                    'counter_yield_pct': cy_val,
+                    'volume_wan': v_val,
+                    'counter_volume_wan': cv_val,
+                    'filled_volume_wan': fv_val,
+                    'inquiry_status': st_val,
+                    'our_account_raw': acc_val,
+                    'settlement_raw': set_val,
+                    'shorthand_summary': chunked_sh_summary,
+                    'amendment_summary': chunked_am_summary,
+                    'reference_test_text': chunked_ref_text or chunked_qa_note,
+                }
+                core_walkthrough_rows.append(walk_row)
+                if sh_name == '全流程3.0case':
+                    full30_session_rows.append(walk_row)
 
         # 逐笔格式化报价明细
         for idx, q in enumerate(result['quote_results'], 1):
@@ -1158,6 +1271,16 @@ def run_batch(
         },
         {
             'category': '全局概览',
+            'metric': '业务可感知解析记录数 / 规则直出率 / 风险标记数',
+            'count': len(business_table_rows),
+            'detail': (
+                f"业务可感知输出 {len(business_table_rows)} 条（行情/询价/成交） | "
+                f"纯规则直出 {fast_path_msg_count}/{len(messages)} 条 | "
+                f"冲突风险标记 {risk_flagged_msg_count} 条"
+            ),
+        },
+        {
+            'category': '全局概览',
             'metric': 'Dify 工作流 DSL SHA256',
             'count': 1,
             'detail': f'dify/huaxia-spot-bond-context.yml ({dsl_sha256})',
@@ -1191,6 +1314,19 @@ def run_batch(
     )
     src_info = f'数据源：datasets/spot_bond/现券语料验证场景.xlsx｜工作流：dify/huaxia-spot-bond-context.yml｜生成时间：{datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}'
 
+    biz_sheet_columns = [
+        ('source_sheet', '源工作表'),
+        ('session_pair', '会话(a1-b1)'),
+        ('session_seq', '会话内轮次'),
+        ('speaker_role', '发言方'),
+        ('raw_text', '消息原文'),
+        *BOND_BUSINESS_COLUMNS,
+    ]
+    biz_sheet_note = (
+        '精简业务可感知解析表：仅保留意图分类(行情/询价/成交)、子意图、涉及债券简称与代码(含双向模糊补全)、'
+        '我方与对手方报价(保留两位小数四舍五入)/报价形式(收益率/净价/全价)/报量、独立成交ID及成交六要素(方向/价含形式/量/对手方/行权标注/换算清算日)、执行路径与冲突风险标记。'
+    )
+
     wb = Workbook('华夏理财现券语料跑批结果')
     wb.sheet(
         '跑批统计汇总',
@@ -1199,6 +1335,14 @@ def run_batch(
         note=notice,
         source=src_info,
         freeze=2,
+    )
+    wb.sheet(
+        '业务可感知解析结果',
+        biz_sheet_columns,
+        business_table_rows,
+        note=biz_sheet_note,
+        source=src_info,
+        freeze=4,
     )
     wb.sheet(
         '逐消息解析明细',
@@ -1430,6 +1574,35 @@ def run_batch(
     )
     wb.save(report_xlsx)
 
+    # 独立导出精简纯净版『现券语料_业务可感知解析结果.xlsx』（仅含汇总与业务可感知字段，剔除内部调试冗余列）
+    biz_report_name = 'spot_bond_business_results.xlsx' if use_english_output else '现券语料_业务可感知解析结果.xlsx'
+    biz_report_xlsx = _writable_xlsx_path(output_dir / biz_report_name)
+    wb_biz = Workbook('华夏理财现券业务可感知解析结果')
+    wb_biz.sheet(
+        '跑批统计汇总',
+        [('category', '统计维度'), ('metric', '指标项'), ('count', '数量'), ('detail', '明细说明')],
+        summary_rows,
+        note=biz_sheet_note,
+        source=src_info,
+        freeze=2,
+    )
+    wb_biz.sheet(
+        '业务可感知解析结果',
+        biz_sheet_columns,
+        business_table_rows,
+        note=biz_sheet_note,
+        source=src_info,
+        freeze=4,
+    )
+    wb_biz.save(biz_report_xlsx)
+    verify_biz_report = verify_xlsx(biz_report_xlsx)
+    if bond_driver is not None:
+        bond_driver.close()
+    try:
+        (output_dir / '.batch_es_master_cache.json').unlink(missing_ok=True)
+    except Exception:
+        pass
+
     # 同步导出在原表右侧追加解析结果列的对照工作簿
     appended_xlsx = None
     append_info = {}
@@ -1465,6 +1638,9 @@ def run_batch(
         'total_amendments': sum(st['amendments'] for st in sheet_stats.values()),
         'total_shorthands': sum(st['shorthands'] for st in sheet_stats.values()),
         'total_deals': len(deal_detail_rows),
+        'total_business_rows': len(business_table_rows),
+        'fast_path_messages': fast_path_msg_count,
+        'risk_flagged_messages': risk_flagged_msg_count,
         'processing_status_distribution': dict(status_counts),
         'concurrency_audit': {
             k: v for k, v in concurrency_audit.items() if k != 'execution_order_per_session'
@@ -1482,11 +1658,13 @@ def run_batch(
         'outputs': {
             'runs_jsonl': _rel_or_name(runs_path),
             'report_xlsx': _rel_or_name(report_xlsx),
+            'business_report_xlsx': _rel_or_name(biz_report_xlsx),
             'appended_source_xlsx': _rel_or_name(appended_xlsx),
             'batch_log': _rel_or_name(output_dir / 'spot-bond-batch.log'),
         },
         'verification': {
             'report_xlsx': verify_report,
+            'business_report_xlsx': verify_biz_report,
             'appended_source_xlsx': {**verify_appended, **append_info},
         },
     }
@@ -1509,9 +1687,9 @@ def main(argv=None) -> int:
     parser.add_argument('--env-file', type=Path, help='可选环境变量配置文件（如 spot-bond.env 或 msg_receiver.env）')
     parser.add_argument(
         '--mode',
-        choices=('auto', 'dify', 'local', 'dsl'),
+        choices=('auto', 'dify', 'local', 'dsl', 'bond_parser'),
         default='auto',
-        help='执行模式：dify=调用已发布的 Dify 1.18 工作流接口；local/dsl=执行本地 Dify DSL 节点；auto=按 env 或 URL/Key 自动选择',
+        help='执行模式：bond_parser=独立现券解析引擎；dify=调用已发布的 Dify 1.18 工作流接口；local/dsl=执行本地 Dify DSL 节点；auto=自动选择',
     )
     parser.add_argument('--dify-base-url', help='已发布现券 Dify 1.18 应用 API 地址（含 /v1，如 http://127.0.0.1:8080/v1）')
     parser.add_argument('--dify-api-key', help='已发布现券 Dify 1.18 应用 API Key（app-...，可灵活指向任意现券工作流）')

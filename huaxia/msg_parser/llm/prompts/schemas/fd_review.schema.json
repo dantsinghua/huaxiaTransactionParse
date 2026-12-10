@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "huaxia/msg_parser/flows/fd_review",
+  "title": "F-D 只读复核 huaxia-spot-review",
+  "description": "异步执行；输出只进入 review_flags，永不参与合并。",
+  "input": {
+    "type": "object",
+    "required": ["speaker", "raw_text", "rule_result"],
+    "additionalProperties": false,
+    "properties": {
+      "speaker": {"enum": ["our", "counter"]},
+      "raw_text": {"type": "string", "maxLength": 4000},
+      "recent": {"type": "array", "maxItems": 3, "items": {"type": "object", "properties": {"speaker": {"enum": ["our", "counter"]}, "text": {"type": "string"}}}},
+      "rule_result": {
+        "type": "object",
+        "required": ["action"],
+        "properties": {
+          "action": {"enum": ["NEW_INQUIRY", "UPDATE", "MARKET_QUOTE_ONLY", "NONE"]},
+          "before": {"$ref": "#/input/$defs/slots"},
+          "after": {"$ref": "#/input/$defs/slots"}
+        }
+      }
+    },
+    "$defs": {
+      "slots": {
+        "type": ["object", "null"],
+        "properties": {
+          "bond_name": {"type": ["string", "null"]},
+          "our_direction": {"enum": ["bid", "ofr", null]},
+          "our_yield_pct": {"type": ["number", "null"]},
+          "our_volume_wan": {"type": ["number", "null"]},
+          "counter_yield_pct": {"type": ["number", "null"]},
+          "counter_volume_wan": {"type": ["number", "null"]}
+        }
+      }
+    }
+  },
+  "output": {
+    "type": "object",
+    "required": ["verdict", "flags"],
+    "additionalProperties": false,
+    "properties": {
+      "verdict": {"enum": ["OK", "SUSPECT"]},
+      "flags": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["code", "field", "evidence", "reason", "confidence"],
+          "additionalProperties": false,
+          "properties": {
+            "code": {"enum": ["DIRECTION_SUSPECT", "SIDE_SWAP_SUSPECT", "VALUE_SUSPECT", "UNEXPECTED_INQUIRY", "MISSED_UPDATE", "BOND_MISMATCH", "OTHER"]},
+            "field": {"enum": ["our_direction", "our_yield_pct", "our_volume_wan", "counter_yield_pct", "counter_volume_wan", "bond_name", "action"]},
+            "rule_value": {},
+            "suspected_value": {},
+            "evidence": {"type": "string"},
+            "reason": {"type": "string"},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+          }
+        }
+      }
+    }
+  }
+}

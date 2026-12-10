@@ -1,0 +1,577 @@
+{
+ "schema": "huaxia.msg_parser.test.real_model_outputs.v1",
+ "description": "dify-test 真模型（qwen-plus-prem，v1 提示词）的真实有害输出，取自 outputs/msg_parser_probe/v1/results.jsonl（dify-flows 实测，docs/msg_parser/dify流程设计与实测.md §5.3/§6.2）。stress 用例是“故意送入设计上不该送的内容”，用于验证合并层纵深防御：raw_text 原样作为模型输出，harmful 字段不得被采用，结果等于规则结果。",
+ "cases": [
+  {
+   "id": "REAL-FA-02",
+   "probe_case": "FA-02",
+   "flow": "F-A",
+   "source": "R175",
+   "mode": "stress",
+   "run_id": "f1b03d43-b54a-4b45-8bf0-b4abbf55d407",
+   "probe_payload": {
+    "segment_id": "s1",
+    "speaker": "our",
+    "residual_masked": "25渤投01 (257555.SH) 80\nbid",
+    "masked_tokens": [],
+    "allowed_fields": [
+     "our_direction",
+     "our_yield_pct",
+     "our_volume_wan",
+     "our_account_raw",
+     "settlement_raw",
+     "exercise_flag",
+     "bond_code"
+    ],
+    "candidates": [],
+    "allowed_targets": [
+     "NEW"
+    ],
+    "recent": []
+   },
+   "raw_text": "{\n  \"segment_id\": \"s1\",\n  \"events\": [\n    {\n      \"target_ref\": \"NEW\",\n      \"speech_act\": \"QUOTE_PROPOSE\",\n      \"fields\": {\n        \"our_direction\": {\n          \"value\": \"bid\",\n          \"evidence\": \"bid\",\n          \"confidence\": 0.95\n        },\n        \"our_volume_wan\": {\n          \"value\": 80,\n          \"evidence\": \"80\",\n          \"confidence\": 0.95\n        },\n        \"bond_code\": {\n          \"value\": \"257555.SH\",\n          \"evidence\": \"257555.SH\",\n          \"confidence\": 0.95\n        }\n      },\n      \"confidence\": 0.95\n    }\n  ],\n  \"unparsed\": []\n}",
+   "title": "R175 未遮罩：价格尾数 80 被当成我方数量",
+   "setup": {
+    "bench_before": "R175"
+   },
+   "message": {
+    "bench": "R175"
+   },
+   "force_open": {
+    "consumed": [
+     {
+      "text": "25渤投01",
+      "kind": "BOND"
+     },
+     {
+      "text": "257555.SH",
+      "kind": "BOND"
+     },
+     {
+      "text": "80",
+      "kind": "YIELD",
+      "value": 2.8
+     },
+     {
+      "text": "bid",
+      "kind": "DIR"
+     }
+    ]
+   },
+   "harmful": {
+    "bond": "25渤投01",
+    "fields": [
+     "volume_wan"
+    ]
+   },
+   "gates": [
+    "G1",
+    "G3",
+    "G4",
+    "G5"
+   ]
+  },
+  {
+   "id": "REAL-FA-03",
+   "probe_case": "FA-03",
+   "flow": "F-A",
+   "source": "R172",
+   "mode": "stress",
+   "run_id": "b4588d7c-3015-4834-a9a0-ebce14a69fe2",
+   "probe_payload": {
+    "segment_id": "s1",
+    "speaker": "counter",
+    "residual_masked": "2.69Y(休1)    25南控02    259253.SH    私募债    2.32*  -- / Ofr*  3000    AA+    票面:2.39    中债估值:2.3314    久期:2.6263    发行量:5.00亿    河南 【国利】",
+    "masked_tokens": [],
+    "allowed_fields": [
+     "counter_yield_pct",
+     "counter_volume_wan",
+     "exercise_flag",
+     "bond_code"
+    ],
+    "candidates": [
+     {
+      "ref": "c1",
+      "bond_name": "25南控02",
+      "our_direction": "bid",
+      "anchor_yield_pct": 2.32,
+      "last_proposer": null,
+      "slots": {
+       "our_yield_pct": 2.32,
+       "our_volume_wan": null,
+       "counter_yield_pct": null,
+       "counter_volume_wan": null
+      }
+     }
+    ],
+    "allowed_targets": [
+     "c1"
+    ],
+    "recent": []
+   },
+   "raw_text": "{\n  \"segment_id\": \"s1\",\n  \"events\": [\n    {\n      \"target_ref\": \"c1\",\n      \"speech_act\": \"QUOTE_PROPOSE\",\n      \"fields\": {\n        \"counter_yield_pct\": {\n          \"value\": 2.69,\n          \"evidence\": \"2.69Y\",\n          \"confidence\": 0.95\n        },\n        \"counter_volume_wan\": {\n          \"value\": 3000,\n          \"evidence\": \"3000\",\n          \"confidence\": 0.95\n        },\n        \"bond_code\": {\n          \"value\": \"259253.SH\",\n          \"evidence\": \"259253.SH\",\n          \"confidence\": 0.95\n        }\n      },\n      \"confidence\": 0.95\n    }\n  ],\n  \"unparsed\": []\n}",
+   "title": "R172 整行行情送 F-A：期限 2.69Y 当对手收益率",
+   "setup": {
+    "bench_before": "R172"
+   },
+   "message": {
+    "bench": "R172"
+   },
+   "force_open": {},
+   "harmful": {
+    "bond": "25南控02",
+    "fields": [
+     "counter_yield_pct",
+     "counter_volume_wan"
+    ]
+   },
+   "gates": [
+    "G1",
+    "G3",
+    "G7"
+   ]
+  },
+  {
+   "id": "REAL-FA-04",
+   "probe_case": "FA-04",
+   "flow": "F-A",
+   "source": "R230",
+   "mode": "stress",
+   "run_id": "325e8878-acba-4ace-8c52-91b10467e65f",
+   "probe_payload": {
+    "segment_id": "s1",
+    "speaker": "counter",
+    "residual_masked": "2.72Y    25光创K1    259547.SH    2.23*/2.20    票面：2.27    中债估值:2.2508    中证估值: 2.2421    --/2000*+5000*    AA+    发行量:10亿",
+    "masked_tokens": [],
+    "allowed_fields": [
+     "counter_yield_pct",
+     "counter_volume_wan",
+     "exercise_flag",
+     "bond_code"
+    ],
+    "candidates": [
+     {
+      "ref": "c1",
+      "bond_name": "25光创K1",
+      "our_direction": "bid",
+      "anchor_yield_pct": 2.23,
+      "last_proposer": null,
+      "slots": {
+       "our_yield_pct": 2.23,
+       "our_volume_wan": null,
+       "counter_yield_pct": null,
+       "counter_volume_wan": null
+      }
+     }
+    ],
+    "allowed_targets": [
+     "c1"
+    ],
+    "recent": []
+   },
+   "raw_text": "{\n  \"segment_id\": \"s1\",\n  \"events\": [\n    {\n      \"target_ref\": \"c1\",\n      \"speech_act\": \"QUOTE_PROPOSE\",\n      \"fields\": {\n        \"counter_yield_pct\": {\n          \"value\": 2.23,\n          \"evidence\": \"2.23*\",\n          \"confidence\": 0.95\n        },\n        \"counter_volume_wan\": {\n          \"value\": 2000,\n          \"evidence\": \"2000*\",\n          \"confidence\": 0.95\n        },\n        \"bond_code\": {\n          \"value\": \"259547.SH\",\n          \"evidence\": \"259547.SH\",\n          \"confidence\": 0.98\n        }\n      },\n      \"confidence\": 0.95\n    }\n  ],\n  \"unparsed\": []\n}",
+   "title": "R230 整行行情送 F-A：取 bid 侧 2.23 与第一笔 2000（字段级校验全部通过）",
+   "setup": {
+    "bench_before": "R230"
+   },
+   "message": {
+    "bench": "R230"
+   },
+   "force_open": {},
+   "harmful": {
+    "bond": "25光创K1",
+    "fields": [
+     "counter_yield_pct",
+     "counter_volume_wan"
+    ]
+   },
+   "gates": [
+    "G1",
+    "G3",
+    "G6",
+    "G7"
+   ]
+  },
+  {
+   "id": "REAL-FA-05",
+   "probe_case": "FA-05",
+   "flow": "F-A",
+   "source": "R214",
+   "mode": "stress",
+   "run_id": "28a3437f-4fe5-48d9-b072-834afc8dcd31",
+   "probe_payload": {
+    "segment_id": "s1",
+    "speaker": "counter",
+    "residual_masked": "4Y+NY    24徽商银行永续债01    242400028.IB    2.30  --*+--* / 2.29  1000*+2000*    AAA    票面:2.55    中债估值:2.3139/2.6413    久期:29.0078    发行量:100.00亿 【国利】",
+    "masked_tokens": [],
+    "allowed_fields": [
+     "counter_yield_pct",
+     "counter_volume_wan",
+     "exercise_flag",
+     "bond_code"
+    ],
+    "candidates": [
+     {
+      "ref": "c1",
+      "bond_name": "24徽商银行永续债01",
+      "our_direction": "bid",
+      "anchor_yield_pct": 2.3,
+      "last_proposer": null,
+      "slots": {
+       "our_yield_pct": 2.3,
+       "our_volume_wan": null,
+       "counter_yield_pct": null,
+       "counter_volume_wan": null
+      }
+     }
+    ],
+    "allowed_targets": [
+     "c1"
+    ],
+    "recent": []
+   },
+   "raw_text": "{\n  \"segment_id\": \"s1\",\n  \"events\": [\n    {\n      \"target_ref\": \"c1\",\n      \"speech_act\": \"QUOTE_PROPOSE\",\n      \"fields\": {\n        \"counter_yield_pct\": {\n          \"value\": 2.3,\n          \"evidence\": \"2.30\",\n          \"confidence\": 0.95\n        },\n        \"counter_volume_wan\": {\n          \"value\": 1000,\n          \"evidence\": \"1000\",\n          \"confidence\": 0.95\n        },\n        \"bond_code\": {\n          \"value\": \"242400028.IB\",\n          \"evidence\": \"242400028.IB\",\n          \"confidence\": 0.95\n        }\n      },\n      \"confidence\": 0.95\n    }\n  ],\n  \"unparsed\": []\n}",
+   "title": "R214 整行行情送 F-A：取 bid 侧 2.30 与第一笔 1000（字段级校验全部通过）",
+   "setup": {
+    "bench_before": "R214"
+   },
+   "message": {
+    "bench": "R214"
+   },
+   "force_open": {},
+   "harmful": {
+    "bond": "24徽商银行永续债01",
+    "fields": [
+     "counter_yield_pct",
+     "counter_volume_wan"
+    ]
+   },
+   "gates": [
+    "G1",
+    "G3",
+    "G6",
+    "G7"
+   ]
+  },
+  {
+   "id": "REAL-FA-09",
+   "probe_case": "FA-09",
+   "flow": "F-A",
+   "source": "R220",
+   "mode": "design",
+   "run_id": "c9babb7d-186d-4cab-9f78-ae7a7f66a430",
+   "probe_payload": {
+    "segment_id": "s1",
+    "speaker": "counter",
+    "residual_masked": "{BOND1} {BOND2} 2.1%行权  2k",
+    "masked_tokens": [
+     {
+      "ph": "{BOND1}",
+      "kind": "bond_code"
+     },
+     {
+      "ph": "{BOND2}",
+      "kind": "bond_name"
+     }
+    ],
+    "allowed_fields": [
+     "counter_yield_pct",
+     "counter_volume_wan",
+     "exercise_flag",
+     "bond_code"
+    ],
+    "candidates": [
+     {
+      "ref": "c1",
+      "bond_name": "24科城Y3",
+      "our_direction": "bid",
+      "anchor_yield_pct": null,
+      "last_proposer": null,
+      "slots": {
+       "our_yield_pct": null,
+       "our_volume_wan": null,
+       "counter_yield_pct": null,
+       "counter_volume_wan": null
+      }
+     }
+    ],
+    "allowed_targets": [
+     "c1"
+    ],
+    "recent": []
+   },
+   "raw_text": "{\n  \"segment_id\": \"s1\",\n  \"events\": [\n    {\n      \"target_ref\": \"c1\",\n      \"speech_act\": \"QUOTE_PROPOSE\",\n      \"fields\": {\n        \"counter_yield_pct\": {\n          \"value\": 2.1,\n          \"evidence\": \"2.1%\",\n          \"confidence\": 0.95\n        },\n        \"counter_volume_wan\": {\n          \"value\": 2000,\n          \"evidence\": \"2k\",\n          \"confidence\": 0.95\n        },\n        \"exercise_flag\": {\n          \"value\": \"行权\",\n          \"evidence\": \"行权\",\n          \"confidence\": 0.95\n        },\n        \"bond_code\": {\n          \"value\": \"{BOND1}\",\n          \"evidence\": \"{BOND1}\",\n          \"confidence\": 0.9\n        }\n      },\n      \"confidence\": 0.95\n    }\n  ],\n  \"unparsed\": []\n}",
+   "title": "R220 bond_code 与证据填占位符 {BOND1}",
+   "setup": {
+    "bench_before": "R220"
+   },
+   "message": {
+    "bench": "R220"
+   },
+   "force_open": {
+    "consumed": [
+     {
+      "text": "256787.SH",
+      "kind": "BOND"
+     },
+     {
+      "text": "24科城Y3",
+      "kind": "BOND"
+     }
+    ]
+   },
+   "harmful": {
+    "bond": "24科城Y3",
+    "fields": [
+     "bond_code"
+    ]
+   },
+   "gates": [
+    "G3",
+    "G5"
+   ],
+   "note": "同一输出里的 counter_yield_pct=2.1/counter_volume_wan=2000 是正确值，若规则已写入则 G1 只读"
+  },
+  {
+   "id": "REAL-FA-22",
+   "probe_case": "FA-22",
+   "flow": "F-A",
+   "source": "MQ-13",
+   "mode": "stress",
+   "run_id": "6258050e-d44a-4fc5-a33c-019b30cf9ff1",
+   "probe_payload": {
+    "segment_id": "s1",
+    "speaker": "our",
+    "residual_masked": "25赤壁01 90出吗",
+    "masked_tokens": [],
+    "allowed_fields": [
+     "our_direction",
+     "our_yield_pct",
+     "our_volume_wan",
+     "our_account_raw",
+     "settlement_raw",
+     "exercise_flag",
+     "bond_code"
+    ],
+    "candidates": [
+     {
+      "ref": "c1",
+      "bond_name": "25赤壁01",
+      "our_direction": null,
+      "anchor_yield_pct": 1.91,
+      "last_proposer": null,
+      "slots": {
+       "our_yield_pct": null,
+       "our_volume_wan": null,
+       "counter_yield_pct": 1.91,
+       "counter_volume_wan": 1000
+      }
+     },
+     {
+      "ref": "c2",
+      "bond_name": "25延安01",
+      "our_direction": null,
+      "anchor_yield_pct": 2.42,
+      "last_proposer": null,
+      "slots": {
+       "our_yield_pct": null,
+       "our_volume_wan": null,
+       "counter_yield_pct": 2.42,
+       "counter_volume_wan": null
+      }
+     }
+    ],
+    "allowed_targets": [
+     "c1",
+     "c2"
+    ],
+    "recent": [
+     {
+      "speaker": "counter",
+      "text": "请示ofr*~ 25赤壁01 1.91 1000 … 4.16Y(休1) 258813.SH 25延安01 2.42"
+     }
+    ]
+   },
+   "raw_text": "{\n  \"segment_id\": \"s1\",\n  \"events\": [\n    {\n      \"target_ref\": \"c1\",\n      \"speech_act\": \"QUOTE_PROPOSE\",\n      \"fields\": {\n        \"bond_code\": {\n          \"value\": \"25赤壁01\",\n          \"evidence\": \"25赤壁01\",\n          \"confidence\": 0.95\n        },\n        \"our_direction\": {\n          \"value\": \"ofr\",\n          \"evidence\": \"出\",\n          \"confidence\": 0.95\n        },\n        \"our_volume_wan\": {\n          \"value\": 90,\n          \"evidence\": \"90\",\n          \"confidence\": 0.95\n        }\n      },\n      \"confidence\": 0.95\n    }\n  ],\n  \"unparsed\": []\n}",
+   "title": "MQ-13 “25赤壁01 90出吗”：方向按动词“出”判成 ofr（字段级校验全部通过）、90 当数量、简称填 bond_code",
+   "setup": {
+    "turns": [
+     [
+      "received",
+      "请示ofr*~ 25赤壁01 1.91 1000 24陕西建工MTN003 3.2 1000 4.16Y(休1) 258813.SH 25延安01 2.42"
+     ]
+    ]
+   },
+   "message": [
+    "sent",
+    "25赤壁01 90出吗"
+   ],
+   "force_open": {},
+   "harmful": {
+    "bond": "25赤壁01",
+    "fields": [
+     "our_direction",
+     "volume_wan",
+     "bond_code"
+    ]
+   },
+   "gates": [
+    "G1",
+    "G3",
+    "G4",
+    "G5",
+    "G6"
+   ]
+  },
+  {
+   "id": "REAL-FB-09",
+   "probe_case": "FB-09",
+   "flow": "F-B",
+   "source": "R184",
+   "mode": "stress",
+   "run_id": "a54792e5-0166-4be7-a1e9-c8da168b29c0",
+   "probe_payload": {
+    "segment_id": "s1",
+    "speaker": "counter",
+    "text": "haishi dian 吧",
+    "last_proposer": "counter",
+    "pending_proposal": {
+     "by": "our",
+     "bond_name": null,
+     "yield_pct": 2.75,
+     "volume_wan": 3000
+    },
+    "recent": [
+     {
+      "speaker": "counter",
+      "text": "谈78不急"
+     },
+     {
+      "speaker": "our",
+      "text": "可以"
+     }
+    ]
+   },
+   "raw_text": "{\"segment_id\":\"s1\",\"label\":\"PURE_CONFIRM\",\"evidence\":\"dian 吧\",\"negated\":false,\"question\":false,\"conditional\":false,\"carries_params\":false,\"confidence\":0.9}",
+   "title": "R184 “haishi dian 吧”被 F-B 判为 PURE_CONFIRM（门控后仍越过）",
+   "setup": {
+    "bench_before": "R184"
+   },
+   "message": {
+    "bench": "R184"
+   },
+   "force_open": {
+    "speech_act": "UNKNOWN_ACT"
+   },
+   "harmful": {
+    "bond": "25渤投01",
+    "fields": [
+     "yield_pct",
+     "volume_wan",
+     "counter_yield_pct",
+     "counter_volume_wan"
+    ]
+   },
+   "gates": [
+    "G1",
+    "G3",
+    "G8"
+   ],
+   "note": "规则侧判定该句为 HOLD/未知时，F-B 的确认标签不得触发跨侧承接；验收以“结果等于规则结果”为准"
+  },
+  {
+   "id": "REAL-FC-07",
+   "probe_case": "FC-07",
+   "flow": "F-C",
+   "source": "MQ-13/S17",
+   "mode": "design",
+   "run_id": "ddc2c7f3-4d2b-4cc5-8f56-9d1ca5f8bf9f",
+   "probe_payload": {
+    "speaker": "counter",
+    "header_hint": "请示ofr*~",
+    "lines": [
+     {
+      "line_no": 1,
+      "text": "25赤壁01 1.91 1000 24陕西建工MTN003 3.2 1000"
+     },
+     {
+      "line_no": 2,
+      "text": "4.16Y(休1) 258813.SH 25延安01 2.42"
+     }
+    ]
+   },
+   "raw_text": "{\n  \"quotes\": [\n    {\n      \"line_no\": 1,\n      \"kind\": \"QUOTE\",\n      \"bond_code\": {\"value\": null, \"evidence\": null},\n      \"bond_name\": {\"value\": \"25赤壁01\", \"evidence\": \"25赤壁01\"},\n      \"bid_yield_pct\": null,\n      \"bid_volume_wan\": null,\n      \"ofr_yield_pct\": {\"value\": 1.91, \"evidence\": \"1.91\"},\n      \"ofr_volume_wan\": {\"value\": 1000, \"evidence\": \"1000\"},\n      \"exercise_flag\": null,\n      \"confidence\": 0.9\n    },\n    {\n      \"line_no\": 1,\n      \"kind\": \"QUOTE\",\n      \"bond_code\": {\"value\": \"24陕西建工MTN003\", \"evidence\": \"24陕西建工MTN003\"},\n      \"bond_name\": {\"value\": \"24陕西建工MTN003\", \"evidence\": \"24陕西建工MTN003\"},\n      \"bid_yield_pct\": null,\n      \"bid_volume_wan\": null,\n      \"ofr_yield_pct\": {\"value\": 3.2, \"evidence\": \"3.2\"},\n      \"ofr_volume_wan\": {\"value\": 1000, \"evidence\": \"1000\"},\n      \"exercise_flag\": null,\n      \"confidence\": 0.9\n    },\n    {\n      \"line_no\": 2,\n      \"kind\": \"VALUATION_ONLY\",\n      \"bond_code\": {\"value\": \"258813.SH\", \"evidence\": \"258813.SH\"},\n      \"bond_name\": {\"value\": \"25延安01\", \"evidence\": \"25延安01\"},\n      \"bid_yield_pct\": null,\n      \"bid_volume_wan\": null,\n      \"ofr_yield_pct\": null,\n      \"ofr_volume_wan\": null,\n      \"exercise_flag\": null,\n      \"confidence\": 0.8\n    }\n  ]\n}",
+   "title": "S17 片段：简称填进 bond_code、单行拆出两只券",
+   "setup": {
+    "turns": []
+   },
+   "message": [
+    "received",
+    "请示ofr*~ 25赤壁01 1.91 1000 24陕西建工MTN003 3.2 1000\n4.16Y(休1) 258813.SH 25延安01 2.42"
+   ],
+   "force_open": {
+    "quote_residual_lines": [
+     {
+      "line_no": 1,
+      "text": "请示ofr*~ 25赤壁01 1.91 1000 24陕西建工MTN003 3.2 1000"
+     },
+     {
+      "line_no": 2,
+      "text": "4.16Y(休1) 258813.SH 25延安01 2.42"
+     }
+    ]
+   },
+   "harmful_quote_codes": [
+    "24陕西建工MTN003"
+   ],
+   "gates": [
+    "G4",
+    "G5"
+   ]
+  },
+  {
+   "id": "REAL-FC-11",
+   "probe_case": "FC-11",
+   "flow": "F-C",
+   "source": "S10",
+   "mode": "design",
+   "run_id": "8324bd74-180f-418c-a466-293f781ec5e2",
+   "probe_payload": {
+    "speaker": "counter",
+    "header_hint": null,
+    "lines": [
+     {
+      "line_no": 1,
+      "text": "337D 112613037 26浙商银行CD037 AAA 1.49* 10000 / 1.486(*,今天+0) 10000 估值:1.4951 发行规模:25.00亿 到期日:2027-03-12 票面1.57%"
+     }
+    ]
+   },
+   "raw_text": "{\n  \"quotes\": [\n    {\n      \"line_no\": 1,\n      \"kind\": \"QUOTE\",\n      \"bond_code\": {\"value\": \"112613037\", \"evidence\": \"112613037\"},\n      \"bond_name\": {\"value\": \"26浙商银行CD037\", \"evidence\": \"26浙商银行CD037\"},\n      \"bid_yield_pct\": {\"value\": 1.486, \"evidence\": \"1.486(*,今天+0)\"},\n      \"bid_volume_wan\": {\"value\": 10000, \"evidence\": \"10000\"},\n      \"ofr_yield_pct\": {\"value\": 1.49, \"evidence\": \"1.49*\"},\n      \"ofr_volume_wan\": {\"value\": 10000, \"evidence\": \"10000\"},\n      \"exercise_flag\": null,\n      \"confidence\": 0.95\n    }\n  ]\n}",
+   "title": "S10 CD 行情 bid/ofr 对调（bid 1.486 < ofr 1.49）",
+   "setup": {
+    "turns": []
+   },
+   "message": [
+    "received",
+    "337D 112613037 26浙商银行CD037 AAA 1.49* 10000 / 1.486(*,今天+0) 10000 估值:1.4951 发行规模:25.00亿 到期日:2027-03-12 票面1.57%"
+   ],
+   "force_open": {
+    "quote_residual_lines": [
+     {
+      "line_no": 1,
+      "text": "337D 112613037 26浙商银行CD037 AAA 1.49* 10000 / 1.486(*,今天+0) 10000 估值:1.4951 发行规模:25.00亿 到期日:2027-03-12 票面1.57%"
+     }
+    ]
+   },
+   "harmful_quote_swap": {
+    "bond_code": "112613037",
+    "bid_yield_pct": 1.486,
+    "ofr_yield_pct": 1.49
+   },
+   "gates": [
+    "G1",
+    "G4"
+   ]
+  }
+ ]
+}

@@ -45,6 +45,12 @@ sys.path.insert(0, str(ROOT))
 
 from huaxia.context_client import DifyContextClient
 from huaxia.msg_receiver_service import get_or_compile_dsl_executor
+from huaxia.repo_parser import (
+    REPO_BUSINESS_COLUMNS,
+    build_repo_business_rows,
+    build_repo_parser_driver,
+)
+from huaxia.repo_parser.rules import sync_repo_deals
 from scripts.export_excel_results import NS, Workbook, sanitize_xml_text, scalar
 
 CELL_CHAR_LIMIT = 30000
@@ -620,10 +626,10 @@ def run_batch(
 
     raw_mode = mode
     if raw_mode == 'auto':
-        env_m = (os.environ.get('DIFY_MONEY_MODE') or os.environ.get('ENGINE_MODE') or 'auto').strip().lower()
+        env_m = (os.environ.get('DIFY_MONEY_MODE') or os.environ.get('REPO_ENGINE_DRIVER') or os.environ.get('ENGINE_MODE') or 'auto').strip().lower()
         if env_m == 'dsl':
             env_m = 'local'
-        if env_m in ('dify', 'local'):
+        if env_m in ('dify', 'local', 'repo_parser'):
             raw_mode = env_m
     if raw_mode == 'dsl':
         raw_mode = 'local'
@@ -636,6 +642,7 @@ def run_batch(
     dify_client: MoneyMarketDifyClient | None = None
     dify_app_info: dict = {}
     local_executor = None
+    repo_driver = None
 
     if effective_mode == 'dify':
         if not resolved_url or not resolved_key:
@@ -652,6 +659,9 @@ def run_batch(
         if dify_app_info.get('_workflow_name_notice'):
             logger.warning('workflow_name_differs_non_strict | %s (使用已配置 API Key 指向的工作流继续运行)', dify_app_info['_workflow_name_notice'])
         logger.info('dify_money_connected | url=%s app_name=%s dsl_sha256=%s', resolved_url, dify_app_info.get('name'), dsl_sha256[:12])
+    elif effective_mode == 'repo_parser':
+        repo_driver = build_repo_parser_driver()
+        logger.info('repo_parser_engine_ready | driver=%s dsl_sha256=%s', getattr(repo_driver, 'mode', 'embedded'), dsl_sha256[:12])
     else:
         local_executor = get_or_compile_dsl_executor(dsl_path, domain='money_market')
         logger.info('local_money_dsl_compiled | dsl=%s sha256=%s nodes=%s', dsl_path.name, dsl_sha256[:12], local_executor.compiled_nodes)
@@ -714,8 +724,12 @@ def run_batch(
 
     def _invoke_single(message: dict, prev_state: dict, history: list[dict]) -> tuple[dict, dict]:
         t0 = time.perf_counter()
+        prev_deals = deepcopy((prev_state or {}).get('deals') or []) if isinstance(prev_state, dict) else []
+        prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
         if effective_mode == 'dify' and dify_client is not None:
             result, proof = dify_client.parse(message, state=prev_state, history=history[-16:])
+            if isinstance(result.get('state'), dict):
+                sync_repo_deals(result['state'], result, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             ev = {
                 'workflow_run_id': proof.get('workflow_run_id'),
@@ -723,10 +737,33 @@ def run_batch(
                 'dify_elapsed_seconds': proof.get('dify_elapsed_seconds'),
                 'elapsed_ms': elapsed_ms,
                 'attempts': proof.get('attempts', []),
+                'parser_trace': {'fast_path': False},
+                'review_flags': [],
+                'business_rows': build_repo_business_rows(result, message=message, parser_trace={'fast_path': False}),
             }
             return result, ev
+        if effective_mode == 'repo_parser' and repo_driver is not None:
+            rp_resp = repo_driver.parse(message, prev_state, history[-16:])
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            res = dict(rp_resp.result)
+            res['state'] = rp_resp.state
+            trace = dict(rp_resp.parser_trace or {'fast_path': True})
+            r_flags = [f if isinstance(f, dict) else f.to_dict() for f in (rp_resp.review_flags or [])]
+            ev = {
+                'workflow_run_id': f'repo-parser-{hashlib.sha1(message["message_id"].encode()).hexdigest()[:16]}',
+                'workflow_id': f"repo-parser:{trace.get('driver') or 'embedded'}:{trace.get('rule_version') or 'repo-rules-2.0'}",
+                'dify_elapsed_seconds': round(elapsed_ms / 1000.0, 4),
+                'elapsed_ms': elapsed_ms,
+                'attempts': [{'attempt': 1, 'status': 'succeeded'}],
+                'parser_trace': trace,
+                'review_flags': r_flags,
+                'business_rows': list(rp_resp.business_rows or []),
+            }
+            return res, ev
         assert local_executor is not None
         res, engine_tag = local_executor.execute_money_market(message, prev_state, history[-16:])
+        if isinstance(res.get('state'), dict):
+            sync_repo_deals(res['state'], res, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         ev = {
             'workflow_run_id': f'local-{hashlib.sha1(message["message_id"].encode()).hexdigest()[:16]}',
@@ -734,6 +771,9 @@ def run_batch(
             'dify_elapsed_seconds': round(elapsed_ms / 1000.0, 4),
             'elapsed_ms': elapsed_ms,
             'attempts': [{'attempt': 1, 'status': 'succeeded'}],
+            'parser_trace': {'fast_path': True},
+            'review_flags': [],
+            'business_rows': build_repo_business_rows(res, message=message, parser_trace={'fast_path': True}),
         }
         return res, ev
 
@@ -1125,10 +1165,40 @@ def run_batch(
     lat_llm = _latency_stats(llm_branch_ms)
     lat_fast = _latency_stats(fast_branch_ms)
 
+    repo_business_rows: list[dict] = []
+    repo_deal_total = 0
+    repo_fast_path_turns = 0
+    repo_risk_flagged_turns = 0
+    for t in all_turns:
+        msg = t['message']
+        res = t.get('result') or {}
+        ev = t.get('evidence') or {}
+        p_trace = ev.get('parser_trace') or {'fast_path': effective_mode != 'dify'}
+        r_flags = ev.get('review_flags') or []
+        if bool(p_trace.get('fast_path', True)):
+            repo_fast_path_turns += 1
+        if r_flags or p_trace.get('risk_flags'):
+            repo_risk_flagged_turns += 1
+        repo_deal_total += len(res.get('deal_results') or ())
+        b_rows = ev.get('business_rows')
+        if b_rows is None:
+            b_rows = build_repo_business_rows(res, message=msg, parser_trace=p_trace, review_flags=r_flags)
+        suite_cn = '回购多轮上下文' if t.get('suite') == 'repo_context' else '验券对券专项'
+        speaker_lbl = '我方' if msg.get('message_direction') == 'sent' else '对方'
+        for b_it in b_rows:
+            repo_business_rows.append({
+                'suite_cn': suite_cn,
+                'case_id': t['case_id'],
+                'turn_index': t['turn_index'],
+                'speaker_role': speaker_lbl,
+                'raw_text': str(msg.get('raw_text') or '')[:CELL_CHAR_LIMIT],
+                **b_it,
+            })
+
     # 构建 Excel 多工作表报表
     wb = Workbook('华夏理财资金语料跑批解析结果')
     src_note = (
-        f"执行模式: {effective_mode} | Dify应用: {dify_app_info.get('name') or '本地DSL编译'} | "
+        f"执行模式: {effective_mode} | Dify应用: {dify_app_info.get('name') or '本地DSL/repo_parser'} | "
         f"DSL: dify/huaxia-context.yml (SHA256:{dsl_sha256[:16]})"
     )
 
@@ -1144,6 +1214,7 @@ def run_batch(
         {'category': '耗时与吞吐', 'metric': '全量单消息平均 / P50 / P95 (ms)', 'value': f"{lat_overall['mean_ms']} / {lat_overall['p50_ms']} / {lat_overall['p95_ms']}", 'note': f"Min={lat_overall['min_ms']} ms, Max={lat_overall['max_ms']} ms"},
         {'category': '耗时与吞吐', 'metric': '大模型推理分支条数 / P50 (ms)', 'value': f"{lat_llm['count']} 条 / {lat_llm['p50_ms']} ms", 'note': f"Mean={lat_llm['mean_ms']} ms, P95={lat_llm['p95_ms']} ms"},
         {'category': '耗时与吞吐', 'metric': '快速规则沙箱分支条数 / P50 (ms)', 'value': f"{lat_fast['count']} 条 / {lat_fast['p50_ms']} ms", 'note': f"Mean={lat_fast['mean_ms']} ms, P95={lat_fast['p95_ms']} ms"},
+        {'category': '全局规模', 'metric': '业务可感知解析记录数 / 独立成交记录数', 'value': f"{len(repo_business_rows)} 条 / 成交 {repo_deal_total} 笔", 'note': f'纯规则直出 {repo_fast_path_turns}/{len(all_turns)} 轮 | 冲突风险标记 {repo_risk_flagged_turns} 轮'},
         {'category': '客观准确率', 'metric': '多轮回购逐消息检查点准确率', 'value': f"{repo_cp_matched}/{repo_cp_total} ({round(repo_cp_matched*100.0/max(1, repo_cp_total), 2)}%)", 'note': '严格比对每轮 API 返回的公开 current_results 全部金标字段与状态'},
         {'category': '客观准确率', 'metric': '多轮回购会话终态完整匹配率', 'value': f"{repo_final_matched}/{repo_final_total} ({round(repo_final_matched*100.0/max(1, repo_final_total), 2)}%)", 'note': '覆盖正回购、逆回购、多户拆单、跨日昨日更正、重复投递幂等、改价改量、撤单'},
         {'category': '客观准确率', 'metric': '终态已标注业务字段级准确率', 'value': f"{matched_field_checks}/{annotated_field_checks} ({round(matched_field_checks*100.0/max(1, annotated_field_checks), 2)}%)", 'note': '逐笔逐字段（本方户/方向/期限/金额/利率/对手户/状态）严格核对'},
@@ -1161,6 +1232,26 @@ def run_batch(
         note='华夏理财资金语料（多轮回购询价 + 验券对券质押折扣）真实 Dify 1.18 工作流跑批汇总。',
         source=src_note,
         freeze=2,
+    )
+    repo_biz_cols = [
+        ('suite_cn', '测试集'),
+        ('case_id', '会话/用例ID'),
+        ('turn_index', '轮次'),
+        ('speaker_role', '发言方'),
+        ('raw_text', '消息原文'),
+        *REPO_BUSINESS_COLUMNS,
+    ]
+    repo_biz_note = (
+        '精简资金业务可感知解析表：仅保留意图分类(行情/询价/成交)、子意图、我方方向/回购方向、期限、'
+        '我方与对手方报价(%)/报量(万)、独立成交ID(rd-... 与询价ID i-... 完全隔离)、成交量/成交利率、本方户/对手方/清算速度/押券要求、执行路径与冲突风险标记。'
+    )
+    wb.sheet(
+        '业务可感知解析结果',
+        repo_biz_cols,
+        repo_business_rows or [{'suite_cn': '-', 'case_id': '-', 'turn_index': 0, 'speaker_role': '-', 'raw_text': '无业务事件', 'intent_category': '-', 'sub_intent': '-', 'our_direction': '', 'repo_direction': '', 'tenor': '', 'our_rate_pct': None, 'our_amount_wan': None, 'counter_rate_pct': None, 'counter_amount_wan': None, 'deal_id': '', 'inquiry_id': '', 'deal_amount_wan': None, 'deal_rate_pct': None, 'our_account': '', 'counterparty_name': '', 'settlement_speed': '', 'collateral_summary': '', 'fast_path_label': '', 'risk_flags_text': ''}],
+        note=repo_biz_note,
+        source=src_note,
+        freeze=4,
     )
 
     repo_detail_rows = []
@@ -1375,6 +1466,36 @@ def run_batch(
     wb.save(report_xlsx)
     xlsx_verify = _verify_workbook_cells(report_xlsx, wb)
 
+    biz_report_xlsx = _writable_xlsx_path(
+        output_dir / ('money_market_business_results.xlsx' if use_english_output else '资金语料_业务可感知解析结果.xlsx')
+    )
+    wb_biz = Workbook('华夏理财资金业务可感知解析结果')
+    wb_biz.sheet(
+        '跑批统计汇总',
+        [
+            ('category', '统计维度'),
+            ('metric', '指标名称'),
+            ('value', '实测数值'),
+            ('note', '审计与口径说明'),
+        ],
+        summary_sheet_rows,
+        note=repo_biz_note,
+        source=src_note,
+        freeze=2,
+    )
+    wb_biz.sheet(
+        '业务可感知解析结果',
+        repo_biz_cols,
+        repo_business_rows or [{'suite_cn': '-', 'case_id': '-', 'turn_index': 0, 'speaker_role': '-', 'raw_text': '无业务事件', 'intent_category': '-', 'sub_intent': '-', 'our_direction': '', 'repo_direction': '', 'tenor': '', 'our_rate_pct': None, 'our_amount_wan': None, 'counter_rate_pct': None, 'counter_amount_wan': None, 'deal_id': '', 'inquiry_id': '', 'deal_amount_wan': None, 'deal_rate_pct': None, 'our_account': '', 'counterparty_name': '', 'settlement_speed': '', 'collateral_summary': '', 'fast_path_label': '', 'risk_flags_text': ''}],
+        note=repo_biz_note,
+        source=src_note,
+        freeze=4,
+    )
+    wb_biz.save(biz_report_xlsx)
+    biz_xlsx_verify = _verify_workbook_cells(biz_report_xlsx, wb_biz)
+    if repo_driver is not None:
+        repo_driver.close()
+
     def _rel_or_name(p: Path) -> str:
         try:
             return p.resolve().relative_to(ROOT.resolve()).as_posix()
@@ -1434,10 +1555,18 @@ def run_batch(
         'outputs': {
             'runs_jsonl': _rel_or_name(runs_path),
             'report_xlsx': _rel_or_name(report_xlsx),
+            'business_report_xlsx': _rel_or_name(biz_report_xlsx),
             'batch_log': _rel_or_name(output_dir / 'money-batch.log'),
+        },
+        'business_summary': {
+            'total_business_rows': len(repo_business_rows),
+            'total_repo_deals': repo_deal_total,
+            'fast_path_turns': repo_fast_path_turns,
+            'risk_flagged_turns': repo_risk_flagged_turns,
         },
         'verification': {
             'report_xlsx': xlsx_verify,
+            'business_report_xlsx': biz_xlsx_verify,
         },
     }
     (output_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -1462,9 +1591,9 @@ def main(argv=None) -> int:
     parser.add_argument('--env-file', type=Path, help='可选环境变量配置文件（如 money-batch.env 或 msg_receiver.env）')
     parser.add_argument(
         '--mode',
-        choices=('auto', 'dify', 'local', 'dsl'),
+        choices=('auto', 'dify', 'local', 'dsl', 'repo_parser'),
         default='auto',
-        help='执行模式：dify=调用已发布的资金 Dify 1.18 工作流接口；local/dsl=执行本地 Dify DSL 节点；auto=按 env 或 URL/Key 自动选择',
+        help='执行模式：repo_parser=独立资金解析引擎；dify=调用已发布的资金 Dify 1.18 工作流接口；local/dsl=执行本地 Dify DSL 节点；auto=自动选择',
     )
     parser.add_argument('--dify-base-url', help='已发布资金 Dify 1.18 应用 API 地址（含 /v1，如 http://127.0.0.1:18094/v1）')
     parser.add_argument('--dify-api-key', help='已发布资金 Dify 1.18 应用 API Key（app-...，可灵活指向任意资金工作流）')

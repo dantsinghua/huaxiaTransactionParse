@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -147,6 +148,8 @@ class _MySQLCompatCursor:
                 'hx_collector_sources': 'source_id',
                 'hx_downstream_outbox': 'delivery_id',
                 'hx_runtime_configs': 'config_key',
+                'hx_message_images': 'image_key',
+            'hx_files': 'file_id',
             }
             s = f'INSERT INTO {tbl} ({cols}) VALUES ({vals}) ON CONFLICT({pk_map[tbl]}) DO UPDATE SET {upd_sq}'
 
@@ -166,6 +169,10 @@ class _MySQLCompatCursor:
 
 class SeparatedArchDbAndIntegrationsTests(unittest.TestCase):
     def setUp(self) -> None:
+        # 本类仍验证旧管理/查询路由的业务结果：按测试方案显式声明非公开模式（不把断言改成 404）。
+        _env_patch = patch.dict(os.environ, {'MSG_RECEIVER_PUBLIC_ONLY': '0'})
+        _env_patch.start()
+        self.addCleanup(_env_patch.stop)
         self._tmp = tempfile.TemporaryDirectory(prefix='hx-sep-db-')
         self.tmp_path = Path(self._tmp.name)
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

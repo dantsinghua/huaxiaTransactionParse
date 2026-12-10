@@ -1,0 +1,382 @@
+{
+  "protocol_note": "外部 IM 采集端单条消息事件（go-cqhttp / OneBot v11 风格），每个事件一个 POST /v1/messages；{{file:NAME}} 需替换为 POST /v1/files 返回的 file_id",
+  "self_id": "10001",
+  "scenarios": {
+    "private_reply_inquiry": {
+      "desc": "私聊：经纪商发双边行情，我方引用回复“2.04 出 3000”（新建 ofr 询价，锚点取被引报价）",
+      "events": [
+        {
+          "post_type": "message",
+          "message_type": "private",
+          "sub_type": "friend",
+          "time": 1796866200,
+          "self_id": "10001",
+          "message_id": "p-001",
+          "message_seq": 1,
+          "user_id": "20002",
+          "sender": {
+            "user_id": "20002",
+            "nickname": "国利-张三"
+          },
+          "message": [
+            {
+              "type": "text",
+              "data": {
+                "text": "240210 24国开10 2.05/2.03 5000/5000"
+              }
+            }
+          ],
+          "domain": "spot_bond"
+        },
+        {
+          "post_type": "message",
+          "message_type": "private",
+          "sub_type": "friend",
+          "time": 1796866260,
+          "self_id": "10001",
+          "message_id": "p-002",
+          "message_seq": 2,
+          "user_id": "10001",
+          "sender": {
+            "user_id": "10001",
+            "nickname": "我方交易员"
+          },
+          "message": [
+            {
+              "type": "reply",
+              "data": {
+                "id": "p-001"
+              }
+            },
+            {
+              "type": "text",
+              "data": {
+                "text": "2.04 出 3000"
+              }
+            }
+          ],
+          "target_id": "20002",
+          "domain": "spot_bond"
+        }
+      ]
+    },
+    "private_sent_missing_target": {
+      "desc": "私聊我方发出缺 target_id → 422 TARGET_ID_REQUIRED",
+      "events": [
+        {
+          "post_type": "message",
+          "message_type": "private",
+          "sub_type": "friend",
+          "time": 1796866200,
+          "self_id": "10001",
+          "message_id": "p-x01",
+          "message_seq": 1,
+          "user_id": "10001",
+          "sender": {
+            "user_id": "10001",
+            "nickname": "我方交易员"
+          },
+          "message": [
+            {
+              "type": "text",
+              "data": {
+                "text": "24国开10 2.04 出"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "group_multi_members": {
+      "desc": "群聊：两名成员先后报价，与私聊会话隔离",
+      "events": [
+        {
+          "post_type": "message",
+          "message_type": "group",
+          "sub_type": "normal",
+          "time": 1796866200,
+          "self_id": "10001",
+          "message_id": "g-001",
+          "message_seq": 1,
+          "user_id": "40004",
+          "sender": {
+            "user_id": "40004",
+            "nickname": "平安-李四"
+          },
+          "message": [
+            {
+              "type": "text",
+              "data": {
+                "text": "230205 23国开05 2.10/2.08 3000/2000"
+              }
+            }
+          ],
+          "group_id": "30003",
+          "group_name": "信用债报价群"
+        },
+        {
+          "post_type": "message",
+          "message_type": "group",
+          "sub_type": "normal",
+          "time": 1796866230,
+          "self_id": "10001",
+          "message_id": "g-002",
+          "message_seq": 2,
+          "user_id": "40005",
+          "sender": {
+            "user_id": "40005",
+            "nickname": "中信-王五"
+          },
+          "message": [
+            {
+              "type": "text",
+              "data": {
+                "text": "24国开10 2.06 bid 1000"
+              }
+            }
+          ],
+          "group_id": "30003",
+          "group_name": "信用债报价群"
+        }
+      ]
+    },
+    "out_of_order_within_window": {
+      "desc": "同会话 seq=2 先到、seq=1 后到（在重排窗口内）→ 消费顺序 1,2",
+      "events": [
+        {
+          "post_type": "message",
+          "message_type": "private",
+          "sub_type": "friend",
+          "time": 1796866210,
+          "self_id": "10001",
+          "message_id": "o-002",
+          "message_seq": 2,
+          "user_id": "10001",
+          "sender": {
+            "user_id": "10001",
+            "nickname": "我方交易员"
+          },
+          "message": [
+            {
+              "type": "reply",
+              "data": {
+                "id": "o-001"
+              }
+            },
+            {
+              "type": "text",
+              "data": {
+                "text": "2.04 出 3000"
+              }
+            }
+          ],
+          "target_id": "20002"
+        },
+        {
+          "post_type": "message",
+          "message_type": "private",
+          "sub_type": "friend",
+          "time": 1796866200,
+          "self_id": "10001",
+          "message_id": "o-001",
+          "message_seq": 1,
+          "user_id": "20002",
+          "sender": {
+            "user_id": "20002",
+            "nickname": "国利-张三"
+          },
+          "message": [
+            {
+              "type": "text",
+              "data": {
+                "text": "240210 24国开10 2.05/2.03 5000/5000"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "cq_code_string": {
+      "desc": "CQ 码字符串消息（含转义与引用段）",
+      "events": [
+        {
+          "post_type": "message",
+          "message_type": "private",
+          "sub_type": "friend",
+          "time": 1796866200,
+          "self_id": "10001",
+          "message_id": "c-001",
+          "message_seq": 1,
+          "user_id": "20002",
+          "sender": {
+            "user_id": "20002",
+            "nickname": "国利-张三"
+          },
+          "message": "230205 23国开05 2.10/2.08 3000/2000"
+        },
+        {
+          "post_type": "message",
+          "message_type": "private",
+          "sub_type": "friend",
+          "time": 1796866220,
+          "self_id": "10001",
+          "message_id": "c-002",
+          "message_seq": 2,
+          "user_id": "10001",
+          "sender": {
+            "user_id": "10001",
+            "nickname": "我方交易员"
+          },
+          "message": "[CQ:reply,id=c-001]2.09 出 2000 &#91;急&#93;",
+          "target_id": "20002"
+        }
+      ]
+    },
+    "image_quote": {
+      "desc": "先 POST /v1/files 上传图片，再发引用该 file_id 的图片消息",
+      "files": [
+        {
+          "path": "files/quote.png",
+          "type": "image",
+          "name": "quote.png"
+        }
+      ],
+      "events": [
+        {
+          "post_type": "message",
+          "message_type": "private",
+          "sub_type": "friend",
+          "time": 1796866200,
+          "self_id": "10001",
+          "message_id": "i-001",
+          "message_seq": 1,
+          "user_id": "20002",
+          "sender": {
+            "user_id": "20002",
+            "nickname": "国利-张三"
+          },
+          "message": [
+            {
+              "type": "image",
+              "data": {
+                "file": "{{file:quote.png}}"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "attachments_not_parsed": {
+      "desc": "文件/语音附件：带文字时只解析文字 + ATTACHMENT_NOT_PARSED；纯附件 → ATTACHMENT_ONLY",
+      "files": [
+        {
+          "path": "files/term_sheet.pdf",
+          "type": "file",
+          "name": "term_sheet.pdf"
+        },
+        {
+          "path": "files/voice.amr",
+          "type": "record",
+          "name": "voice.amr"
+        }
+      ],
+      "events": [
+        {
+          "post_type": "message",
+          "message_type": "private",
+          "sub_type": "friend",
+          "time": 1796866200,
+          "self_id": "10001",
+          "message_id": "a-001",
+          "message_seq": 1,
+          "user_id": "20002",
+          "sender": {
+            "user_id": "20002",
+            "nickname": "国利-张三"
+          },
+          "message": [
+            {
+              "type": "text",
+              "data": {
+                "text": "24国开10 2.05 bid 5000"
+              }
+            },
+            {
+              "type": "file",
+              "data": {
+                "file": "{{file:term_sheet.pdf}}",
+                "name": "term_sheet.pdf"
+              }
+            }
+          ]
+        },
+        {
+          "post_type": "message",
+          "message_type": "private",
+          "sub_type": "friend",
+          "time": 1796866210,
+          "self_id": "10001",
+          "message_id": "a-002",
+          "message_seq": 2,
+          "user_id": "20002",
+          "sender": {
+            "user_id": "20002",
+            "nickname": "国利-张三"
+          },
+          "message": [
+            {
+              "type": "record",
+              "data": {
+                "file": "{{file:voice.amr}}"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "meta_event_heartbeat": {
+      "desc": "go-cqhttp 心跳 meta_event → 200 ignored，不入队（服务没有单独心跳接口）",
+      "events": [
+        {
+          "post_type": "meta_event",
+          "meta_event_type": "heartbeat",
+          "time": 1796866200,
+          "self_id": "10001",
+          "status": {
+            "online": true
+          },
+          "interval": 5000
+        }
+      ]
+    },
+    "batch_quote_message": {
+      "desc": "一条消息里 25 只券的批量行情（不是文件）→ 25 条报价 + 批量报价下游 25 条",
+      "events": [
+        {
+          "post_type": "message",
+          "message_type": "private",
+          "sub_type": "friend",
+          "time": 1796866200,
+          "self_id": "10001",
+          "message_id": "b-001",
+          "message_seq": 1,
+          "user_id": "20002",
+          "sender": {
+            "user_id": "20002",
+            "nickname": "国利-张三"
+          },
+          "message": [
+            {
+              "type": "text",
+              "data": {
+                "text": "2.34Y + 2Y 259711.SH 25共享01 AA/-- --/2.09* --/2000* 中债估值2.1461权 中证估值2.1246权 票面2.55 西部(重庆)科学城沙兴实业发展集团有限公司(AA+)担保 重庆 区县级 私募 361D + N (休2) 102481389.IB 24北部湾投MTN002 AAA/AAA --/1.65* --/5000* 中债估值1.7042权 中证估值1.6992 票面3.17 广西 1.68Y + 2Y 256932.SH 24焦作01 AA/-- --/1.93* --/1000* 中债估值1.9851权 中证估值1.9713权 票面2.49 焦作市城市建设投资集团有限公司(AA+)担保 河南 市级 私募 2.63Y 032501393.IB 25万盛经开PPN002A AA/-- --/2.3* --/1000* 中债估值2.3558 中证估值2.3510 票面2.81 重庆 区县级 2.89Y 253941.SH 24南康02 AA/AAA --/2.02* --/3000* 中债估值2.0765 中证估值2.0541 票面3.40 赣州发展投资控股集团有限责任公司(AAA)担保 江西 区县级 私募 2.58Y (休1) 032580723.IB 25株洲高科PPN001 AA+/-- --/2.08* --/5000* 中债估值2.1316 中证估值2.0527 票面2.40 湖南 市级 1.39Y 134022.SZ 24鑫控02 AA/-- --/1.71* --/1000* 中债估值1.7680 中证估值1.8266 票面2.50 北京 私募 1.42Y + 2Y 102484122.IB 24西汇投资MTN001A AA/-- --/1.78* --/2000* 中债估值1.8364权 中证估值1.8055权 票面2.60 四川 区县级 1.62Y + N 241972.SH 24华阳Y4 AAA/AAA --/1.75* --/5000* 中债估值1.8045权 中证估值1.8024 票面2.71 山西 小公募 1.18Y + 2Y (休1) 254983.SH 24长通02 AAA/-- --/1.74* --/5000* 中债估值1.7985权 中证估值1.8337权 票面2.63 吉林 私募 1.49Y (休2) 256006.SH 24黄岛02 AA+/-- --/1.7* --/4000* 中债估值1.7509 中证估值1.7578 票面3.60 山东 私募 1.70Y 032401025.IB 24秦皇城投PPN002 AA+/-- --/1.78* --/1000* 中债估值1.8386 中证估值1.7945 票面2.55 河北 市级 1.97Y (休2) 258107.SH 25长开05 AA+/-- --/1.91* --/1000* 中债估值1.9682 中证估值1.9620 票面2.70 重庆 区县级 私募 2.07Y + 2Y 258566.SH 25长轨04 AAA/-- --/1.95* --/5000* 中债估值2.0037权 中证估值1.9459权 票面2.58 吉林 私募 1.87Y (休2) 102580719.IB 25云建投MTN001 AAA/-- --/1.9* --/5000* 中债估值1.9553 中证估值1.9608 票面2.98 云南 2.06Y + 2Y 258581.SH 25泰山07 AA+/-- --/1.8* --/2000* 中债估值1.8532权 中证估值1.8488权 票面2.50 山东 市级 私募 2.14Y 258824.SH 25株高06 AA+/-- --/2.01* --/1000* 中债估值2.0665 中证估值1.9825 票面2.42 湖南 市级 私募 1.26Y + 1Y 251668.SH 23文投04 AA/-- --/1.74* --/3000* 中债估值1.7935权 中证估值1.9071权 票面2.25 重庆市国有文化资产经营管理有限责任公司(AA+)担保 重庆 私募 2.16Y (休1) 102582337.IB 25西安高新MTN009A AAA/-- --/1.99* --/2000* 中债估值2.0441 中证估值2.0092 票面2.32 陕西 区县级 1.99Y 258142.SH 25周投02 AA+/-- --/1.89* --/1000* 中债估值1.9413 中证估值1.9354 票面2.44 河南 市级 私募 1.53Y + N (休1) 241771.SH 24华阳Y2 AAA/AAA --/1.74* --/5000* 中债估值1.7973权 中证估值1.7813 票面2.95 山西 小公募 1.19Y 255071.SH 24兴宁01 AA/-- --/1.95* --/5000* 中债估值2.0011 中证估值1.9801 票面2.70 天津国康信用增进有限公司(AAA)担保 天津 区县级 私募 1.67Y 102485402.IB 24江津园区MTN001 AA+/-- --/1.67* --/2000* 中债估值1.7240 中证估值1.7289 票面2.33 重庆 区县级 2.25Y (休2) 102582882.IB 25西安高新MTN013A AAA/-- --/2* --/3000* 中债估值2.0544 中证估值2.0308 票面2.35 陕西 区县级 1.87Y 102501205.IB 25潍坊城建MTN001A AAA/-- --/1.85* --/5000* 中债估值1.9047 中证估值1.8445 票面2.75 山东"
+              }
+            }
+          ],
+          "domain": "spot_bond"
+        }
+      ],
+      "expect_quote_count": 25
+    }
+  }
+}

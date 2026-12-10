@@ -8,6 +8,7 @@
 - **行内接收与同步服务**：`deploy/intranet/runtime/` + `deploy/intranet/packaging/`（MySQL 8 + Outbox 幂等投递、ES 7.17 实体模糊匹配、达梦/GaussDB/MySQL 只读源库同步、DMZ mTLS Nginx 网关）。
 - **上线前验收套件**：`deploy/intranet/acceptance/preflight_suite/`（34 条合成案例 / 162 项断言，`run-accuracy validate-data / prepare-es / check / run`）。
 - **独立纯企点交易员端**：`deploy/standalone/`（WSL2 隔离容器 + 独立窗口 `Huaxia Qidian` + 本地回环管理工作台）。
+- **现券引用与对外接口（2026-12-10，已纠偏）**：`msg_receiver` 默认公开模式只对外部 IM 采集端开放 `POST /v1/messages`（一次一条 go-cqhttp/OneBot 风格消息事件，按会话串行、多会话并行消费）与 `POST /v1/files`（对话附件转存）；没有批量、没有心跳。现券工作流 `dify/huaxia-spot-bond-context.yml`（清单 `dify/spot-bond-context-manifest.json`，发布脚本 `scripts/publish_spot_bond_workflow.py`；本地真实 Dify 测试用 `--model-alias dify-test-proxy`，即 ibquote shim → dify-test.frontnode.net）。接口文档 `docs/接口文档-上传消息与上传文件.md`，纠偏方案 `docs/对外接口纠偏-修复方案与测试方案.md`，实现说明 `docs/现券引用与双接口-开发说明.md`，方案修正 `docs/现券引用与双接口-方案审阅与修正.md`。
 
 ## 行内待验收项
 

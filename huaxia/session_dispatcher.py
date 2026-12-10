@@ -461,13 +461,14 @@ def run_spot_bond_sessions(
     max_workers: int = 8,
     dsl_pre_fn=None,
     dify_client=None,
+    step_handler: StepHandler | None = None,
     master_data_json: str = '[]',
     session_key_fn: Callable[[dict], str] | None = None,
     on_step_done: Callable[[dict], None] | None = None,
     halt_session_on_error: bool = False,
 ) -> tuple[list[dict], dict]:
     """按会话并行、会话内串行执行现券消息流，返回 (按输入顺序排列的结果列表, 并发审计报告)。"""
-    handler = make_spot_bond_step_handler(
+    handler = step_handler or make_spot_bond_step_handler(
         dsl_pre_fn=dsl_pre_fn,
         dify_client=dify_client,
         master_data_json=master_data_json,

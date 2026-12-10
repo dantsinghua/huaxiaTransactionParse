@@ -1,0 +1,24 @@
+{
+ "schema": "huaxia.msg_parser.test.api_contract.v1",
+ "description": "/v1/parse/spot HTTP 契约（服务接口与工程设计 §2、§13）。body 为 JSON 时用 body_json；原样字节用 body_raw。headers 中 $API_KEY 替换为测试密钥，body 中 $VALID 替换为 valid_message。",
+ "valid_message": {"message_id": "api-1", "conversation_id": "api-conv", "message_direction": "sent", "raw_text": "23国开1 ofr 2.01 2000", "message_time": "2026-12-09T10:00:00+08:00", "sender_id": "our"},
+ "error_cases": [
+  {"id": "API-E01", "title": "缺少鉴权", "headers": {}, "body_json": {"message": "$VALID"}, "status": 401, "code": "UNAUTHORIZED"},
+  {"id": "API-E02", "title": "错误令牌", "headers": {"Authorization": "Bearer wrong"}, "body_json": {"message": "$VALID"}, "status": 401, "code": "UNAUTHORIZED"},
+  {"id": "API-E03", "title": "非法 JSON", "headers": {"Authorization": "Bearer $API_KEY"}, "body_raw": "{not json", "status": 400, "code": "INVALID_JSON"},
+  {"id": "API-E04", "title": "缺 message", "headers": {"Authorization": "Bearer $API_KEY"}, "body_json": {"state": {}}, "status": 422, "code": "MISSING_REQUIRED_FIELD"},
+  {"id": "API-E05", "title": "缺 raw_text", "headers": {"Authorization": "Bearer $API_KEY"}, "body_json": {"message": {"message_id": "x", "conversation_id": "c", "message_direction": "sent"}}, "status": 422, "code": "MISSING_REQUIRED_FIELD"},
+  {"id": "API-E06", "title": "非法方向", "headers": {"Authorization": "Bearer $API_KEY"}, "body_json": {"message": {"message_id": "x", "conversation_id": "c", "message_direction": "inbound", "raw_text": "95", "message_time": "2026-12-09T10:00:00+08:00"}}, "status": 422, "code": "INVALID_MESSAGE_DIRECTION"},
+  {"id": "API-E07", "title": "history 跨会话", "headers": {"Authorization": "Bearer $API_KEY"}, "body_json": {"message": "$VALID", "history": [{"message_id": "h1", "conversation_id": "other-conv", "message_direction": "received", "raw_text": "95", "message_time": "2026-12-09T09:59:00+08:00"}]}, "status": 422, "code": "CROSS_CONVERSATION_HISTORY"},
+  {"id": "API-E08", "title": "策略覆盖值非法", "headers": {"Authorization": "Bearer $API_KEY"}, "body_json": {"message": "$VALID", "options": {"llm_policy": {"residual_slots": "turbo"}}}, "status": 422, "code": "INVALID_POLICY_OVERRIDE"},
+  {"id": "API-E09", "title": "deadline_ms 越界", "headers": {"Authorization": "Bearer $API_KEY"}, "body_json": {"message": "$VALID", "options": {"deadline_ms": 10}}, "status": 422, "code": "INVALID_FIELD"},
+  {"id": "API-E10", "title": "Content-Type 非 JSON", "headers": {"Authorization": "Bearer $API_KEY", "Content-Type": "text/plain"}, "body_raw": "hello", "status": 415, "code": "UNSUPPORTED_MEDIA_TYPE"},
+  {"id": "API-E11", "title": "资金域未开放", "path": "/v1/parse/money", "headers": {"Authorization": "Bearer $API_KEY"}, "body_json": {"message": "$VALID"}, "status": 501, "code": "MONEY_NOT_ENABLED"}
+ ],
+ "response_required_keys": ["request_id", "schema_version", "result", "state", "execution_engine", "parser_trace", "review_flags", "review_pending"],
+ "parser_trace_required_keys": ["rule_version", "driver", "fast_path", "policy", "segments", "quote_residual_lines", "llm_calls", "decisions", "hints_applied", "fallbacks", "timings_ms", "truncated"],
+ "decision_required_keys": ["patch_id", "flow", "segment_id", "target_ref", "field", "action", "rule_value", "llm_value", "final_value", "source", "accepted", "applied", "policy_mode", "gates_passed", "reject_gate", "reject_code", "reject_detail"],
+ "llm_call_statuses": ["ok", "timeout", "transient_error", "error", "bad_output", "circuit_open", "skipped_busy", "skipped_deadline", "skipped_policy"],
+ "execution_engine_pattern": "^msg-parser:(embedded|http|embedded-fallback):(rules|shadow|assist|assist-noop|security)@.+$",
+ "error_body_keys": ["code", "message"]
+}

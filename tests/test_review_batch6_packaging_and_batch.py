@@ -212,7 +212,10 @@ class Batch6PackagingAndBatchReviewTests(unittest.TestCase):
             ctl1 = (m1['dir'] / 'service-ctl.sh').read_text(encoding='utf-8')
             ctl2 = (m2['dir'] / 'service-ctl.sh').read_text(encoding='utf-8')
             self.assertIn('msg_receiver_service.py', ctl1)
-            self.assertIn('/healthz', ctl1)
+            # 公开模式下 GET /healthz 为 404，就绪探针使用两种模式都返回 204 的 OPTIONS /v1/messages
+            self.assertIn("method='OPTIONS'", ctl1)
+            self.assertIn('/v1/messages', ctl1)
+            self.assertNotIn(':{port}/healthz', ctl1)
             self.assertIn('msg_tester_web.py', ctl2)
             self.assertIn('/api/meta', ctl2)
             self.assertTrue((m2['dir'] / 'datasets/spot_bond/messages.jsonl').is_file())
@@ -230,7 +233,7 @@ class Batch6PackagingAndBatchReviewTests(unittest.TestCase):
             sleeper.terminate()
             sleeper.wait(timeout=5)
 
-            # End-to-end start (/healthz readiness) + graceful stop on module 01
+            # End-to-end start (OPTIONS /v1/messages readiness, default public mode) + graceful stop on module 01
             import socket
 
             with socket.socket() as s:

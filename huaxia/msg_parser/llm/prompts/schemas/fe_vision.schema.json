@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "huaxia/msg_parser/flows/fe_vision",
+  "title": "F-E 图片转录 huaxia-spot-vision",
+  "description": "输入为 Dify 文件变量 image（单张）+ user 文本 JSON；转录文本交给规则层解析。",
+  "input": {
+    "type": "object",
+    "properties": {
+      "image": {"description": "Dify file 变量：{type:image, transfer_method:local_file, upload_file_id} 或 remote_url"},
+      "payload": {"type": "object", "properties": {"hint": {"type": ["string", "null"], "maxLength": 200}}}
+    },
+    "required": ["image"]
+  },
+  "output": {
+    "type": "object",
+    "required": ["transcription", "line_count", "contains_table", "uncertain"],
+    "additionalProperties": false,
+    "properties": {
+      "transcription": {"type": "string"},
+      "line_count": {"type": "integer", "minimum": 0},
+      "contains_table": {"type": "boolean"},
+      "uncertain": {"type": "array", "items": {"type": "string"}}
+    }
+  }
+}

@@ -7,9 +7,9 @@
   <style>
     :root {
       --bg-base: #060913;
-      --glass-surface: rgba(15, 23, 42, 0.58);
-      --glass-elevated: rgba(30, 41, 59, 0.52);
-      --glass-hover: rgba(51, 65, 85, 0.48);
+      --glass-surface: rgba(15, 23, 42, 0.92);
+      --glass-elevated: rgba(30, 41, 59, 0.88);
+      --glass-hover: rgba(51, 65, 85, 0.72);
       --border-subtle: rgba(255, 255, 255, 0.08);
       --border-highlight: rgba(255, 255, 255, 0.16);
       --text-primary: #F8FAFC;
@@ -71,15 +71,13 @@
     .aurora-orb {
       position: absolute;
       border-radius: 50%;
-      filter: blur(90px);
-      opacity: 0.42;
-      animation: floatOrb 18s ease-in-out infinite alternate;
+      opacity: 0.22;
     }
 
     .orb-1 {
       width: 420px;
       height: 420px;
-      background: #2563EB;
+      background: radial-gradient(circle, rgba(37, 99, 235, 0.55) 0%, transparent 70%);
       top: -120px;
       left: 8%;
     }
@@ -87,48 +85,42 @@
     .orb-2 {
       width: 380px;
       height: 380px;
-      background: #0D9488;
+      background: radial-gradient(circle, rgba(13, 148, 136, 0.55) 0%, transparent 70%);
       bottom: -100px;
       right: 10%;
-      animation-delay: -6s;
     }
 
-    @keyframes floatOrb {
-      0% { transform: translate(0, 0) scale(1); }
-      100% { transform: translate(30px, 24px) scale(1.08); }
-    }
-
-    /* 通用毛玻璃容器 */
+    /* 通用暗色容器（去除无 GPU 云桌面高开销背景高斯模糊重绘） */
     .glass-panel {
       background: var(--glass-surface);
-      backdrop-filter: blur(22px) saturate(140%);
-      -webkit-backdrop-filter: blur(22px) saturate(140%);
       border: 1px solid var(--border-subtle);
       box-shadow:
-        0 20px 40px -15px rgba(0, 0, 0, 0.55),
+        0 18px 36px -16px rgba(0, 0, 0, 0.60),
         inset 0 1px 0 0 rgba(255, 255, 255, 0.08);
     }
 
-    /* 顶部纤细毛玻璃导航栏 */
+    /* 顶部自适应导航栏 */
     .topbar {
       position: relative;
       z-index: 10;
-      height: 60px;
-      padding: 0 22px;
+      min-height: 60px;
+      height: auto;
+      padding: 8px 22px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      flex-wrap: wrap;
+      gap: 10px 14px;
       border-bottom: 1px solid var(--border-subtle);
-      background: rgba(9, 14, 28, 0.75);
-      backdrop-filter: blur(24px);
+      background: rgba(9, 14, 28, 0.96);
       flex-shrink: 0;
     }
 
     .brand-group {
       display: flex;
       align-items: center;
-      gap: 18px;
+      flex-wrap: wrap;
+      gap: 8px 16px;
       min-width: 0;
     }
 
@@ -163,9 +155,11 @@
     /* 业务域分段控制器 */
     .domain-switcher {
       display: flex;
+      flex-wrap: wrap;
+      gap: 3px;
       padding: 3px;
       border-radius: 11px;
-      background: rgba(15, 23, 42, 0.88);
+      background: rgba(15, 23, 42, 0.92);
       border: 1px solid var(--border-subtle);
     }
 
@@ -231,19 +225,12 @@
       height: 7px;
       border-radius: 50%;
       background: #10B981;
-      box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
-      animation: pulse 2s infinite;
+      box-shadow: 0 0 8px rgba(16, 185, 129, 0.65);
     }
 
     .status-pill.offline .pulse-dot {
       background: #F43F5E;
-      animation: none;
-    }
-
-    @keyframes pulse {
-      0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }
-      70% { box-shadow: 0 0 0 7px rgba(16, 185, 129, 0); }
-      100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+      box-shadow: none;
     }
 
     .ghost-btn {
@@ -682,6 +669,40 @@
       background: rgba(244, 63, 94, 0.16);
       border-color: rgba(244, 63, 94, 0.35);
       color: #FDA4AF;
+    }
+
+    .mini-badge.risk {
+      background: rgba(239, 68, 68, 0.22);
+      border-color: rgba(248, 113, 113, 0.55);
+      color: #FCA5A5;
+    }
+
+    .mini-badge.fast-path {
+      background: rgba(14, 165, 233, 0.16);
+      border-color: rgba(56, 189, 248, 0.36);
+      color: #7DD3FC;
+    }
+
+    .mini-badge.llm-path {
+      background: rgba(168, 85, 247, 0.20);
+      border-color: rgba(192, 132, 252, 0.42);
+      color: #E9D5FF;
+    }
+
+    .risk-alert-card {
+      border-color: rgba(248, 113, 113, 0.48);
+      background: linear-gradient(155deg, rgba(127, 29, 29, 0.34) 0%, rgba(15, 23, 42, 0.78) 100%);
+    }
+
+    .risk-flag-item {
+      padding: 8px 11px;
+      border-radius: 9px;
+      background: rgba(15, 23, 42, 0.68);
+      border: 1px solid rgba(248, 113, 113, 0.30);
+      border-left: 3px solid #EF4444;
+      font-size: 12px;
+      color: #FEE2E2;
+      line-height: 1.5;
     }
 
     /* 底部悬浮输入坞 */
@@ -1309,8 +1330,7 @@
     .modal-mask {
       position: fixed;
       inset: 0;
-      background: rgba(3, 6, 14, 0.72);
-      backdrop-filter: blur(8px);
+      background: rgba(3, 6, 14, 0.84);
       display: none;
       align-items: center;
       justify-content: center;
@@ -1837,6 +1857,46 @@
             <div style="margin-top:8px;font-size:11.5px;color:var(--text-secondary);" id="res-attr-reason"></div>
           </div>
 
+          <!-- A1.5 规则与大模型冲突风险标记告警卡（当存在冲突或仲裁标记时自动展开） -->
+          <div class="inspector-card glass-panel risk-alert-card" id="spot-risk-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title">
+                <span class="spark" style="background:linear-gradient(135deg,#F87171,#FBBF24);"></span>
+                <span style="color:#FCA5A5;">⚠️ 规则与大模型冲突风险标记 (Risk Flags)</span>
+              </div>
+              <span class="mini-badge risk mono" id="spot-risk-count">0 项风险</span>
+            </div>
+            <div class="amend-list" id="spot-risk-body"></div>
+          </div>
+
+          <!-- A1.8 现券业务可感知精简要素表（意图/子意图、简称/代码、双向报价含形式、独立成交ID与六要素、执行路径、风险标记） -->
+          <div class="inspector-card glass-panel" id="spot-biz-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title">
+                <span class="spark"></span>
+                <span>业务可感知精简输出要素 (bond_parser)</span>
+              </div>
+              <span class="mini-badge fast-path mono" id="spot-fastpath-badge">⚡ 纯规则直出</span>
+            </div>
+            <div class="table-scroll">
+              <table class="glass-tbl">
+                <thead>
+                  <tr>
+                    <th>意图 / 子意图</th>
+                    <th>简称 / 代码</th>
+                    <th>我方方向</th>
+                    <th>我方价(形式) / 量(万)</th>
+                    <th>对手价(形式) / 量(万)</th>
+                    <th>成交ID / 询价ID</th>
+                    <th>成交六要素摘要</th>
+                    <th>风险标记</th>
+                  </tr>
+                </thead>
+                <tbody id="spot-biz-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
           <!-- A2. 现券成交专属面板（识别成交后自动展开额外五要素） -->
           <div class="inspector-card glass-panel deal-glass-card" id="deal-detail-card" style="display:none;">
             <div class="card-header" style="margin-bottom:8px;">
@@ -2038,6 +2098,73 @@
                   <tbody id="mm-inquiries-tbody"></tbody>
                 </table>
               </div>
+            </div>
+          </div>
+
+          <!-- B1.5 资金规则与大模型冲突风险标记告警卡 -->
+          <div class="inspector-card glass-panel risk-alert-card" id="mm-risk-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title">
+                <span class="spark" style="background:linear-gradient(135deg,#F87171,#FBBF24);"></span>
+                <span style="color:#FCA5A5;">⚠️ 规则与大模型冲突风险标记 (Risk Flags)</span>
+              </div>
+              <span class="mini-badge risk mono" id="mm-risk-count">0 项风险</span>
+            </div>
+            <div class="amend-list" id="mm-risk-body"></div>
+          </div>
+
+          <!-- B1.8 资金独立成交识别卡（成交ID rd-... 与询价ID i-... 完全独立） -->
+          <div class="inspector-card glass-panel deal-glass-card" id="mm-deal-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title">
+                <span class="spark"></span>
+                <span style="color:#6EE7B7;">✅ 资金回购成交要素识别结果（独立成交ID）</span>
+              </div>
+              <span class="mono" style="font-size:11.5px;color:#A7F3D0;" id="mm-deal-id-label"></span>
+            </div>
+            <div class="table-scroll">
+              <table class="glass-tbl">
+                <thead>
+                  <tr>
+                    <th>独立成交ID</th>
+                    <th>关联询价单号</th>
+                    <th>方向</th>
+                    <th>期限</th>
+                    <th>成交利率(%)</th>
+                    <th>成交量(万)</th>
+                    <th>本方户 / 对手方</th>
+                    <th>清算速度</th>
+                  </tr>
+                </thead>
+                <tbody id="mm-deal-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- B1.9 资金业务可感知精简要素表 (repo_parser) -->
+          <div class="inspector-card glass-panel" id="mm-biz-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title">
+                <span class="spark"></span>
+                <span>业务可感知精简输出要素 (repo_parser)</span>
+              </div>
+              <span class="mini-badge fast-path mono" id="mm-fastpath-badge">⚡ 纯规则直出</span>
+            </div>
+            <div class="table-scroll">
+              <table class="glass-tbl">
+                <thead>
+                  <tr>
+                    <th>意图 / 子意图</th>
+                    <th>方向 / 期限</th>
+                    <th>我方报价 / 量(万)</th>
+                    <th>对手报价 / 量(万)</th>
+                    <th>成交ID / 询价单号</th>
+                    <th>本方户 / 对手方 / 清算</th>
+                    <th>风险标记</th>
+                  </tr>
+                </thead>
+                <tbody id="mm-biz-tbody"></tbody>
+              </table>
             </div>
           </div>
 
@@ -3132,6 +3259,166 @@
       renderTurnResult(sessionTurns[idx]);
     }
 
+    function getTurnRiskFlags(turn) {
+      if (!turn) return [];
+      const raw = [
+        ...(Array.isArray(turn.risk_flags) ? turn.risk_flags : []),
+        ...(Array.isArray(turn.review_flags) ? turn.review_flags : []),
+        ...((turn.parser && Array.isArray(turn.parser.risk_flags)) ? turn.parser.risk_flags : []),
+      ];
+      const seen = new Set();
+      const out = [];
+      raw.forEach(f => {
+        if (!f || typeof f !== 'object') return;
+        const key = `${f.source || ''}|${f.code || ''}|${f.field || ''}|${f.target_ref || ''}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(f);
+        }
+      });
+      return out;
+    }
+
+    function isTurnFastPath(turn) {
+      if (turn && turn.parser && typeof turn.parser.fast_path === 'boolean') {
+        return turn.parser.fast_path;
+      }
+      const eng = String((turn && turn.execution_engine) || '');
+      return !eng.startsWith('dify-http:');
+    }
+
+    function renderRiskFlagsCard(turn, cardId, countId, bodyId) {
+      const card = document.getElementById(cardId);
+      if (!card) return;
+      const flags = getTurnRiskFlags(turn);
+      if (!flags.length) {
+        card.style.display = 'none';
+        return;
+      }
+      card.style.display = 'flex';
+      document.getElementById(countId).textContent = `${flags.length} 项冲突风险`;
+      document.getElementById(bodyId).innerHTML = flags.map(fl => {
+        const fldLabel = fl.field ? (FIELD_LABELS_CN[fl.field] || fl.field) : '';
+        const rv = fl.rule_value !== undefined && fl.rule_value !== null ? JSON.stringify(fl.rule_value) : '—';
+        const sv = fl.suspected_value !== undefined && fl.suspected_value !== null ? JSON.stringify(fl.suspected_value) : '—';
+        const cmpHtml = (fl.rule_value !== undefined || fl.suspected_value !== undefined)
+          ? `<div class="mono" style="margin-top:3px;font-size:11px;color:#FDE68A;">规则保留值: <strong>${escapeHtml(rv)}</strong> ｜ 模型冲突建议值: <strong style="color:#FCA5A5;">${escapeHtml(sv)}</strong></div>`
+          : '';
+        return `
+          <div class="risk-flag-item">
+            <div><strong class="mono" style="color:#FCA5A5;">[${escapeHtml(fl.code || 'RISK_FLAG')}]</strong>${fldLabel ? ` · 字段: <strong>${escapeHtml(fldLabel)}</strong>` : ''}${fl.source ? ` <span class="mono" style="font-size:10.5px;color:#CBD5E1;">(${escapeHtml(fl.source)})</span>` : ''}</div>
+            ${cmpHtml}
+            ${fl.reason ? `<div style="margin-top:2px;font-size:11px;color:#E2E8F0;">原因: ${escapeHtml(fl.reason)}</div>` : ''}
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderSpotBusinessCard(turn) {
+      const card = document.getElementById('spot-biz-card');
+      if (!card) return;
+      const fast = isTurnFastPath(turn);
+      const fpBadge = document.getElementById('spot-fastpath-badge');
+      if (fpBadge) {
+        fpBadge.className = `mini-badge ${fast ? 'fast-path' : 'llm-path'} mono`;
+        fpBadge.textContent = fast ? '⚡ 纯规则直出' : '🤖 大模型辅助';
+      }
+      const rows = Array.isArray(turn.business_rows) ? turn.business_rows : [];
+      if (!rows.length) {
+        card.style.display = 'none';
+        return;
+      }
+      card.style.display = 'flex';
+      document.getElementById('spot-biz-tbody').innerHTML = rows.map(r => {
+        const ourPx = r.our_price != null ? `${r.our_price}${r.our_price_form && r.our_price_form !== '收益率' ? '(' + r.our_price_form + ')' : '%'}` : '--';
+        const cntPx = r.counter_price != null ? `${r.counter_price}${r.counter_price_form && r.counter_price_form !== '收益率' ? '(' + r.counter_price_form + ')' : '%'}` : '--';
+        const idCol = r.deal_id
+          ? `<span style="color:#6EE7B7;font-weight:700;">${escapeHtml(r.deal_id)}</span>${r.inquiry_id ? '<br><span style="font-size:10px;color:var(--text-muted);">源:' + escapeHtml(r.inquiry_id) + '</span>' : ''}`
+          : escapeHtml(r.inquiry_id || '—');
+        const dealSix = r.intent_category === '成交'
+          ? `${escapeHtml(r.deal_price_display || '--')} × ${escapeHtml(fmtNum(r.deal_volume_wan, '万'))} ｜ ${escapeHtml(r.exercise_type || '—')} ｜ ${escapeHtml(r.counterparty_name || '--')} ｜ ${escapeHtml(r.settlement_date || '—')}`
+          : '—';
+        const riskCell = r.risk_flags_text
+          ? `<span class="mini-badge risk mono">${escapeHtml(r.risk_flags_text)}</span>`
+          : '<span style="color:var(--text-muted);">无冲突</span>';
+        return `
+          <tr>
+            <td><strong>${escapeHtml(r.intent_category)}</strong><br><span style="font-size:10.5px;color:#93C5FD;">${escapeHtml(r.sub_intent || '')}</span></td>
+            <td><strong>${escapeHtml(r.bond_name || '—')}</strong><br><span class="mono" style="font-size:10.5px;color:var(--text-secondary);">${escapeHtml(r.bond_code || '')}</span></td>
+            <td class="mono">${escapeHtml(r.our_direction || '—')}</td>
+            <td class="mono">${escapeHtml(ourPx)} / ${escapeHtml(r.our_volume_wan != null ? r.our_volume_wan : '--')}</td>
+            <td class="mono">${escapeHtml(cntPx)} / ${escapeHtml(r.counter_volume_wan != null ? r.counter_volume_wan : '--')}</td>
+            <td class="mono">${idCol}</td>
+            <td style="font-size:11px;">${dealSix}</td>
+            <td>${riskCell}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function renderRepoDealsAndBusinessCard(turn) {
+      const dealCard = document.getElementById('mm-deal-card');
+      const deals = (turn.engine_result && Array.isArray(turn.engine_result.deal_results)) ? turn.engine_result.deal_results : [];
+      if (dealCard) {
+        if (deals.length) {
+          dealCard.style.display = 'flex';
+          document.getElementById('mm-deal-id-label').textContent = deals.map(d => d.deal_id).join(', ');
+          document.getElementById('mm-deal-tbody').innerHTML = deals.map(d => {
+            const df = d.fields || {};
+            const cp = df.counterparty_account_raw || df.counterparty_institution_raw || '—';
+            return `
+              <tr>
+                <td class="mono" style="color:#6EE7B7;font-weight:700;">${escapeHtml(d.deal_id || '')}</td>
+                <td class="mono" style="color:var(--text-secondary);">${escapeHtml(d.inquiry_id || '独立口头成交')}</td>
+                <td>${escapeHtml(df.huaxia_repo_direction || df.funding_direction || '—')}</td>
+                <td class="mono">${escapeHtml(df.tenor || '—')}</td>
+                <td class="mono" style="color:#FCD34D;">${df.rate_pct != null ? escapeHtml(df.rate_pct) + '%' : '—'}</td>
+                <td class="mono">${df.amount_wan != null ? escapeHtml(df.amount_wan) : '—'}</td>
+                <td>${escapeHtml([df.our_account_raw, cp].filter(Boolean).join(' → '))}</td>
+                <td class="mono">${escapeHtml(df.settlement_speed || 'T+0')}</td>
+              </tr>
+            `;
+          }).join('');
+        } else {
+          dealCard.style.display = 'none';
+        }
+      }
+
+      const bizCard = document.getElementById('mm-biz-card');
+      if (!bizCard) return;
+      const fast = isTurnFastPath(turn);
+      const fpBadge = document.getElementById('mm-fastpath-badge');
+      if (fpBadge) {
+        fpBadge.className = `mini-badge ${fast ? 'fast-path' : 'llm-path'} mono`;
+        fpBadge.textContent = fast ? '⚡ 纯规则直出' : '🤖 大模型辅助';
+      }
+      const rows = Array.isArray(turn.business_rows) ? turn.business_rows : [];
+      if (!rows.length) {
+        bizCard.style.display = 'none';
+        return;
+      }
+      bizCard.style.display = 'flex';
+      document.getElementById('mm-biz-tbody').innerHTML = rows.map(r => {
+        const idCol = r.deal_id
+          ? `<span style="color:#6EE7B7;font-weight:700;">${escapeHtml(r.deal_id)}</span>${r.inquiry_id ? '<br><span style="font-size:10px;color:var(--text-muted);">源:' + escapeHtml(r.inquiry_id.slice(0, 14)) + '</span>' : ''}`
+          : escapeHtml(r.inquiry_id ? String(r.inquiry_id).slice(0, 14) : '—');
+        const riskCell = r.risk_flags_text
+          ? `<span class="mini-badge risk mono">${escapeHtml(r.risk_flags_text)}</span>`
+          : '<span style="color:var(--text-muted);">无冲突</span>';
+        return `
+          <tr>
+            <td><strong>${escapeHtml(r.intent_category)}</strong><br><span style="font-size:10.5px;color:#6EE7B7;">${escapeHtml(r.sub_intent || '')}</span></td>
+            <td class="mono">${escapeHtml(r.repo_direction || r.our_direction || '—')} · ${escapeHtml(r.tenor || '—')}</td>
+            <td class="mono">${r.our_rate_pct != null ? escapeHtml(r.our_rate_pct) + '%' : '--'} / ${r.our_amount_wan != null ? escapeHtml(r.our_amount_wan) : '--'}</td>
+            <td class="mono">${r.counter_rate_pct != null ? escapeHtml(r.counter_rate_pct) + '%' : '--'} / ${r.counter_amount_wan != null ? escapeHtml(r.counter_amount_wan) : '--'}</td>
+            <td class="mono">${idCol}</td>
+            <td style="font-size:11px;">${escapeHtml([r.our_account, r.counterparty_name, r.settlement_speed].filter(Boolean).join(' ｜ ') || '—')}</td>
+            <td>${riskCell}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
     function buildTurnRowElement(turn, idx, { animateIn = false } = {}) {
       const v = turn.ui_view;
       const isSent = v.message_direction !== 'received';
@@ -3147,10 +3434,21 @@
           statusTag += `<span class="mini-badge quote">批量 ${v.batch_quotes.length} 条</span>`;
         }
       } else {
-        if (v.inquiry_status === 'confirmed') statusTag = `<span class="mini-badge deal">要素齐备</span>`;
+        const repoDeals = (turn.engine_result && Array.isArray(turn.engine_result.deal_results)) ? turn.engine_result.deal_results : [];
+        if (repoDeals.length) statusTag = `<span class="mini-badge deal">✅ 成交 ${escapeHtml(repoDeals[0].deal_id || '')}</span>`;
+        else if (v.inquiry_status === 'confirmed') statusTag = `<span class="mini-badge deal">要素齐备</span>`;
         else if (v.inquiry_status === 'cancelled') statusTag = `<span class="mini-badge cancel">已撤单</span>`;
         else if (v.inquiry_status === 'needs_clarification') statusTag = `<span class="mini-badge quote">待澄清</span>`;
       }
+
+      const fastFlag = isTurnFastPath(turn);
+      const pathBadge = fastFlag
+        ? `<span class="mini-badge fast-path" title="无需大模型，纯规则确定性直出">⚡规则直出</span>`
+        : `<span class="mini-badge llm-path" title="触发大模型辅助节点与八道门控仲裁">🤖模型辅助</span>`;
+      const riskFlags = getTurnRiskFlags(turn);
+      const riskBadge = riskFlags.length
+        ? `<span class="mini-badge risk" title="大模型输出与规则存在冲突或复核告警">⚠️ 风险标记(${riskFlags.length})</span>`
+        : '';
 
       const summaryText = turn.domain === 'spot_bond' ? (v.bond_name || '') : (v.summary_badge || '');
       row.innerHTML = `
@@ -3165,6 +3463,8 @@
           ${v.inquiry_id ? `<span class="mini-badge mono">${escapeHtml(String(v.inquiry_id).split(' ')[0].slice(0, 16))}</span>` : ''}
           ${summaryText ? `<span class="mini-badge">${escapeHtml(summaryText.slice(0, 22))}</span>` : ''}
           ${statusTag}
+          ${pathBadge}
+          ${riskBadge}
         </div>
       `;
       return row;
@@ -3226,6 +3526,8 @@
       spotBadge.className = 'status-badge';
       spotBadge.textContent = '未成交 / 等待输入';
       document.getElementById('deal-detail-card').style.display = 'none';
+      if (document.getElementById('spot-risk-card')) document.getElementById('spot-risk-card').style.display = 'none';
+      if (document.getElementById('spot-biz-card')) document.getElementById('spot-biz-card').style.display = 'none';
       document.getElementById('shorthand-amend-card').style.display = 'none';
       document.getElementById('batch-quotes-card').style.display = 'none';
       document.getElementById('spot-es-entities-card').style.display = 'none';
@@ -3251,6 +3553,9 @@
       document.getElementById('mm-collateral-req').textContent = '—';
       document.getElementById('mm-missing-hint').textContent = '—';
       document.getElementById('mm-inquiries-wrap').style.display = 'none';
+      if (document.getElementById('mm-risk-card')) document.getElementById('mm-risk-card').style.display = 'none';
+      if (document.getElementById('mm-deal-card')) document.getElementById('mm-deal-card').style.display = 'none';
+      if (document.getElementById('mm-biz-card')) document.getElementById('mm-biz-card').style.display = 'none';
       document.getElementById('mm-amend-card').style.display = 'none';
       document.getElementById('mm-collateral-card').style.display = 'none';
       document.getElementById('mm-es-entities-card').style.display = 'none';
@@ -3400,6 +3705,8 @@
         bqCard.style.display = 'none';
       }
 
+      renderRiskFlagsCard(turn, 'spot-risk-card', 'spot-risk-count', 'spot-risk-body');
+      renderSpotBusinessCard(turn);
       renderCorpusEsEntitiesCard(v.es_entities, 'spot-es-entities-card', 'spot-es-entities-meta', 'spot-es-entities-tbody');
 
       const dlvs = turn.downstream_deliveries || [];
@@ -3577,6 +3884,8 @@
         colCard.style.display = 'none';
       }
 
+      renderRiskFlagsCard(turn, 'mm-risk-card', 'mm-risk-count', 'mm-risk-body');
+      renderRepoDealsAndBusinessCard(turn);
       renderCorpusEsEntitiesCard(v.es_entities, 'mm-es-entities-card', 'mm-es-entities-meta', 'mm-es-entities-tbody');
 
       // 资金市场报价池卡片
@@ -4150,8 +4459,10 @@
       const text = (inputEl.value || '').trim();
       if (!text) return;
       const btn = document.getElementById('btn-es-run');
-      btn.disabled = true;
-      document.getElementById('es-latency-badge').textContent = '检索中...';
+      if (btn && btn.disabled) return;
+      if (btn) btn.disabled = true;
+      const badgeEl = document.getElementById('es-latency-badge');
+      badgeEl.textContent = '检索中...';
       try {
         const reqBody = { text, size: 10 };
         if (esSelectedTypes.length > 0) {
@@ -4164,14 +4475,14 @@
         });
         const data = await resp.json();
         if (!resp.ok) {
-          alert('模糊匹配请求失败: ' + (data.error || resp.status));
+          badgeEl.textContent = `❌ 检索失败: ${(data && data.error) || resp.status}`;
           return;
         }
         renderEsFuzzyResult(text, data);
       } catch (err) {
-        alert('模糊匹配请求异常: ' + err);
+        badgeEl.textContent = `❌ 请求异常: ${(err && err.message) || err}`;
       } finally {
-        btn.disabled = false;
+        if (btn) btn.disabled = false;
       }
     }
 

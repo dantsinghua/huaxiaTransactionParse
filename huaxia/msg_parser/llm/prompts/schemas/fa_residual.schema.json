@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "huaxia/msg_parser/flows/fa_residual",
+  "title": "F-A 残余口语抽取 huaxia-spot-residual",
+  "description": "output.events[].fields 的 properties 在运行时按 input.allowed_fields 收窄（additionalProperties=false）。our 发言方: our_direction/our_yield_pct/our_volume_wan/our_account_raw/settlement_raw/exercise_flag/bond_code；counter 发言方: counter_yield_pct/counter_volume_wan/exercise_flag/bond_code。",
+  "input": {
+    "type": "object",
+    "required": ["segment_id", "speaker", "residual_masked", "allowed_fields", "candidates", "allowed_targets"],
+    "additionalProperties": false,
+    "properties": {
+      "segment_id": {"type": "string"},
+      "speaker": {"enum": ["our", "counter"]},
+      "residual_masked": {"type": "string", "maxLength": 2000},
+      "masked_tokens": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["ph", "kind"],
+          "properties": {
+            "ph": {"type": "string", "pattern": "^\\{(BOND|YIELD|QTY|DIR|DATE|ACCT|INST|NUM)\\d*\\}$"},
+            "kind": {"type": "string", "description": "只给类型，不给数值，例如 bond / yield_pct(our) / volume_wan / direction"}
+          }
+        }
+      },
+      "allowed_fields": {
+        "type": "array",
+        "items": {"enum": ["our_direction", "our_yield_pct", "our_volume_wan", "our_account_raw", "settlement_raw", "counter_yield_pct", "counter_volume_wan", "exercise_flag", "bond_code"]},
+        "uniqueItems": true
+      },
+      "candidates": {
+        "type": "array",
+        "maxItems": 5,
+        "items": {
+          "type": "object",
+          "required": ["ref", "bond_name"],
+          "properties": {
+            "ref": {"type": "string"},
+            "bond_name": {"type": ["string", "null"]},
+            "our_direction": {"enum": ["bid", "ofr", null]},
+            "anchor_yield_pct": {"type": ["number", "null"]},
+            "last_proposer": {"enum": ["our", "counter", null]},
+            "slots": {
+              "type": "object",
+              "properties": {
+                "our_yield_pct": {"type": ["number", "null"]},
+                "our_volume_wan": {"type": ["number", "null"]},
+                "counter_yield_pct": {"type": ["number", "null"]},
+                "counter_volume_wan": {"type": ["number", "null"]}
+              }
+            }
+          }
+        }
+      },
+      "allowed_targets": {"type": "array", "items": {"type": "string"}},
+      "recent": {
+        "type": "array",
+        "maxItems": 3,
+        "items": {"type": "object", "properties": {"speaker": {"enum": ["our", "counter"]}, "text": {"type": "string"}}}
+      }
+    }
+  },
+  "output": {
+    "type": "object",
+    "required": ["segment_id", "events"],
+    "additionalProperties": false,
+    "$defs": {
+      "num_field": {
+        "type": "object", "required": ["value", "evidence", "confidence"], "additionalProperties": false,
+        "properties": {"value": {"type": "number"}, "evidence": {"type": "string", "minLength": 1}, "confidence": {"type": "number", "minimum": 0, "maximum": 1}}
+      },
+      "str_field": {
+        "type": "object", "required": ["value", "evidence", "confidence"], "additionalProperties": false,
+        "properties": {"value": {"type": "string", "minLength": 1}, "evidence": {"type": "string", "minLength": 1}, "confidence": {"type": "number", "minimum": 0, "maximum": 1}}
+      }
+    },
+    "properties": {
+      "segment_id": {"type": "string"},
+      "events": {
+        "type": "array",
+        "maxItems": 3,
+        "items": {
+          "type": "object",
+          "required": ["target_ref", "speech_act", "fields", "confidence"],
+          "additionalProperties": false,
+          "properties": {
+            "target_ref": {"type": ["string", "null"]},
+            "speech_act": {"enum": ["QUOTE_PROPOSE", "SUPPLEMENT_ONLY", "PURE_CONFIRM", "PARTIAL_CONFIRM", "QUESTION", "HOLD_CHAT", "STAND_FIRM", "CANCEL_INTENT", "OTHER"]},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            "fields": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "our_direction": {"allOf": [{"$ref": "#/output/$defs/str_field"}, {"properties": {"value": {"enum": ["bid", "ofr"]}}}]},
+                "our_yield_pct": {"$ref": "#/output/$defs/num_field"},
+                "our_volume_wan": {"$ref": "#/output/$defs/num_field"},
+                "our_account_raw": {"$ref": "#/output/$defs/str_field"},
+                "settlement_raw": {"$ref": "#/output/$defs/str_field"},
+                "counter_yield_pct": {"$ref": "#/output/$defs/num_field"},
+                "counter_volume_wan": {"$ref": "#/output/$defs/num_field"},
+                "exercise_flag": {"allOf": [{"$ref": "#/output/$defs/str_field"}, {"properties": {"value": {"enum": ["行权", "到期"]}}}]},
+                "bond_code": {"allOf": [{"$ref": "#/output/$defs/str_field"}, {"properties": {"value": {"pattern": "^\\d{6,9}(\\.(IB|SH|SZ|BJ))?$"}}}]}
+              }
+            }
+          }
+        }
+      },
+      "unparsed": {"type": "array", "items": {"type": "string"}}
+    }
+  }
+}

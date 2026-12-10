@@ -1,8 +1,8 @@
 :root {
   --bg-base: #060913;
-  --glass-surface: rgba(15, 23, 42, 0.58);
-  --glass-elevated: rgba(30, 41, 59, 0.52);
-  --glass-hover: rgba(51, 65, 85, 0.48);
+  --glass-surface: rgba(15, 23, 42, 0.92);
+  --glass-elevated: rgba(30, 41, 59, 0.88);
+  --glass-hover: rgba(51, 65, 85, 0.72);
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-highlight: rgba(255, 255, 255, 0.16);
   --text-primary: #F8FAFC;
@@ -64,15 +64,13 @@ body {
 .aurora-orb {
   position: absolute;
   border-radius: 50%;
-  filter: blur(90px);
-  opacity: 0.42;
-  animation: floatOrb 18s ease-in-out infinite alternate;
+  opacity: 0.22;
 }
 
 .orb-1 {
   width: 420px;
   height: 420px;
-  background: #2563EB;
+  background: radial-gradient(circle, rgba(37, 99, 235, 0.55) 0%, transparent 70%);
   top: -120px;
   left: 8%;
 }
@@ -80,48 +78,42 @@ body {
 .orb-2 {
   width: 380px;
   height: 380px;
-  background: #0D9488;
+  background: radial-gradient(circle, rgba(13, 148, 136, 0.55) 0%, transparent 70%);
   bottom: -100px;
   right: 10%;
-  animation-delay: -6s;
 }
 
-@keyframes floatOrb {
-  0% { transform: translate(0, 0) scale(1); }
-  100% { transform: translate(30px, 24px) scale(1.08); }
-}
-
-/* 通用毛玻璃容器 */
+/* 通用高对比暗色面板（去除高开销背景高斯模糊重绘，保障机房无 GPU 云桌面 60fps 流畅滚动） */
 .glass-panel {
   background: var(--glass-surface);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
   border: 1px solid var(--border-subtle);
   box-shadow:
-    0 20px 40px -15px rgba(0, 0, 0, 0.55),
+    0 18px 36px -16px rgba(0, 0, 0, 0.60),
     inset 0 1px 0 0 rgba(255, 255, 255, 0.08);
 }
 
-/* 顶部纤细毛玻璃导航栏 */
+/* 顶部自适应导航栏（窄屏自动折行，杜绝页签与右侧状态胶囊重叠） */
 .topbar {
   position: relative;
   z-index: 10;
-  height: 60px;
-  padding: 0 22px;
+  min-height: 60px;
+  height: auto;
+  padding: 8px 22px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 14px;
   border-bottom: 1px solid var(--border-subtle);
-  background: rgba(9, 14, 28, 0.75);
-  backdrop-filter: blur(24px);
+  background: rgba(9, 14, 28, 0.96);
   flex-shrink: 0;
 }
 
 .brand-group {
   display: flex;
   align-items: center;
-  gap: 18px;
+  flex-wrap: wrap;
+  gap: 8px 16px;
   min-width: 0;
 }
 
@@ -156,9 +148,11 @@ body {
 /* 业务域分段控制器 */
 .domain-switcher {
   display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
   padding: 3px;
   border-radius: 11px;
-  background: rgba(15, 23, 42, 0.88);
+  background: rgba(15, 23, 42, 0.92);
   border: 1px solid var(--border-subtle);
 }
 
@@ -224,19 +218,12 @@ body {
   height: 7px;
   border-radius: 50%;
   background: #10B981;
-  box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7);
-  animation: pulse 2s infinite;
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.65);
 }
 
 .status-pill.offline .pulse-dot {
   background: #F43F5E;
-  animation: none;
-}
-
-@keyframes pulse {
-  0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }
-  70% { box-shadow: 0 0 0 7px rgba(16, 185, 129, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+  box-shadow: none;
 }
 
 .ghost-btn {
@@ -675,6 +662,40 @@ body {
   background: rgba(244, 63, 94, 0.16);
   border-color: rgba(244, 63, 94, 0.35);
   color: #FDA4AF;
+}
+
+.mini-badge.risk {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(248, 113, 113, 0.55);
+  color: #FCA5A5;
+}
+
+.mini-badge.fast-path {
+  background: rgba(14, 165, 233, 0.16);
+  border-color: rgba(56, 189, 248, 0.36);
+  color: #7DD3FC;
+}
+
+.mini-badge.llm-path {
+  background: rgba(168, 85, 247, 0.20);
+  border-color: rgba(192, 132, 252, 0.42);
+  color: #E9D5FF;
+}
+
+.risk-alert-card {
+  border-color: rgba(248, 113, 113, 0.48);
+  background: linear-gradient(155deg, rgba(127, 29, 29, 0.34) 0%, rgba(15, 23, 42, 0.78) 100%);
+}
+
+.risk-flag-item {
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.68);
+  border: 1px solid rgba(248, 113, 113, 0.30);
+  border-left: 3px solid #EF4444;
+  font-size: 12px;
+  color: #FEE2E2;
+  line-height: 1.5;
 }
 
 /* 底部悬浮输入坞 */
@@ -1302,8 +1323,7 @@ table.glass-tbl tr:hover td {
 .modal-mask {
   position: fixed;
   inset: 0;
-  background: rgba(3, 6, 14, 0.72);
-  backdrop-filter: blur(8px);
+  background: rgba(3, 6, 14, 0.84);
   display: none;
   align-items: center;
   justify-content: center;

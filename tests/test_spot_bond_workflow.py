@@ -117,7 +117,21 @@ class SpotBondWorkflowTest(unittest.TestCase):
         r1 = process_spot_message(m1)
         st = r1['state']
         self.assertEqual(len(r1['quote_results']), 1)
-        self.assertEqual(len(r1['current_results']), 1)
+        # K1: 我方纯格式化行情只写行情簿，不直接建询价；后续我方口语引用锚点才建单
+        self.assertEqual(len(st['inquiries']), 0)
+
+        m1_inq = {
+            'message_id': 'm1_inq',
+            'conversation_id': conv,
+            'message_direction': 'sent',
+            'sender_id': 'huaxia_trader',
+            'raw_text': '98 bid 2000',
+        }
+        r1_inq = process_spot_message(m1_inq, st)
+        st = r1_inq['state']
+        self.assertEqual(len(st['inquiries']), 1)
+        self.assertEqual(st['inquiries'][0]['fields']['bond_code'], '232380076')
+        self.assertEqual(st['inquiries'][0]['fields']['volume_wan'], 2000.0)
 
         # Turn 2: 我方贴入第二只（建行永续 1.985）
         m2 = {

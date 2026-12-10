@@ -68,6 +68,10 @@ class _ThreadedStubServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 class Batch4ReceiverAndWebTests(unittest.TestCase):
     def setUp(self):
+        # 本类仍验证旧管理/查询路由的业务结果：按测试方案显式声明非公开模式（不把断言改成 404）。
+        _env_patch = patch.dict(os.environ, {'MSG_RECEIVER_PUBLIC_ONLY': '0'})
+        _env_patch.start()
+        self.addCleanup(_env_patch.stop)
         self._tmp = tempfile.TemporaryDirectory(prefix='hx-batch4-')
         self.tmp_path = Path(self._tmp.name)
         self.env_file = self.tmp_path / 'msg_receiver.env'

@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 import unicodedata
 
@@ -22,6 +22,13 @@ FULLWIDTH_MAP = str.maketrans('０１２３４５６７８９．％＋－−：�
 BOND_CODE_FULL_RE = re.compile(
     r'(?<![0-9A-Za-z])(\d{6,9})\.(IB|SH|SZ|BJ)(?:\([^()\s]{1,6}\))?(?![A-Za-z])',
     re.I,
+)
+BOND_NAME_NO_YEAR_PAT = r'[\u4e00-\u9fff]{2,6}(?:KV|KY|YK|\d{0,3}优)\d{0,3}'
+BOND_NAME_QUOTE_RE = re.compile(
+    r'(?:[0-9]{2}[\u4e00-\u9fffA-Za-z]{1,18}[0-9A-Za-z]{0,10}(?:\([^()\s]{1,8}\)){0,2}'
+    r'|' + BOND_NAME_NO_YEAR_PAT +
+    r'|G[A-Z]?\d{0,2}[\u4e00-\u9fffA-Za-z0-9]{2,10}'
+    r'|新建元\d+[A-Z]?)'
 )
 TENOR_TOKEN_RE = re.compile(
     r'(?<![0-9A-Za-z.])(?:\d+(?:\.\d+)?\s*[YDyd](?:\s*\(\s*休\s*\d+\s*\))?(?:\s*\+\s*(?:N|NY|\d+(?:\.\d+)?\s*[YDyd])(?:\s*\(\s*休\s*\d+\s*\))?)?(?:\s*\(\s*休\s*\d+\s*\))?)(?![0-9A-Za-z])'
@@ -32,21 +39,25 @@ RATING_TOKEN_RE = re.compile(
 SETTLEMENT_DATE_TOKEN_RE = re.compile(
     r'(?<![0-9.])'
     r'(?:'
-    r'(?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0?[1-9])\s*(?:\+\s*\d+|交易所)'
-    r'|(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日\s*(?:\+\s*\d+|交易所)'
+    r'\d{4}[-/.](?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9])(?:\s*\+\s*\d+)?'
+    r'|(?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0?[1-9])\s*(?:\+\s*\d+|交易所)'
+    r'|(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日(?:\s*(?:\+\s*\d+|交易所))?'
     r')'
     r'(?![0-9A-Za-z.%])'
 )
 SETTLEMENT_TOKEN_RE = re.compile(
     r'(?<![0-9.])'
     r'(?:'
-    r'(?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0?[1-9])\s*(?:\+\s*\d+|交易所)'
-    r'|(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日\s*(?:\+\s*\d+|交易所)'
+    r'\d{4}[-/.](?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9])(?:\s*\+\s*\d+)?'
+    r'|(?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0?[1-9])\s*(?:\+\s*\d+|交易所)'
+    r'|(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日(?:\s*(?:\+\s*\d+|交易所))?'
+    r'|(?:(?:交割|清算|结算)\s*[:：]?\s*)(?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0?[1-9])'
+    r'|(?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0?[1-9])(?=\s*(?:交割|清算|结算))'
     r'|(?:今天|明天)\s*\+\s*\d+'
     r'|[Tt]\s*\+\s*\d+'
     r')'
     r'(?![0-9A-Za-z.%])'
-    r'|(?<!估值)(?<!估值\s)(?<![0-9A-Za-z.+\-*])\+[01](?![0-9]|bp|BP)'
+    r'|(?<!估值)(?<!估值\s)(?<![0-9A-Za-z.+\-*])\+\d{1,2}(?![0-9.]|bp|BP)'
 )
 EXPLICIT_INTEGER_YIELD_RE = re.compile(
     r'(?<![0-9A-Za-z.+\-])([1-9]|1[0-2])(?![0-9.])\s*(?:%\s*(行权|到期)?|(行权|到期))'
@@ -65,6 +76,18 @@ SPOT_VOL_UNITS = {
     '万': Decimal('1'),
     '万元': Decimal('1'),
 }
+
+
+PLACEHOLDER_NOISE_RE = re.compile(
+    r'\[/(?:face|pic|file|image|audio|video)/[^\]]+\]|\[(?:图片|表情|文件|语音|视频|image|pic|emoji)\]',
+    re.I,
+)
+
+
+def strip_placeholder_noise(text: str | None) -> str:
+    if not text:
+        return ''
+    return PLACEHOLDER_NOISE_RE.sub(' ', str(text))
 
 
 def norm_spot_text(text: str | None) -> str:
@@ -360,7 +383,7 @@ def parse_single_volume(token: str) -> float | None:
 def resolve_shorthand_yield(
     digits_token: str,
     anchor_yield: float | None,
-    max_bp_diff: float = 45.0,
+    max_bp_diff: float | None = 45.0,
 ) -> float | None:
     """将 2/3/4 位非规范性尾数（如 '985'、'2575'、'015'、'27'）结合上下文锚点还原为完整收益率(%)。"""
     s = digits_token.strip()
@@ -384,7 +407,7 @@ def resolve_shorthand_yield(
     if len(ties) != 1:
         return None
     diff_bp = abs(best - anchor) * Decimal(100)
-    if diff_bp <= Decimal(str(max_bp_diff)):
+    if max_bp_diff is None or diff_bp <= Decimal(str(max_bp_diff)):
         return float(best)
     return None
 
@@ -403,11 +426,11 @@ def resolve_integer_yield(digit_token: str, anchor_yield: float | None, max_bp_d
     return None
 
 
-def _parse_ref_date_and_year(message_time: str | None) -> tuple[date | None, int]:
-    """从 message_time 提取参考公历日期与参考年份；若无有效年份(<2000)则取当前自然年。"""
-    default_year = datetime.now().year
+def _parse_ref_date_and_year(message_time: str | None) -> tuple[date, int]:
+    """从 message_time 提取参考公历日期与参考年份；若无有效日期则取当天自然日（date.today()）。"""
+    today_dt = datetime.now().date()
     if not message_time:
-        return None, default_year
+        return today_dt, today_dt.year
     s = str(message_time).strip()
     m = re.match(r'^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})', s)
     if m:
@@ -416,26 +439,169 @@ def _parse_ref_date_and_year(message_time: str | None) -> tuple[date | None, int
             try:
                 return date(yr, mo, dy), yr
             except ValueError:
-                return None, yr
-    return None, default_year
+                return today_dt, yr
+    return today_dt, today_dt.year
+
+
+def round_half_up_2(val: float | int | Decimal | None) -> float | None:
+    """估值±xbp保留两位小数四舍五入（ROUND_HALF_UP）。"""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(Decimal(str(val)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def format_yield_tick(val: float | int | Decimal | None) -> float | None:
+    """非『估值±x』报价原样保留原始有效小数精度，不做2位小数四舍五入或截断（仅消除二进制浮点噪点，如 2.015、1.4825、99.12345 原样保留）。"""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(Decimal(str(round(float(val), 8))).normalize())
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def extract_price_form_token(
+    text: str,
+    *,
+    anchor_net: float | None = None,
+    anchor_full: float | None = None,
+) -> dict | None:
+    """抽取显式净价/全价关键字报价（如 '净价99.11'、'99.11净价'、'全价102.83'、'102.83全价'、'83全价bid'）。
+
+    若文本不含『净价』或『全价』关键字（如 '80 bid'），返回 None（按默认『收益率』逻辑处理）。
+    """
+    if not text or ('净价' not in text and '全价' not in text):
+        return None
+
+    def _resolve_clean_dirty_shorthand(digits_s: str, anchor: float | None) -> float:
+        frac = Decimal(digits_s) / (Decimal(10) ** len(digits_s))
+        if anchor is not None and 50.0 <= float(anchor) <= 200.0:
+            anc_d = Decimal(str(anchor))
+            base = int(anc_d)
+            cands = [Decimal(base + d) + frac for d in (-1, 0, 1) if base + d >= 50]
+            return float(min(cands, key=lambda c: abs(c - anc_d)))
+        return float(Decimal(100) + frac)
+
+    for form, kw, anc in (('全价', '全价', anchor_full), ('净价', '净价', anchor_net)):
+        m = re.search(rf'{kw}\s*[:：]?\s*(\d+\.\d+)|(?<![0-9.])(\d+\.\d+)\s*{kw}', text)
+        if m:
+            raw_num = m.group(1) or m.group(2)
+            return {
+                'price_form': form,
+                'value': float(raw_num),
+                'raw_token': m.group(0).strip(),
+                'span': m.span(),
+                'is_shorthand': False,
+            }
+        ms = re.search(rf'{kw}\s*[:：]?\s*(\d{{2}})(?![0-9.])|(?<![0-9.])(\d{{2}})\s*{kw}', text)
+        if ms:
+            dtok = ms.group(1) or ms.group(2)
+            return {
+                'price_form': form,
+                'value': _resolve_clean_dirty_shorthand(dtok, anc),
+                'raw_token': ms.group(0).strip(),
+                'span': ms.span(),
+                'is_shorthand': True,
+            }
+    return None
+
+
+def format_deal_price_display(
+    yield_pct: float | None,
+    *,
+    net_price: float | None = None,
+    full_price: float | None = None,
+    price_form: str | None = None,
+) -> tuple[str, float | None, str | None]:
+    """标准化成交价格与报价形式：
+    - 默认收益率（如 2.39）：返回 ('收益率', 2.39, '2.39')
+    - 净价（如 99.19）：返回 ('净价', 99.19, '净价99.19')
+    - 全价（如 103.67）：返回 ('全价', 103.67, '103.67全价')
+    """
+    if price_form == '全价' or (full_price is not None and yield_pct is None):
+        v = full_price
+        disp = f'{v:g}全价' if isinstance(v, (int, float)) else None
+        return '全价', v, disp
+    if price_form == '净价' or (net_price is not None and yield_pct is None):
+        v = net_price
+        disp = f'净价{v:g}' if isinstance(v, (int, float)) else None
+        return '净价', v, disp
+    if yield_pct is not None:
+        yt = format_yield_tick(yield_pct)
+        if yt is not None:
+            d_yt = Decimal(str(yt)).normalize()
+            s_yt = format(d_yt, 'f')
+            if '.' not in s_yt:
+                disp = s_yt
+            else:
+                int_p, frac_p = s_yt.split('.', 1)
+                # 诸如 2.39 -> '2.39', 2.015 -> '2.015', 2.2175 -> '2.2175', 2.3 -> '2.3'
+                disp = f'{int_p}.{frac_p}' if frac_p else int_p
+            return '收益率', yt, disp
+        return '收益率', yield_pct, f'{yield_pct:g}'
+    if full_price is not None:
+        return '全价', full_price, f'{full_price:g}全价'
+    if net_price is not None:
+        return '净价', net_price, f'净价{net_price:g}'
+    return (price_form or '收益率'), None, None
+
+
+def classify_settlement_form(settlement_raw: str | None) -> str | None:
+    """区分清算形式：'日期+x'（如 12.10+0）、'纯日期'（如 12.10 / 12月10日 / 12.03交易所）、'T+x'（如 T+0/T+1）、'+x'（无T的 +0/+1）。"""
+    if not settlement_raw:
+        return None
+    tok = re.sub(r'^(?:交割|清算|结算)[:：]?', '', re.sub(r'\s+', '', str(settlement_raw)).strip())
+    if not tok:
+        return None
+    if re.match(r'^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}\.\d{1,2}|\d{1,2}月\d{1,2}日)\+\d+$', tok):
+        return '日期+x'
+    if re.match(r'^[Tt]\+\d+$', tok):
+        return 'T+x'
+    if re.match(r'^(?:今天|明天)?\+\d+$', tok):
+        return '+x'
+    if re.match(r'^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}\.\d{1,2}(?:交易所)?|\d{1,2}月\d{1,2}日(?:交易所)?)$', tok):
+        return '纯日期'
+    return '其他'
 
 
 def resolve_delivery_date(settlement_raw: str | None, message_time: str | None = None) -> dict | None:
-    """将清算交割表达式（如 '12.23+0'、'12.23+1'、'12月16日+0'、'12.03交易所'、'T+0'、'明天+0'）换算为标准交割日期。
-
-    规则：
-    - '12.23+0' -> 当年12月23日（YYYY-12-23）
-    - '12.23+1' -> 当年12月24日（YYYY-12-24；若 12.31+1 跨年则自动顺延至次年1月1日）
-    """
+    """将清算交割表达式（如 '12.10'、'12.23+0'、'12.23+1'、'12月16日+0'、'12.03交易所'、'T+0'、'+0'、'明天+0'）换算为标准交割日期与清算形式。"""
     if not settlement_raw:
         return None
-    tok = re.sub(r'\s+', '', str(settlement_raw)).strip()
+    raw_clean = re.sub(r'\s+', '', str(settlement_raw)).strip()
+    tok = re.sub(r'^(?:交割|清算|结算)[:：]?', '', raw_clean)
     if not tok:
         return None
     ref_date, ref_year = _parse_ref_date_and_year(message_time)
+    s_form = classify_settlement_form(tok)
+
+    ymd_m = re.match(r'^(\d{4})[-/.](1[0-2]|0?[1-9])[-/.](3[01]|[12]\d|0?[1-9])(?:\+(\d{1,3}))?$', tok)
+    if ymd_m:
+        yr, month, day = int(ymd_m.group(1)), int(ymd_m.group(2)), int(ymd_m.group(3))
+        offset_days = int(ymd_m.group(4)) if ymd_m.group(4) is not None else 0
+        if not (0 <= offset_days <= 366):
+            return None
+        try:
+            trade_dt = date(yr, month, day)
+        except ValueError:
+            return None
+        delivery_dt = trade_dt + timedelta(days=offset_days)
+        return {
+            'settlement_raw': tok,
+            'settlement_form': s_form,
+            'settlement_date_short': f'{delivery_dt.month}.{delivery_dt.day:02d}',
+            'settlement_date_display': f'{delivery_dt.month}月{delivery_dt.day}日',
+            'clearing_offset_days': offset_days,
+            'delivery_date': delivery_dt.isoformat(),
+            'delivery_date_cn': f'{delivery_dt.year}年{delivery_dt.month}月{delivery_dt.day}日',
+            'delivery_date_full_cn': f'{delivery_dt.year}年{delivery_dt.month}月{delivery_dt.day}日',
+        }
 
     md_m = re.match(
-        r'^(?:(1[0-2]|0?[1-9])\.(3[01]|[12]\d|0?[1-9])|(1[0-2]|0?[1-9])月(3[01]|[12]\d|0?[1-9])日)(?:\+(\d{1,3})|交易所)$',
+        r'^(?:(1[0-2]|0?[1-9])\.(3[01]|[12]\d|0?[1-9])|(1[0-2]|0?[1-9])月(3[01]|[12]\d|0?[1-9])日)(?:\+(\d{1,3})|交易所)?$',
         tok,
     )
     if md_m:
@@ -463,6 +629,9 @@ def resolve_delivery_date(settlement_raw: str | None, message_time: str | None =
         )
         return {
             'settlement_raw': tok,
+            'settlement_form': s_form,
+            'settlement_date_short': f'{delivery_dt.month}.{delivery_dt.day:02d}',
+            'settlement_date_display': f'{delivery_dt.month}月{delivery_dt.day}日',
             'clearing_offset_days': offset_days,
             'delivery_date': delivery_dt.isoformat(),
             'delivery_date_cn': rel_cn,
@@ -470,7 +639,7 @@ def resolve_delivery_date(settlement_raw: str | None, message_time: str | None =
         }
 
     rel_m = re.match(r'^(今天|明天|[Tt])?\+(\d{1,3})$', tok)
-    if rel_m and ref_date is not None:
+    if rel_m:
         head = (rel_m.group(1) or '').upper()
         base_shift = 1 if head == '明天' else 0
         offset_days = int(rel_m.group(2))
@@ -485,6 +654,9 @@ def resolve_delivery_date(settlement_raw: str | None, message_time: str | None =
         )
         return {
             'settlement_raw': tok,
+            'settlement_form': s_form,
+            'settlement_date_short': f'{delivery_dt.month}.{delivery_dt.day:02d}',
+            'settlement_date_display': f'{delivery_dt.month}月{delivery_dt.day}日',
             'clearing_offset_days': offset_days,
             'delivery_date': delivery_dt.isoformat(),
             'delivery_date_cn': rel_cn,
@@ -494,7 +666,7 @@ def resolve_delivery_date(settlement_raw: str | None, message_time: str | None =
 
 
 def enrich_delivery_date_fields(fields: dict, message_time: str | None = None) -> dict:
-    """根据 fields['settlement_raw'] 或 fields['clearing_time'] 补齐 delivery_date / delivery_date_cn / delivery_date_full_cn。"""
+    """根据 fields['settlement_raw'] 或 fields['clearing_time'] 补齐 delivery_date / settlement_form / settlement_date_short。"""
     if not isinstance(fields, dict):
         return fields
     s_raw = fields.get('settlement_raw') or fields.get('clearing_time')
@@ -503,10 +675,16 @@ def enrich_delivery_date_fields(fields: dict, message_time: str | None = None) -
         fields['delivery_date'] = info['delivery_date']
         fields['delivery_date_cn'] = info['delivery_date_cn']
         fields['delivery_date_full_cn'] = info['delivery_date_full_cn']
-    elif 'delivery_date' not in fields:
-        fields['delivery_date'] = None
-        fields['delivery_date_cn'] = None
-        fields['delivery_date_full_cn'] = None
+        fields['settlement_form'] = info.get('settlement_form')
+        fields['settlement_date_short'] = info.get('settlement_date_short')
+        fields['settlement_date_display'] = info.get('settlement_date_display')
+    else:
+        if 'delivery_date' not in fields:
+            fields['delivery_date'] = None
+            fields['delivery_date_cn'] = None
+            fields['delivery_date_full_cn'] = None
+        if s_raw and not fields.get('settlement_form'):
+            fields['settlement_form'] = classify_settlement_form(str(s_raw))
     return fields
 
 
@@ -617,7 +795,7 @@ def _resolve_deal_counterparty(seller_raw: str | None, buyer_raw: str | None, ou
 
 def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
     """解析正式成交明细、单券汇总成交单及机器人首次/二次确认单，返回 (deals, 剩余未消费文本)。"""
-    s = norm_spot_text(text)
+    s = strip_placeholder_noise(norm_spot_text(text))
     deals = []
     consumed_spans = []
 
@@ -714,6 +892,9 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
         numbered_deal = re.match(r'^\s*\d+\)\s*(?:买入|卖出)', effective_line)
         if not (has_chugei or broker_head or numbered_deal):
             continue
+        # 任何贴格式化行情报价的行（无『出给』且带中债/中证/估值/票面/久期/双边斜杠盘口）绝不可能是正式成交单
+        if not has_chugei and re.search(r'中债|中证|估值|票面|久期|发行量|发行规模|债券余额|--\s*/|/\s*--', effective_line):
+            continue
         # 必须包含券码与价格，避免误伤普通闲聊
         code_m = re.search(r'(?<![0-9])(\d{6,9})(?:\.(IB|SH|SZ|BJ))?(?![0-9])', effective_line, re.I)
         if not code_m:
@@ -739,8 +920,10 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
         rest = after_code[name_m.end():].strip() if name_m else after_code
         rest = re.sub(r'^(?:私募债|公募债|小公募|公募|私募)\s+', '', rest)
 
-        net_m = re.search(r'净价\s*(\d+\.\d+)', rest)
-        net_price = float(net_m.group(1)) if net_m else None
+        net_m = re.search(r'净价\s*[:：]?\s*(\d+\.\d+)|(?<![0-9.])(\d+\.\d+)\s*净价', rest)
+        net_price = float(net_m.group(1) or net_m.group(2)) if net_m else None
+        full_m = re.search(r'全价\s*[:：]?\s*(\d+\.\d+)|(?<![0-9.])(\d+\.\d+)\s*全价', rest)
+        full_price = float(full_m.group(1) or full_m.group(2)) if full_m else None
 
         # 优先定位并遮罩交割日期（如 12.23+0 / 12.23+1 / +1/12.09+0 / 12月16日+0 / 12.03交易所），防止将 12.23 误识别为小数收益率
         prefixed_date_m = re.search(
@@ -760,7 +943,7 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
                 + ' ' * (settle_m.end() - settle_m.start())
                 + rest_for_pv[settle_m.end():]
             )
-        rest_for_pv = re.sub(r'净价\s*\d+\.\d+', ' ', rest_for_pv)
+        rest_for_pv = re.sub(r'净价\s*[:：]?\s*\d+\.\d+|\d+\.\d+\s*净价|全价\s*[:：]?\s*\d+\.\d+|\d+\.\d+\s*全价', ' ', rest_for_pv)
         chugei_cut = re.search(r'[^\s,，]+(?:\s+[A-Z0-9]{4,10})?\s+出给\s+', rest_for_pv)
         if chugei_cut:
             rest_for_pv = rest_for_pv[:chugei_cut.start()]
@@ -782,6 +965,7 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
 
         after_price_no_net = rest_for_pv[price_m.end():] if price_m else rest_for_pv
         vol_wan = None
+        last_vol_end = 0
         for vol_m in re.finditer(
             r'(?<![0-9.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(kw|k|ed|e|w|千万|亿元|万元|亿|万)?(?![A-Za-z0-9.%])',
             after_price_no_net,
@@ -790,14 +974,24 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
             cand_v, _ = parse_volume_expr(vol_m.group(0))
             if cand_v is not None:
                 vol_wan = cand_v
+                last_vol_end = vol_m.end()
                 break
+
+        # 纯日期交割兜底：若在量之后、卖方『出给』之前存在纯 MM.DD（如 12.10），识别为纯日期清算日
+        if settlement_raw is None and last_vol_end > 0:
+            pure_md_m = re.search(
+                r'(?<![0-9.])((?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0[1-9]))(?![0-9A-Za-z.%])',
+                after_price_no_net[last_vol_end:],
+            )
+            if pure_md_m:
+                settlement_raw = pure_md_m.group(1)
 
         seller_raw, buyer_raw = None, None
         chugei_m = re.search(r'([^\s,，]+(?:\s+[A-Z0-9]{4,10})?)\s+出给\s+([^\n,，]+)', effective_line)
         if chugei_m:
             seller_raw = chugei_m.group(1).strip()
             buyer_raw = chugei_m.group(2).strip()
-            buyer_raw = re.sub(r'\s+净价.*$', '', buyer_raw).strip()
+            buyer_raw = re.sub(r'\s+(?:净价|全价).*$', '', buyer_raw).strip()
 
         buyer_tier = _our_institution_tier(buyer_raw)
         seller_tier = _our_institution_tier(seller_raw)
@@ -813,10 +1007,11 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
         elif re.search(r'(?<!不)出\s*$', effective_line):
             our_dir = 'ofr'
 
-        if yield_pct is not None and vol_wan is not None and (
+        if (yield_pct is not None or net_price is not None or full_price is not None) and vol_wan is not None and (
             has_chugei or numbered_deal or (broker_head and settlement_raw is not None)
         ):
             cp_name = _resolve_deal_counterparty(seller_raw, buyer_raw, our_dir, broker_raw=broker)
+            p_form, _p_val, p_disp = format_deal_price_display(yield_pct, net_price=net_price, full_price=full_price)
             deals.append({
                 'confirmation_stage': 'broker_ticket',
                 'broker_raw': broker,
@@ -829,6 +1024,9 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
                 'exercise_flag': ex_flag,
                 'is_exercise': True if ex_flag == '行权' else (False if ex_flag == '到期' else None),
                 'net_price': net_price,
+                'full_price': full_price,
+                'price_form': p_form,
+                'price_display': p_disp,
                 'volume_wan': vol_wan,
                 'settlement_raw': settlement_raw,
                 'clearing_time': settlement_raw,
@@ -987,12 +1185,6 @@ def _mask_quote_metadata(segment: str) -> tuple[str, dict]:
     if '请示' in work:
         meta['tags'].append('请示')
 
-    settle_m = SETTLEMENT_TOKEN_RE.search(work)
-    if settle_m:
-        meta['settlement_raw'] = re.sub(r'\s+', '', settle_m.group(0)).upper()
-    # 遮罩所有显式月.日+N / 月日+N / 交易所交割串，防止 12.23+0 中的 12.23 被误识别为盘口收益率
-    work = SETTLEMENT_DATE_TOKEN_RE.sub(blank, work)
-
     # 中债估值 / 昨日中债 / 估值（含行权/到期说明）
     cnbd_re = re.compile(
         r'(?:昨日)?中债(?:估值)?(?:\s*\([^()]{1,8}\))?\s*[:：]?\s*(\d+\.\d+)(?:\s*[|/]\s*\d+\.\d+)?权?(?:\s*行权/到期|\s*\(行/到\))?'
@@ -1017,7 +1209,7 @@ def _mask_quote_metadata(segment: str) -> tuple[str, dict]:
             meta['coupon_pct'] = float(m.group(1))
     work = coupon_re.sub(blank, work)
 
-    # 久期 / 发行量 / 规模 / 余额 / 发行期限 / 日期 / 时间
+    # 久期 / 发行量 / 规模 / 余额 / 发行期限 / 到期日 / 行权日 / 时间
     noise_patterns = [
         r'久期\s*[:：]?\s*\d+(?:\.\d+)?',
         r'(?:发行量|发行规模|债券余额|当前余额|余额)\s*[:：]?\s*\d+(?:\.\d+)?\s*亿',
@@ -1027,14 +1219,23 @@ def _mask_quote_metadata(segment: str) -> tuple[str, dict]:
         r'(?<![0-9])\d{1,2}:\d{2}:\d{2}(?![0-9])',
         r'[^\s()]{2,30}\(AA\+?\)\s*担保',
         r'[^\s()]{2,30}\(AAA\)\s*担保',
+        r'行权\s*/\s*到期|\(\s*行\s*/\s*到\s*\)',
     ]
     for pat in noise_patterns:
         work = re.sub(pat, blank, work)
 
-    # 在遮罩完中债/中证估值的 "行权/到期" 说明及到期日后再提取真实行权/到期标识
-    if '行权' in work:
+    # 在遮罩完到期日/行权日之后再提取真实清算交割表达式，防止将到期日(如 2035-04-25)误提取为清算日
+    settle_m = SETTLEMENT_TOKEN_RE.search(work)
+    if settle_m:
+        meta['settlement_raw'] = re.sub(r'\s+', '', settle_m.group(0)).upper()
+    work = SETTLEMENT_DATE_TOKEN_RE.sub(blank, work)
+
+    # 严格行权判定：仅当有效报价/有效报量数字本身含『行权』字样（排除空缺位 "--(* 行权)" 及估值说明）时才标为行权
+    work_for_ex = re.sub(r'--\s*\(\s*\*?\s*[,，]?\s*(?:行权|到期)\s*\)', ' ', work)
+    _vol_u = r'(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)?'
+    if re.search(rf'\d+(?:\.\d+)?\s*{_vol_u}\s*\*?%?\s*(?:\(\s*\*?\s*[,，]?\s*)?行权', work_for_ex, re.I):
         meta['exercise_flag'] = '行权'
-    elif re.search(r'到期(?:\s|$|[)）,，*])', work):
+    elif re.search(rf'\d+(?:\.\d+)?\s*{_vol_u}\s*\*?%?\s*(?:\(\s*\*?\s*[,，]?\s*)?到期(?:\s|$|[)）,，*])', work_for_ex, re.I):
         meta['exercise_flag'] = '到期'
 
     # 评级
@@ -1083,14 +1284,11 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None)
     if code_m:
         work = work.replace(code_m.group(0), ' ', 1)
 
-    # 提取债券简称（含可转债/科创债后缀括号如 25顺德农商二级资本债01(免)、26中建一局SCP001(科创债)、GC厦轨01）
-    name_candidates = re.findall(
-        r'(?:[0-9]{2}[\u4e00-\u9fffA-Za-z]{1,18}[0-9A-Za-z]{0,10}(?:\([^()\s]{1,8}\)){0,2}'
-        r'|[\u4e00-\u9fff]{2,6}(?:KV|KY|YK|优)\d{1,3}'
-        r'|G[A-Z]?\d{0,2}[\u4e00-\u9fffA-Za-z0-9]{2,10}'
-        r'|新建元\d+[A-Z]?)',
-        work,
-    )
+    # 提取债券简称（含可转债/科创债后缀括号如 25顺德农商二级资本债01(免)、26中建一局SCP001(科创债)、共建02优、GC厦轨01；剔除纯16进制哈希串）
+    name_candidates = [
+        nc for nc in BOND_NAME_QUOTE_RE.findall(work)
+        if not re.fullmatch(r'[0-9a-f]{6,}', nc, re.I)
+    ]
     name_candidates = [
         n for n in name_candidates
         if not re.fullmatch(r'\d+(?:Y|D|M|亿|万|BP)', n, re.I)
@@ -1103,10 +1301,20 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None)
     if not bond_code and not bond_name:
         return None, '\n'.join(trailing_utterances)
 
-    # 检查单句内嵌尾部动作（如 "... 【国利】 Ofr好到1.75行权，你Bid1.82行权" 或 "这个看么"）
-    inline_tail_m = re.search(r'((?:Ofr好到|你Bid|你Ofr|市场成交|这俩一家的|这个还继续看)[^\n]*)$', core_seg, re.I)
+    # R5: 段内呼喊（如 S16 "私募 ofr 亳建~"）在段内吸收，不下放口语层
+    work = re.sub(r'(?<![A-Za-z])(?:ofr|offer|bid)\s+[\u4e00-\u9fff]{2,6}\s*[*~～!！]+\s*$', ' ', work, flags=re.I)
+
+    # R5: 检查单句内嵌尾部动作（如 S14 "... 【国利】 Ofr好到1.75行权，你Bid1.82行权" 或 S09 "这个看么"），剥离并下放给口语层
+    inline_tail_m = re.search(
+        r'((?:(?:Ofr|Bid)\s*(?:好到|退到|改到|给到|在)|你\s*(?:Bid|Ofr)|市场成交|这俩一家的|这个看[么吗?？]|这个还继续看)[^\n]*)$',
+        core_seg,
+        re.I,
+    )
     if inline_tail_m:
+        tail_txt = inline_tail_m.group(1).strip()
         work = work.replace(inline_tail_m.group(1), ' ')
+        if tail_txt:
+            trailing_utterances.append(tail_txt)
 
     bid_y, ofr_y = None, None
     bid_vol, ofr_vol = None, None
@@ -1321,14 +1529,16 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None)
     return quote, '\n'.join(trailing_utterances)
 
 
-def parse_market_quotes(text: str) -> tuple[list[dict], str]:
+def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> tuple[list[dict], str]:
     """从单条或批量消息中提取全部私域行情，并返回剩余的口语议价/询价指令文本。"""
-    s = norm_spot_text(text).strip()
+    s_raw = norm_spot_text(text).strip()
+    if s_raw.lstrip().startswith('[withdraw msg]'):
+        return [], s_raw
+    s = strip_placeholder_noise(s_raw).strip()
     if (
         not s
-        or s.lstrip().startswith('[withdraw msg]')
-        or 'REF!' in s
-        or (len(s.splitlines()) == 1 and re.search(r'(?<!不)(?:撤单|撤了|报价作废|询价作废|作废了?)(?:吧|了|哦|呀)?\s*[!！。.~～]*$', s))
+        or re.search(r'(?<![A-Za-z])ref(?![A-Za-z])|REF!', s, re.I)
+        or (len(s.splitlines()) == 1 and re.search(r'(?<!不)(?:撤单|撤掉|撤销|撤了|报价作废|询价作废|作废了?)(?:吧|了|哦|呀)?\s*[!！。.~～]*$', s))
     ):
         return [], s
 
@@ -1347,14 +1557,23 @@ def parse_market_quotes(text: str) -> tuple[list[dict], str]:
 
     discount_quotes = _parse_discount_quote_list(s_clean)
     if discount_quotes:
+        if segment_log is not None:
+            for idx_q, dq in enumerate(discount_quotes):
+                segment_log.append({'line_no': idx_q + 1, 'text': dq.get('evidence_text') or '', 'span': None, 'status': 'PARSED', 'quote_index': idx_q})
         return discount_quotes, '\n'.join(extra_utterances)
 
     pledge_quotes = _parse_repo_pledge_quotes(s_clean)
     if pledge_quotes:
+        if segment_log is not None:
+            for idx_q, pq in enumerate(pledge_quotes):
+                segment_log.append({'line_no': idx_q + 1, 'text': pq.get('evidence_text') or '', 'span': None, 'status': 'PARSED', 'quote_index': idx_q})
         return pledge_quotes, '\n'.join(extra_utterances)
 
     tabular = _parse_tabular_quotes(s_clean)
     if tabular:
+        if segment_log is not None:
+            for idx_q, tq in enumerate(tabular):
+                segment_log.append({'line_no': idx_q + 1, 'text': tq.get('evidence_text') or '', 'span': None, 'status': 'PARSED', 'quote_index': idx_q})
         return tabular, '\n'.join(extra_utterances)
 
     # 检测全局方向前缀（如 "ofr:", "请示ofr*~", "今日二级OFR:", "OFR", "bid"）
@@ -1387,7 +1606,7 @@ def parse_market_quotes(text: str) -> tuple[list[dict], str]:
         anchor_re = re.compile(
             r'(?:(?<=\s)|^)(?:'
             r'(?:(?:双边|暗盘|Ofr|OFR|Bid)\s+)?(?:行权\s*)?' + TENOR_TOKEN_RE.pattern
-            + r'(?=\s+(?:\d{6,9}|[0-9]{2}[\u4e00-\u9fff]|[\u4e00-\u9fff]{2,6}(?:KV|KY|YK|优)|G[A-Z]?\d|新建元))'
+            + r'(?=\s+(?:\d{6,9}|[0-9]{2}[\u4e00-\u9fff]|[\u4e00-\u9fff]{2,6}(?:KV|KY|YK|\d{0,3}优)|G[A-Z]?\d|新建元))'
             r'|(?:双边|暗盘|Ofr|OFR|Bid)\s+(?=[0-9]{2}[\u4e00-\u9fff]{2,16}(?:MTN|PPN|SCP|CP|CD|GN|[0-9])\S*\s+\d{6,9})'
             r')'
         )
@@ -1409,18 +1628,31 @@ def parse_market_quotes(text: str) -> tuple[list[dict], str]:
                 row_segments = [s_clean]
 
     quotes = []
-    for seg in row_segments:
+    search_cursor = 0
+    for seg_idx, seg in enumerate(row_segments, 1):
         seg_side = inherited_side
         local_head = re.match(r'^(双边|Ofr|OFR|Bid)\s+', seg)
         if local_head:
             tok = local_head.group(1).lower()
             seg_side = 'bilateral' if tok == '双边' else ('ofr' if tok == 'ofr' else 'bid')
+        pos = s.find(seg, search_cursor)
+        seg_span = (pos, pos + len(seg)) if pos >= 0 else None
+        if pos >= 0:
+            search_cursor = pos + len(seg)
         q, tail = _parse_single_quote_segment(seg, seg_side)
         if q is not None:
+            q_idx = len(quotes)
             quotes.append(q)
+            if segment_log is not None:
+                segment_log.append({'line_no': seg_idx, 'text': seg, 'span': seg_span, 'status': 'PARSED', 'quote_index': q_idx})
             if tail:
                 extra_utterances.append(tail)
         else:
             extra_utterances.append(seg)
+            if segment_log is not None:
+                has_bond = bool(BOND_CODE_FULL_RE.search(seg) or BOND_NAME_QUOTE_RE.search(seg))
+                has_num = bool(re.search(r'\d+\.\d+', seg))
+                st = 'RESIDUAL' if (len(row_segments) >= 2 and has_bond and has_num) else 'IGNORED'
+                segment_log.append({'line_no': seg_idx, 'text': seg, 'span': seg_span, 'status': st, 'quote_index': None})
 
     return quotes, '\n'.join(u for u in extra_utterances if u.strip()).strip()

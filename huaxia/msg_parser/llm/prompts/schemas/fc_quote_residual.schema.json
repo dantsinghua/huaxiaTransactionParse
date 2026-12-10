@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "huaxia/msg_parser/flows/fc_quote_residual",
+  "title": "F-C 行情残余行抽取 huaxia-spot-quote-residual",
+  "description": "输出中立盘口（bid/ofr 侧），由规则层按发言方与在谈询价方向映射到 counter_* 或行情簿。已切出的行不送模型。",
+  "input": {
+    "type": "object",
+    "required": ["speaker", "lines"],
+    "additionalProperties": false,
+    "properties": {
+      "speaker": {"enum": ["our", "counter"]},
+      "header_hint": {"type": ["string", "null"]},
+      "lines": {
+        "type": "array", "minItems": 1, "maxItems": 20,
+        "items": {"type": "object", "required": ["line_no", "text"], "properties": {"line_no": {"type": "integer"}, "text": {"type": "string", "maxLength": 1500}}}
+      }
+    }
+  },
+  "output": {
+    "type": "object",
+    "required": ["quotes"],
+    "additionalProperties": false,
+    "$defs": {
+      "num": {"oneOf": [{"type": "null"}, {"type": "object", "required": ["value", "evidence"], "additionalProperties": false, "properties": {"value": {"type": "number"}, "evidence": {"type": "string", "minLength": 1}}}]},
+      "str": {"oneOf": [{"type": "null"}, {"type": "object", "required": ["value", "evidence"], "additionalProperties": false, "properties": {"value": {"type": "string"}, "evidence": {"type": "string", "minLength": 1}}}]}
+    },
+    "properties": {
+      "quotes": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["line_no", "kind", "bond_code", "bond_name", "bid_yield_pct", "bid_volume_wan", "ofr_yield_pct", "ofr_volume_wan", "confidence"],
+          "additionalProperties": false,
+          "properties": {
+            "line_no": {"type": "integer"},
+            "kind": {"enum": ["QUOTE", "VALUATION_ONLY", "NOT_QUOTE"]},
+            "bond_code": {"$ref": "#/output/$defs/str"},
+            "bond_name": {"$ref": "#/output/$defs/str"},
+            "bid_yield_pct": {"$ref": "#/output/$defs/num"},
+            "bid_volume_wan": {"$ref": "#/output/$defs/num"},
+            "ofr_yield_pct": {"$ref": "#/output/$defs/num"},
+            "ofr_volume_wan": {"$ref": "#/output/$defs/num"},
+            "exercise_flag": {"$ref": "#/output/$defs/str"},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+          }
+        }
+      }
+    }
+  }
+}

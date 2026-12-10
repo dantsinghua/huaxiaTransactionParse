@@ -60,16 +60,28 @@ class ReviewBatch2EnginesTests(unittest.TestCase):
         self.assertEqual((pre_spot['fast'], pre_spot['image_mode']), ('no', 'yes'))
 
         for empty_ocr in ('', '   '):
-            blocked_spot = prepare_spot_prompt(
+            # 有文字的图文消息：空转录不阻断、不当成注入，只用原文字继续解析；坏转录不进 payload，并记 OCR_FAILED
+            failed_spot = prepare_spot_prompt(
                 pre_spot['message_json'],
                 pre_spot['state_json'],
                 ocr_output=empty_ocr,
                 security_base_state_json=pre_spot['security_base_state_json'],
             )
-            self.assertEqual(blocked_spot['security_blocked'], 'yes')
-            self.assertEqual(blocked_spot['processing_status'], 'security_blocked')
-            res_spot = json.loads(blocked_spot['result_json'])
-            self.assertEqual(res_spot['security']['rule_ids'], ['OCR_TRANSCRIPTION_MISSING'])
+            self.assertEqual(failed_spot['security_blocked'], 'no')
+            fail_payload = json.loads(failed_spot['payload_json'])
+            self.assertEqual(fail_payload['message']['raw_text'], spot_msg['raw_text'])
+            self.assertEqual(fail_payload['message']['ocr_status'], 'failed')
+            fin_failed = finalize_spot_context(
+                '{"events":[]}',
+                failed_spot['message_json'],
+                pre_spot['state_json'],
+                security_base_state_json=pre_spot['security_base_state_json'],
+            )
+            self.assertEqual(fin_failed['processing_status'], 'needs_clarification')
+            self.assertIn(
+                {'message_id': 'ocr-pic-spot-1', 'code': 'OCR_FAILED'},
+                json.loads(fin_failed['result_json'])['issues'],
+            )
 
         ok_spot = prepare_spot_prompt(
             pre_spot['message_json'],

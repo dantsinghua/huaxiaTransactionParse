@@ -18,6 +18,13 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
+for _cand_vendor in (
+    Path(__file__).resolve().parents[1] / 'vendor',
+    Path(__file__).resolve().parents[3] / 'vendor',
+):
+    if _cand_vendor.is_dir() and str(_cand_vendor) not in sys.path:
+        sys.path.insert(0, str(_cand_vendor))
+
 from huaxia.es_sync_fuzzy import discover_sync_txt_files, parse_es_sync_txt_content
 from runtime.es_search import CODE_KEYS, TYPE_LABELS, es_authorization, es_key_from_env
 from runtime.feed import ContractError, endpoint, fetch_json, integer, make_opener
@@ -379,9 +386,30 @@ class ElasticIndex:
             candidate = f'{base_name}_{seq}'
         return candidate
 
+    def ensure_mapping_additive(self):
+        definition = index_definition()
+        props = (definition.get('mappings') or {}).get('properties') if isinstance(definition, dict) else None
+        if not isinstance(props, dict) or not props:
+            return 'noop'
+        try:
+            self._open(
+                self.base + '/' + self.index + '/_mapping',
+                json.dumps({'properties': props}, ensure_ascii=False).encode('utf-8'),
+                'PUT',
+                'application/json',
+            )
+            return 'updated_additive'
+        except SyncError as exc:
+            if str(exc) == 'ELASTICSEARCH_HTTP_400':
+                return 'kept_existing_compatible'
+            raise
+
     def create(self):
         started = time.monotonic()
         if self.exists():
+            preserve_mode = (os.environ.get('ES_PRESERVE_EXISTING') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+            if preserve_mode:
+                self.ensure_mapping_additive()
             log_info("ES", "es_index_already_exists", base_url=redact_url(self.base), index=self.index,
                      elapsed_ms=(time.monotonic() - started) * 1000)
             return 'exists'
@@ -448,7 +476,26 @@ class ElasticIndex:
             pass
 
     def full_rebuild_with_alias(self, actions, batch=500):
-        """创建带时间戳物理新索引 -> 分批写入全量文档 -> `/_aliases` 原子无损切换 -> 删除旧物理索引（历史具体物理索引自动平滑降级）。"""
+        """创建带时间戳物理新索引 -> 分批写入全量文档 -> `/_aliases` 原子无损切换 -> 删除旧物理索引（历史具体物理索引或 ES_PRESERVE_EXISTING=1 无损保留模式下自动走原地增量 upsert，绝不删除已有索引或存量文档）。"""
+        preserve_mode = (os.environ.get('ES_PRESERVE_EXISTING') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+        allow_delete = (os.environ.get('ES_ALLOW_DELETE') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+        if preserve_mode and self.exists():
+            self.ensure_mapping_additive()
+            safe_actions = actions if allow_delete else [a for a in actions if a.get('op') == 'index']
+            indexed = deleted = 0
+            for i in range(0, len(safe_actions), batch):
+                chunk = safe_actions[i : i + batch]
+                self.bulk(chunk)
+                indexed += sum(item['op'] == 'index' for item in chunk)
+                deleted += sum(item['op'] == 'delete' for item in chunk)
+            return {
+                'alias_swapped': False,
+                'preserve_existing': True,
+                'physical_index': self.index,
+                'removed_indices': [],
+                'indexed': indexed,
+                'deleted': deleted,
+            }
         plan = self.begin_alias_rebuild()
         if plan is None:
             indexed = deleted = 0

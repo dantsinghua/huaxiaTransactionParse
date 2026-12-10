@@ -1,0 +1,669 @@
+{
+  "dataset": "spot_bond_reference_sessions",
+  "domain": "spot_bond",
+  "description": "现券引用尾数、方向、多券与上下文隔离的会话测试数据。投递时使用 POST /v1/messages，把 direction 写入 message_direction，不要另造字段。",
+  "parallel_groups": [
+    {
+      "id": "same-tail-different-anchor",
+      "session_ids": ["iso-anchor-201", "iso-anchor-280"],
+      "shared_reply_text": "95",
+      "rule": "两个会话可以并行。同一 session_id 内的消息保持 FIFO。短句同为 95，锚点不同，结果必须不同。"
+    }
+  ],
+  "sessions": [
+    {
+      "session_id": "ref-201-95",
+      "title": "引用 2.01 后回 95 得 1.95",
+      "purpose": "有引用时在锚点整数-1/0/+1 三档中取最近一档。2.01 的三档是 1.95、2.95、3.95，最近的是 1.95。",
+      "messages": [
+        {
+          "message_id": "m1",
+          "direction": "sent",
+          "message_time": "2026-12-09T09:00:00+08:00",
+          "content_type": "text",
+          "raw_text": "23国开1 ofr 2.01 2000"
+        },
+        {
+          "message_id": "m2",
+          "direction": "received",
+          "message_time": "2026-12-09T09:01:00+08:00",
+          "content_type": "text",
+          "raw_text": "95",
+          "reply_to_message_id": "m1",
+          "reply_snapshot": {
+            "message_id": "m1",
+            "raw_text": "23国开1 ofr 2.01 2000",
+            "content_type": "text",
+            "message_direction": "sent",
+            "message_time": "2026-12-09T09:00:00+08:00"
+          }
+        }
+      ],
+      "expect": {
+        "checks": [
+          {
+            "after_message_id": "m1",
+            "bond_name": "23国开1",
+            "inquiry_count": 1,
+            "our_direction": "ofr",
+            "yield_pct": 2.01
+          },
+          {
+            "after_message_id": "m2",
+            "bond_name": "23国开1",
+            "our_direction": "ofr",
+            "our_direction_unchanged": true,
+            "anchor_yield_pct": 2.01,
+            "shorthand": "95",
+            "candidate_yields_pct": [1.95, 2.95, 3.95],
+            "yield_pct": 1.95,
+            "yield_must_not": [2.95, 3.95]
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "ref-tail-no-cap",
+      "title": "有引用的尾数不设基点上限",
+      "purpose": "锚点 2.01 引用后回 50。最近档 2.50 距离 49bp，超过常见 45bp 上限时仍要取这一档，不能丢弃，也不能取 1.50。",
+      "messages": [
+        {
+          "message_id": "m1",
+          "direction": "sent",
+          "message_time": "2026-12-09T09:10:00+08:00",
+          "content_type": "text",
+          "raw_text": "23国开1 ofr 2.01 2000"
+        },
+        {
+          "message_id": "m2",
+          "direction": "received",
+          "message_time": "2026-12-09T09:11:00+08:00",
+          "content_type": "text",
+          "raw_text": "50",
+          "reply_to_message_id": "m1",
+          "reply_snapshot": {
+            "message_id": "m1",
+            "raw_text": "23国开1 ofr 2.01 2000",
+            "content_type": "text",
+            "message_direction": "sent",
+            "message_time": "2026-12-09T09:10:00+08:00"
+          }
+        }
+      ],
+      "expect": {
+        "checks": [
+          {
+            "after_message_id": "m2",
+            "bond_name": "23国开1",
+            "our_direction": "ofr",
+            "anchor_yield_pct": 2.01,
+            "shorthand": "50",
+            "candidate_yields_pct": [1.5, 2.5, 3.5],
+            "nearest_distance_bp": 49,
+            "bp_cap_applied": false,
+            "yield_pct": 2.5,
+            "yield_must_not": [1.5, 3.5],
+            "price_dropped": false
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "ref-015-bid",
+      "title": "015先bid 得 2.015",
+      "purpose": "三位尾数 015 贴在 2.02 上，最近档是 2.015，方向为我方 bid。",
+      "messages": [
+        {
+          "message_id": "m1",
+          "direction": "received",
+          "message_time": "2026-12-09T09:20:00+08:00",
+          "content_type": "text",
+          "raw_text": "23国开1 2.02 2000"
+        },
+        {
+          "message_id": "m2",
+          "direction": "sent",
+          "message_time": "2026-12-09T09:21:00+08:00",
+          "content_type": "text",
+          "raw_text": "015先bid",
+          "reply_to_message_id": "m1",
+          "reply_snapshot": {
+            "message_id": "m1",
+            "raw_text": "23国开1 2.02 2000",
+            "content_type": "text",
+            "message_direction": "received",
+            "message_time": "2026-12-09T09:20:00+08:00"
+          }
+        }
+      ],
+      "expect": {
+        "checks": [
+          {
+            "after_message_id": "m2",
+            "bond_name": "23国开1",
+            "anchor_yield_pct": 2.02,
+            "shorthand": "015",
+            "candidate_yields_pct": [1.015, 2.015, 3.015],
+            "yield_pct": 2.015,
+            "yield_must_not": [2.15, 1.015, 3.015, 0.15],
+            "our_direction": "bid"
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "ref-whole-not-quote",
+      "title": "整句数字与疑问句不改价",
+      "purpose": "整句 1、11、111、11111 不是报价。整句 02 不是收益率。疑问句不改价。锚点保持 ofr 2.10。",
+      "messages": [
+        {
+          "message_id": "m1",
+          "direction": "sent",
+          "message_time": "2026-12-09T09:30:00+08:00",
+          "content_type": "text",
+          "raw_text": "23国开1 ofr 2.10 1000"
+        },
+        {
+          "message_id": "m2",
+          "direction": "received",
+          "message_time": "2026-12-09T09:31:00+08:00",
+          "content_type": "text",
+          "raw_text": "1"
+        },
+        {
+          "message_id": "m3",
+          "direction": "received",
+          "message_time": "2026-12-09T09:32:00+08:00",
+          "content_type": "text",
+          "raw_text": "11"
+        },
+        {
+          "message_id": "m4",
+          "direction": "received",
+          "message_time": "2026-12-09T09:33:00+08:00",
+          "content_type": "text",
+          "raw_text": "111"
+        },
+        {
+          "message_id": "m5",
+          "direction": "received",
+          "message_time": "2026-12-09T09:34:00+08:00",
+          "content_type": "text",
+          "raw_text": "11111"
+        },
+        {
+          "message_id": "m6",
+          "direction": "received",
+          "message_time": "2026-12-09T09:35:00+08:00",
+          "content_type": "text",
+          "raw_text": "02"
+        },
+        {
+          "message_id": "m7",
+          "direction": "received",
+          "message_time": "2026-12-09T09:36:00+08:00",
+          "content_type": "text",
+          "raw_text": "95？"
+        },
+        {
+          "message_id": "m8",
+          "direction": "sent",
+          "message_time": "2026-12-09T09:37:00+08:00",
+          "content_type": "text",
+          "raw_text": "2.05吗"
+        }
+      ],
+      "expect": {
+        "checks": [
+          {
+            "after_message_id": "m1",
+            "bond_name": "23国开1",
+            "our_direction": "ofr",
+            "yield_pct": 2.1
+          },
+          {
+            "after_message_id": "m2",
+            "is_quote": false,
+            "price_changed": false,
+            "yield_pct": 2.1,
+            "yield_must_not": [1, 2]
+          },
+          {
+            "after_message_id": "m3",
+            "is_quote": false,
+            "price_changed": false,
+            "yield_pct": 2.1,
+            "yield_must_not": [2.11, 1.11, 3.11]
+          },
+          {
+            "after_message_id": "m4",
+            "is_quote": false,
+            "price_changed": false,
+            "yield_pct": 2.1,
+            "yield_must_not": [2.111, 1.111, 3.111]
+          },
+          {
+            "after_message_id": "m5",
+            "is_quote": false,
+            "price_changed": false,
+            "yield_pct": 2.1
+          },
+          {
+            "after_message_id": "m6",
+            "is_yield": false,
+            "price_changed": false,
+            "yield_pct": 2.1,
+            "yield_must_not": [2.02, 1.02, 3.02, 0.2]
+          },
+          {
+            "after_message_id": "m7",
+            "question": true,
+            "price_changed": false,
+            "yield_pct": 2.1,
+            "yield_must_not": [1.95, 2.95]
+          },
+          {
+            "after_message_id": "m8",
+            "question": true,
+            "price_changed": false,
+            "our_direction": "ofr",
+            "yield_pct": 2.1,
+            "yield_must_not": [2.05]
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "ref-direction",
+      "title": "对方给你给我与我方给你给我",
+      "purpose": "对方给你=我方 bid；对方给我=我方 ofr；我方给你=ofr；我方给我或我要=bid。每句点明券名，避免串券。",
+      "messages": [
+        {
+          "message_id": "m1",
+          "direction": "received",
+          "message_time": "2026-12-09T09:40:00+08:00",
+          "content_type": "text",
+          "raw_text": "23国开1 2.10 给你 2000"
+        },
+        {
+          "message_id": "m2",
+          "direction": "received",
+          "message_time": "2026-12-09T09:41:00+08:00",
+          "content_type": "text",
+          "raw_text": "25光创Y1 2.20 给我 2000"
+        },
+        {
+          "message_id": "m3",
+          "direction": "sent",
+          "message_time": "2026-12-09T09:42:00+08:00",
+          "content_type": "text",
+          "raw_text": "24徽商永续 2.30 给你 1000"
+        },
+        {
+          "message_id": "m4",
+          "direction": "sent",
+          "message_time": "2026-12-09T09:43:00+08:00",
+          "content_type": "text",
+          "raw_text": "22国开05 2.05 给我 1000"
+        },
+        {
+          "message_id": "m5",
+          "direction": "sent",
+          "message_time": "2026-12-09T09:44:00+08:00",
+          "content_type": "text",
+          "raw_text": "22国开05 我要"
+        }
+      ],
+      "expect": {
+        "checks": [
+          {
+            "after_message_id": "m1",
+            "speaker": "received",
+            "phrase": "给你",
+            "bond_name": "23国开1",
+            "yield_pct": 2.1,
+            "our_direction": "bid"
+          },
+          {
+            "after_message_id": "m2",
+            "speaker": "received",
+            "phrase": "给我",
+            "bond_name": "25光创Y1",
+            "yield_pct": 2.2,
+            "our_direction": "ofr"
+          },
+          {
+            "after_message_id": "m3",
+            "speaker": "sent",
+            "phrase": "给你",
+            "bond_name": "24徽商永续",
+            "yield_pct": 2.3,
+            "our_direction": "ofr"
+          },
+          {
+            "after_message_id": "m4",
+            "speaker": "sent",
+            "phrase": "给我",
+            "bond_name": "22国开05",
+            "yield_pct": 2.05,
+            "our_direction": "bid"
+          },
+          {
+            "after_message_id": "m5",
+            "speaker": "sent",
+            "phrase": "我要",
+            "bond_name": "22国开05",
+            "our_direction": "bid",
+            "price_changed": false,
+            "yield_pct": 2.05
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "ref-multi-cited",
+      "title": "一条 ofr 三只券，对方分条引用",
+      "purpose": "一条 ofr 拆成三张询价。对方逐条引用回复，即使其中一条说给你，也不改我方 ofr。",
+      "messages": [
+        {
+          "message_id": "m1",
+          "direction": "sent",
+          "message_time": "2026-12-09T09:50:00+08:00",
+          "content_type": "text",
+          "raw_text": "ofr\n23国开1 2.01 2000\n25光创Y1 2.15 3000\n24徽商永续 2.40 1000"
+        },
+        {
+          "message_id": "m2",
+          "direction": "received",
+          "message_time": "2026-12-09T09:51:00+08:00",
+          "content_type": "text",
+          "raw_text": "23国开1 1.99 给你",
+          "reply_to_message_id": "m1",
+          "reply_snapshot": {
+            "message_id": "m1",
+            "raw_text": "ofr\n23国开1 2.01 2000\n25光创Y1 2.15 3000\n24徽商永续 2.40 1000",
+            "content_type": "text",
+            "message_direction": "sent",
+            "message_time": "2026-12-09T09:50:00+08:00"
+          }
+        },
+        {
+          "message_id": "m3",
+          "direction": "received",
+          "message_time": "2026-12-09T09:52:00+08:00",
+          "content_type": "text",
+          "raw_text": "25光创Y1 2.12 给我",
+          "reply_to_message_id": "m1",
+          "reply_snapshot": {
+            "message_id": "m1",
+            "raw_text": "ofr\n23国开1 2.01 2000\n25光创Y1 2.15 3000\n24徽商永续 2.40 1000",
+            "content_type": "text",
+            "message_direction": "sent",
+            "message_time": "2026-12-09T09:50:00+08:00"
+          }
+        },
+        {
+          "message_id": "m4",
+          "direction": "received",
+          "message_time": "2026-12-09T09:53:00+08:00",
+          "content_type": "text",
+          "raw_text": "24徽商永续 2.38",
+          "reply_to_message_id": "m1",
+          "reply_snapshot": {
+            "message_id": "m1",
+            "raw_text": "ofr\n23国开1 2.01 2000\n25光创Y1 2.15 3000\n24徽商永续 2.40 1000",
+            "content_type": "text",
+            "message_direction": "sent",
+            "message_time": "2026-12-09T09:50:00+08:00"
+          }
+        }
+      ],
+      "expect": {
+        "checks": [
+          {
+            "after_message_id": "m1",
+            "inquiry_count": 3,
+            "bonds": [
+              {"bond_name": "23国开1", "our_direction": "ofr", "yield_pct": 2.01},
+              {"bond_name": "25光创Y1", "our_direction": "ofr", "yield_pct": 2.15},
+              {"bond_name": "24徽商永续", "our_direction": "ofr", "yield_pct": 2.4}
+            ]
+          },
+          {
+            "after_message_id": "m4",
+            "inquiry_count": 3,
+            "direction_changed": false,
+            "bonds": [
+              {"bond_name": "23国开1", "our_direction": "ofr"},
+              {"bond_name": "25光创Y1", "our_direction": "ofr"},
+              {"bond_name": "24徽商永续", "our_direction": "ofr"}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "ref-multi-block",
+      "title": "一条 ofr 三只券，对方一次性回三段",
+      "purpose": "对方不逐条引用，一条消息里回三段行情。三张询价的我方方向仍是 ofr。",
+      "messages": [
+        {
+          "message_id": "m1",
+          "direction": "sent",
+          "message_time": "2026-12-09T10:00:00+08:00",
+          "content_type": "text",
+          "raw_text": "ofr 23国开1 2.01 2000，25光创Y1 2.15 3000，24徽商永续 2.40 1000"
+        },
+        {
+          "message_id": "m2",
+          "direction": "received",
+          "message_time": "2026-12-09T10:01:00+08:00",
+          "content_type": "text",
+          "raw_text": "23国开1 1.98 给你 2000\n25光创Y1 2.14 3000\n24徽商永续 2.39 1000"
+        }
+      ],
+      "expect": {
+        "checks": [
+          {
+            "after_message_id": "m1",
+            "inquiry_count": 3,
+            "bonds": [
+              {"bond_name": "23国开1", "our_direction": "ofr", "yield_pct": 2.01},
+              {"bond_name": "25光创Y1", "our_direction": "ofr", "yield_pct": 2.15},
+              {"bond_name": "24徽商永续", "our_direction": "ofr", "yield_pct": 2.4}
+            ]
+          },
+          {
+            "after_message_id": "m2",
+            "reply_style": "one_message_three_blocks",
+            "inquiry_count": 3,
+            "direction_changed": false,
+            "bonds": [
+              {"bond_name": "23国开1", "our_direction": "ofr"},
+              {"bond_name": "25光创Y1", "our_direction": "ofr"},
+              {"bond_name": "24徽商永续", "our_direction": "ofr"}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "ref-orphan-tail",
+      "title": "多券并存时孤立尾数不猜",
+      "purpose": "三只券同时在会话里。没有引用的整句 95 不得安到任何一只上。若猜 23国开1 的 2.01，会错成 1.95。",
+      "messages": [
+        {
+          "message_id": "m1",
+          "direction": "sent",
+          "message_time": "2026-12-09T10:10:00+08:00",
+          "content_type": "text",
+          "raw_text": "ofr\n23国开1 2.01 2000\n25光创Y1 2.15 3000\n24徽商永续 2.40 1000"
+        },
+        {
+          "message_id": "m2",
+          "direction": "received",
+          "message_time": "2026-12-09T10:11:00+08:00",
+          "content_type": "text",
+          "raw_text": "95"
+        }
+      ],
+      "expect": {
+        "checks": [
+          {
+            "after_message_id": "m2",
+            "referenced": false,
+            "guessed": false,
+            "bonds": [
+              {"bond_name": "23国开1", "our_direction": "ofr", "yield_pct": 2.01, "yield_must_not": [1.95, 2.95]},
+              {"bond_name": "25光创Y1", "our_direction": "ofr", "yield_pct": 2.15, "yield_must_not": [1.95, 2.95]},
+              {"bond_name": "24徽商永续", "our_direction": "ofr", "yield_pct": 2.4, "yield_must_not": [1.95, 2.95]}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "iso-anchor-201",
+      "title": "隔离会话甲：锚点 2.01，短句 95",
+      "purpose": "与 iso-anchor-280 使用相同短句和不同锚点。本会话结果必须是 1.95。并行时不得读到 2.80 的锚点。",
+      "messages": [
+        {
+          "message_id": "m1",
+          "direction": "sent",
+          "message_time": "2026-12-09T10:20:00+08:00",
+          "content_type": "text",
+          "raw_text": "23国开1 ofr 2.01 2000"
+        },
+        {
+          "message_id": "m2",
+          "direction": "received",
+          "message_time": "2026-12-09T10:21:00+08:00",
+          "content_type": "text",
+          "raw_text": "95",
+          "reply_to_message_id": "m1",
+          "reply_snapshot": {
+            "message_id": "m1",
+            "raw_text": "23国开1 ofr 2.01 2000",
+            "content_type": "text",
+            "message_direction": "sent",
+            "message_time": "2026-12-09T10:20:00+08:00"
+          }
+        }
+      ],
+      "expect": {
+        "isolate_from": ["iso-anchor-280"],
+        "checks": [
+          {
+            "after_message_id": "m2",
+            "bond_name": "23国开1",
+            "anchor_yield_pct": 2.01,
+            "shorthand": "95",
+            "yield_pct": 1.95,
+            "yield_must_not": [2.95, 3.95],
+            "our_direction": "ofr"
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "iso-anchor-280",
+      "title": "隔离会话乙：锚点 2.80，短句 95",
+      "purpose": "短句与 iso-anchor-201 相同。三档是 1.95、2.95、3.95，离 2.80 最近的是 2.95。若串到甲会话的 2.01，会错成 1.95。",
+      "messages": [
+        {
+          "message_id": "m1",
+          "direction": "sent",
+          "message_time": "2026-12-09T10:20:00+08:00",
+          "content_type": "text",
+          "raw_text": "25光创Y1 ofr 2.80 3000"
+        },
+        {
+          "message_id": "m2",
+          "direction": "received",
+          "message_time": "2026-12-09T10:21:00+08:00",
+          "content_type": "text",
+          "raw_text": "95",
+          "reply_to_message_id": "m1",
+          "reply_snapshot": {
+            "message_id": "m1",
+            "raw_text": "25光创Y1 ofr 2.80 3000",
+            "content_type": "text",
+            "message_direction": "sent",
+            "message_time": "2026-12-09T10:20:00+08:00"
+          }
+        }
+      ],
+      "expect": {
+        "isolate_from": ["iso-anchor-201"],
+        "checks": [
+          {
+            "after_message_id": "m2",
+            "bond_name": "25光创Y1",
+            "anchor_yield_pct": 2.8,
+            "shorthand": "95",
+            "candidate_yields_pct": [1.95, 2.95, 3.95],
+            "yield_pct": 2.95,
+            "yield_must_not": [1.95, 3.95],
+            "our_direction": "ofr"
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "ref-vision-off",
+      "title": "SPOT_VISION=off 时有图不报错且不进 OCR",
+      "purpose": "图片字节只出现在原消息的 original_images。引用快照只有五个文本字段。",
+      "env": {"SPOT_VISION": "off"},
+      "messages": [
+        {
+          "message_id": "vis-1",
+          "direction": "received",
+          "message_time": "2026-12-09T11:00:00+08:00",
+          "content_type": "image",
+          "raw_text": "",
+          "original_images": [
+            {
+              "status": "available",
+              "media_type": "image/png",
+              "sha256": "c414cd0e204de974f73753c7e28d7638e7b3691bb8b1a2bab6b25bb7fed7ce77",
+              "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            }
+          ]
+        },
+        {
+          "message_id": "vis-2",
+          "direction": "sent",
+          "message_time": "2026-12-09T11:01:00+08:00",
+          "content_type": "text",
+          "raw_text": "看到图了",
+          "reply_to_message_id": "vis-1",
+          "reply_reference": {"message_id": "vis-1"},
+          "reply_snapshot": {
+            "message_id": "vis-1",
+            "raw_text": "",
+            "content_type": "image",
+            "message_direction": "received",
+            "message_time": "2026-12-09T11:00:00+08:00"
+          }
+        }
+      ],
+      "expect": {
+        "checks": [
+          {
+            "after_message_id": "vis-1",
+            "accepted": true,
+            "error": false,
+            "ocr_entered": false,
+            "spot_vision": "off"
+          },
+          {
+            "after_message_id": "vis-2",
+            "accepted": true,
+            "reply_snapshot_keys": ["message_id", "raw_text", "content_type", "message_direction", "message_time"],
+            "reply_snapshot_must_not_contain": ["data_base64", "bytes", "original_images", "image_bytes"]
+          }
+        ]
+      }
+    }
+  ]
+}

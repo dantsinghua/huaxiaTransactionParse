@@ -1,0 +1,242 @@
+{
+  "file": "C:\\Users\\anlin\\Desktop\\工作簿2.xlsx",
+  "sheet_count": 1,
+  "sheets": [
+    {
+      "name": "Sheet1",
+      "max_row": 238,
+      "max_column": 22,
+      "dimension": "A3:V238",
+      "header_row": 3,
+      "empty_rows": [
+        1,
+        2,
+        105,
+        106,
+        107,
+        108
+      ],
+      "data_row_count": 231,
+      "data_row_range": "4-238，其中 105-108 为空",
+      "layout": "左侧 A-K 为系统实际解析，右侧 L-T 为对照/纠错。左右列名相同。U、V 无内容。纠错经常以批注文字写进右侧单元格，并用合并单元格跨列。",
+      "columns_actual": [
+        {
+          "col": "A",
+          "name": "发言方 / message_direction"
+        },
+        {
+          "col": "B",
+          "name": "消息正文 / raw_text"
+        },
+        {
+          "col": "C",
+          "name": "标准券码 / bond_code"
+        },
+        {
+          "col": "D",
+          "name": "市场 / market"
+        },
+        {
+          "col": "E",
+          "name": "债券简称 / bond_name"
+        },
+        {
+          "col": "F",
+          "name": "本方方向 / our_direction"
+        },
+        {
+          "col": "G",
+          "name": "本方收益率(%) / yield_pct"
+        },
+        {
+          "col": "H",
+          "name": "对手对峙价(%) / counter_yield_pct"
+        },
+        {
+          "col": "I",
+          "name": "本方数量(万元) / volume_wan"
+        },
+        {
+          "col": "J",
+          "name": "对手数量(万元) / counter_volume_wan"
+        },
+        {
+          "col": "K",
+          "name": "已成交量(万元) / filled_volume_wan"
+        }
+      ],
+      "columns_expected": [
+        {
+          "col": "L",
+          "name": "标准券码 / bond_code"
+        },
+        {
+          "col": "M",
+          "name": "市场 / market"
+        },
+        {
+          "col": "N",
+          "name": "债券简称 / bond_name"
+        },
+        {
+          "col": "O",
+          "name": "本方方向 / our_direction"
+        },
+        {
+          "col": "P",
+          "name": "本方收益率(%) / yield_pct"
+        },
+        {
+          "col": "Q",
+          "name": "对手对峙价(%) / counter_yield_pct"
+        },
+        {
+          "col": "R",
+          "name": "本方数量(万元) / volume_wan"
+        },
+        {
+          "col": "S",
+          "name": "对手数量(万元) / counter_volume_wan"
+        },
+        {
+          "col": "T",
+          "name": "已成交量(万元) / filled_volume_wan"
+        }
+      ],
+      "merged_cells": [
+        {
+          "range": "Q66:T66",
+          "value": "1、111、11、11111代表对手方收到，在位，不代表任何信息，可以不识别、闲聊，不用关联上下文"
+        },
+        {
+          "range": "P227:T227",
+          "value": "成交拆成两笔"
+        },
+        {
+          "range": "P17:T17",
+          "value": "如果同一条消息有既有格式化报价，又有简短缩略语，从对手方发过来，则价格更新以后面跟的简短语为准，例如后面如果说给你4k, 对手方量应该更新为4000，给你两千，交易方向为ofr"
+        },
+        {
+          "range": "R28:S29",
+          "value": "我方发报价，不代表我方要交易，不需要根据报价更新量价，这种叫行情，标准化行情内容，不需要识别。只识别简短缩略语。"
+        },
+        {
+          "range": "P223:T223",
+          "value": "ref、撤掉、撤销\n等等，都是当前成交单撤销，报价撤销"
+        },
+        {
+          "range": "P7:T7",
+          "value": "需要拆分识别多条"
+        },
+        {
+          "range": "O134:S135",
+          "value": "疑问句，不要修改，肯定句才修改"
+        },
+        {
+          "range": "P15:T15",
+          "value": "done一般为成交，同上"
+        },
+        {
+          "range": "P16:T16",
+          "value": "注意对方发送格式化报价，不要更新我方报价。如果上方有我方明确修改过的，我方新提的价格、量，则不要更新，只更新对手方价格、量。交易方向也同"
+        },
+        {
+          "range": "P8:T8",
+          "value": "对方如果回复标准化报价或缩略语回复，请你不要更新本方价格或量（本例我方是bid)，只更新对手方价格(本例是ofr)。交易方向不要随便改，只以我方上下文交易方向为准。"
+        },
+        {
+          "range": "P14:T14",
+          "value": "识别成交，单独接口，单独标签，只识别本方价格，不携带任何其他信息，成交要素除价格、交易债券不可修改，其他可修改。识别成交之后的上下文涉及债券除非新成交要素进来，否则就要变成别的债券，而且后续严格执行交易债券、成交价格不可修改规则"
+        },
+        {
+          "range": "P13:T13",
+          "value": "债券变了，明确我方询价ofr，之后需要更新涉及债券。方向也识别错误，两个都是ofr"
+        }
+      ],
+      "samples_first_3_data_rows": [
+        {
+          "excel_row": 4,
+          "speaker": "本方",
+          "raw_text": "1.5233Y+2Y  254939.SH  24镇城03  --/2.0000(* 行权)  /3000(* 行权)  AA+/--  国利  中债(行/到)  2.0210/2.3806  私募  10:28:34\n3k 可以点   问问价格能不能好点儿",
+          "actual": {
+            "bond_code": "254939",
+            "market": "SH",
+            "bond_name": "24镇城03",
+            "our_direction": "bid",
+            "yield_pct": "2",
+            "counter_yield_pct": "2",
+            "volume_wan": "3000",
+            "counter_volume_wan": "3000",
+            "filled_volume_wan": "0"
+          },
+          "expected": {
+            "bond_code": "254939",
+            "market": "SH",
+            "bond_name": "24镇城03",
+            "our_direction": "bid",
+            "yield_pct": "2",
+            "counter_yield_pct": "2",
+            "volume_wan": "3000",
+            "counter_volume_wan": "3000",
+            "filled_volume_wan": "0"
+          }
+        },
+        {
+          "excel_row": 5,
+          "speaker": "对手方",
+          "raw_text": "问",
+          "actual": {
+            "bond_code": "254939",
+            "market": "SH",
+            "bond_name": "24镇城03",
+            "our_direction": "bid",
+            "yield_pct": "2",
+            "counter_yield_pct": "2",
+            "volume_wan": "3000",
+            "counter_volume_wan": "3000",
+            "filled_volume_wan": "0"
+          },
+          "expected": {
+            "bond_code": "254939",
+            "market": "SH",
+            "bond_name": "24镇城03",
+            "our_direction": "bid",
+            "yield_pct": "2",
+            "counter_yield_pct": "2",
+            "volume_wan": "3000",
+            "counter_volume_wan": "3000",
+            "filled_volume_wan": "0"
+          }
+        },
+        {
+          "excel_row": 6,
+          "speaker": "对手方",
+          "raw_text": "02",
+          "actual": {
+            "bond_code": "254939",
+            "market": "SH",
+            "bond_name": "24镇城03",
+            "our_direction": "bid",
+            "yield_pct": "2",
+            "counter_yield_pct": 2.02,
+            "volume_wan": "3000",
+            "counter_volume_wan": "3000",
+            "filled_volume_wan": "0"
+          },
+          "expected": {
+            "bond_code": "254939",
+            "market": "SH",
+            "bond_name": "24镇城03",
+            "our_direction": "bid",
+            "yield_pct": "2",
+            "counter_yield_pct": "对方回复02，为未知回复，不更新价格",
+            "volume_wan": "3000",
+            "counter_volume_wan": "3000",
+            "filled_volume_wan": "0"
+          }
+        }
+      ],
+      "comparison_rule": "右侧券码、市场经常留空，留空不当作纠错。其余字段实际值与期望值不一致，或期望单元格是批注（含「错误/不要/不更新/拆/撤销」等），记为 bad case。仅在数值相同的单元格上附加说明、且说明不是在指出错误的，不记入 bad case。"
+    }
+  ]
+}

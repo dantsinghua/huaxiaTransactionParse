@@ -1,0 +1,93 @@
+{
+  "dsl_version": "0.1.5",
+  "target": "dify-test 0.15.3",
+  "base_url_env": "DIFY_FLOW_BASE_URL",
+  "flows": [
+    {
+      "file": "huaxia-spot-residual.yml",
+      "source": "dify/flows/fa_residual.yml",
+      "flow": "F-A",
+      "app_name": "huaxia-spot-residual",
+      "env": "DIFY_FLOW_RESIDUAL_KEY",
+      "model": [
+        "qwen-plus-prem"
+      ],
+      "inputs": [
+        "payload"
+      ],
+      "outputs": [
+        "text"
+      ],
+      "sha256": "b71d31942073df13d445d722708637f035eaeedc4068d9ee99db31b487648c93"
+    },
+    {
+      "file": "huaxia-spot-speech-act.yml",
+      "source": "dify/flows/fb_speech_act.yml",
+      "flow": "F-B",
+      "app_name": "huaxia-spot-speech-act",
+      "env": "DIFY_FLOW_SPEECH_ACT_KEY",
+      "model": [
+        "qwen-plus-prem"
+      ],
+      "inputs": [
+        "payload"
+      ],
+      "outputs": [
+        "text"
+      ],
+      "sha256": "28de3f136057c4728b9ec3c5a9aa564777c1c7665209024a18064ab1335ebe96"
+    },
+    {
+      "file": "huaxia-spot-quote-residual.yml",
+      "source": "dify/flows/fc_quote_residual.yml",
+      "flow": "F-C",
+      "app_name": "huaxia-spot-quote-residual",
+      "env": "DIFY_FLOW_QUOTE_RESIDUAL_KEY",
+      "model": [
+        "qwen-plus-prem"
+      ],
+      "inputs": [
+        "payload"
+      ],
+      "outputs": [
+        "text"
+      ],
+      "sha256": "116ef44a5f0052b1da7722e791f0cff93bb8a95678dcbea169f42636e9158461"
+    },
+    {
+      "file": "huaxia-spot-review.yml",
+      "source": "dify/flows/fd_review.yml",
+      "flow": "F-D",
+      "app_name": "huaxia-spot-review",
+      "env": "DIFY_FLOW_REVIEW_KEY",
+      "model": [
+        "qwen-plus-prem"
+      ],
+      "inputs": [
+        "payload"
+      ],
+      "outputs": [
+        "text"
+      ],
+      "sha256": "bca2512c4b1f3fda14485ed1207e225329c9761f4c5f63f82f046d5e27757444"
+    },
+    {
+      "file": "huaxia-spot-vision.yml",
+      "source": "dify/flows/fe_vision.yml",
+      "flow": "F-E",
+      "app_name": "huaxia-spot-vision",
+      "env": "DIFY_FLOW_VISION_KEY",
+      "model": [
+        "qwen3-vl-plus"
+      ],
+      "inputs": [
+        "image",
+        "payload"
+      ],
+      "outputs": [
+        "text"
+      ],
+      "sha256": "7b2c4a1a4c5f5bb63288fa74a49b0556953ca1aa779f056b62244c185463a76c"
+    }
+  ]
+}

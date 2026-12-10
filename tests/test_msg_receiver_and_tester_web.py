@@ -107,6 +107,10 @@ def _start_real_dsl_backed_dify118_server(domain: str, expected_key: str, app_na
 
 class MsgReceiverAndTesterWebIntegrationTests(unittest.TestCase):
     def setUp(self):
+        # 本类仍验证旧管理/查询路由的业务结果：按测试方案显式声明非公开模式（不把断言改成 404）。
+        _env_patch = patch.dict(os.environ, {'MSG_RECEIVER_PUBLIC_ONLY': '0'})
+        _env_patch.start()
+        self.addCleanup(_env_patch.stop)
         self._tmp = tempfile.TemporaryDirectory(prefix='hx-dual-svc-')
         self.tmp_path = Path(self._tmp.name)
         self.env_file = self.tmp_path / 'msg_receiver.env'
@@ -548,9 +552,17 @@ class MsgReceiverAndTesterWebIntegrationTests(unittest.TestCase):
         self.assertIn('stepDelayMs: 2000', html)
 
         _, preset_res = self._web_post_json('/api/presets/run', {'preset_id': 'fuzzy_eryong'})
+        turn1 = preset_res['batch']['results'][0]['ui_view']
         turn2 = preset_res['batch']['results'][1]['ui_view']
-        self.assertEqual(len(turn2['amendments']), 1)
-        fields_logged = [op['field'] for op in turn2['amendments'][0]['operations']]
+        # K1 业务口径：我方首轮发纯格式化行情只记行情不建询价单，第二轮口语询价新建询价单
+        self.assertEqual(turn1['inquiry_status'], 'quote_only')
+        self.assertIn('NEW_INQUIRY', turn2['intent_codes'])
+        self.assertEqual(turn2['bid_yield_pct'], 2.26)
+
+        _, hi_res = self._web_post_json('/api/presets/run', {'preset_id': 'bid_ask_ofr_highlight'})
+        turn4_hi = hi_res['batch']['results'][3]['ui_view']
+        self.assertEqual(len(turn4_hi['amendments']), 1)
+        fields_logged = [op['field'] for op in turn4_hi['amendments'][0]['operations']]
         self.assertEqual(fields_logged, ['yield_pct'])
 
     def test_es_four_file_sync_auto_segmented_fuzzy_match_and_corpus_entity_recognition(self):

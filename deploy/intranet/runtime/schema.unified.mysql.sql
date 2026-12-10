@@ -52,6 +52,11 @@ CREATE TABLE IF NOT EXISTS hx_messages (
     ui_view_json LONGTEXT NOT NULL,
     engine_result_json LONGTEXT NOT NULL,
     created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    reply_to_message_id VARCHAR(255) NOT NULL DEFAULT '',
+    reply_snapshot_json LONGTEXT NULL,
+    parser_trace_json LONGTEXT NULL,
+    review_flags_json LONGTEXT NULL,
+    review_status VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
     PRIMARY KEY (message_key),
     KEY ix_hx_messages_session_turn (domain, session_id, session_epoch, turn_no),
     KEY ix_hx_messages_status_time (domain, processing_status, created_at),
@@ -130,6 +135,7 @@ CREATE TABLE IF NOT EXISTS hx_qidian_messages (
     available_at_ms BIGINT NOT NULL DEFAULT 0,
     lease_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
     last_error VARCHAR(255) NULL,
+    required_files_json TEXT NULL,
     created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (message_id),
@@ -186,4 +192,96 @@ CREATE TABLE IF NOT EXISTS hx_runtime_configs (
     config_json LONGTEXT NOT NULL,
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (config_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- 消息图片元数据：role=body 为本条消息原图，role=reply 为被引消息原图指针（source_message_id）。
+-- image_bytes 只在异步排队期间暂存原图字节，解析成功即清空；同步路径不落字节。
+CREATE TABLE IF NOT EXISTS hx_message_images (
+    image_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    session_id VARCHAR(255) NOT NULL,
+    session_epoch VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    message_id VARCHAR(255) NOT NULL,
+    role VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'body',
+    image_index INT UNSIGNED NOT NULL DEFAULT 0,
+    source_message_id VARCHAR(255) NOT NULL DEFAULT '',
+    sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    size_bytes BIGINT NOT NULL DEFAULT 0,
+    media_type VARCHAR(64) NOT NULL DEFAULT '',
+    status VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    storage VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'none',
+    image_bytes LONGBLOB NULL,
+    created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    PRIMARY KEY (image_key),
+    KEY ix_hx_message_images_msg (domain, session_id, message_id),
+    KEY ix_hx_message_images_sha (sha256)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- 外部 IM 采集端经 POST /v1/files 转存的图片/语音/视频/文件元数据；字节按 sha256 内容寻址存放在 <数据目录>/media 下。
+CREATE TABLE IF NOT EXISTS hx_files (
+    file_id CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    size_bytes BIGINT NOT NULL DEFAULT 0,
+    mime VARCHAR(128) NOT NULL DEFAULT '',
+    file_type VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'file',
+    file_name VARCHAR(255) NOT NULL DEFAULT '',
+    storage_path VARCHAR(512) NOT NULL DEFAULT '',
+    self_id VARCHAR(128) NOT NULL DEFAULT '',
+    message_id VARCHAR(255) NOT NULL DEFAULT '',
+    created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    PRIMARY KEY (file_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- 规则与异步大模型复核差异标记表（按 flag_key 幂等更新，供人工复核台筛查）。
+CREATE TABLE IF NOT EXISTS hx_review_flags (
+    flag_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    message_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    session_id VARCHAR(255) NOT NULL,
+    session_epoch VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    message_id VARCHAR(255) NOT NULL,
+    source VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    code VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    field VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    target_ref VARCHAR(128) NOT NULL DEFAULT '',
+    rule_value_json TEXT NULL,
+    suspected_value_json TEXT NULL,
+    reason VARCHAR(1024) NOT NULL DEFAULT '',
+    review_run_id VARCHAR(128) NOT NULL DEFAULT '',
+    rule_version VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    status VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'open',
+    handled_by VARCHAR(128) NOT NULL DEFAULT '',
+    created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    PRIMARY KEY (flag_key),
+    KEY ix_hx_review_flags_status (domain, status, created_at),
+    KEY ix_hx_review_flags_msg (message_key),
+    KEY ix_hx_review_flags_code (code, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- 解析结果 MQ 待消费暂存表（现券 bond_parser + 资金 repo_parser 统一入队，非破坏性增量建表）。
+CREATE TABLE IF NOT EXISTS hx_mq_outbox (
+    event_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    topic VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    parser_service VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    session_id VARCHAR(255) NOT NULL,
+    session_epoch VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    turn_no BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    message_id VARCHAR(255) NOT NULL,
+    partition_key VARCHAR(255) NOT NULL DEFAULT '',
+    fast_path TINYINT(1) NOT NULL DEFAULT 1,
+    has_deal TINYINT(1) NOT NULL DEFAULT 0,
+    has_risk_conflict TINYINT(1) NOT NULL DEFAULT 0,
+    status VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'staged',
+    attempts INT UNSIGNED NOT NULL DEFAULT 0,
+    last_error VARCHAR(255) NULL,
+    payload_json LONGTEXT NOT NULL,
+    created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    PRIMARY KEY (event_id),
+    KEY ix_hx_mq_outbox_queue (topic, status, turn_no),
+    KEY ix_hx_mq_outbox_session (domain, session_id, turn_no)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

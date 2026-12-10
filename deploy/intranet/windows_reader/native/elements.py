@@ -252,5 +252,5 @@ def _validate_image_content(data, *, message_hash, expected_size=None, width=Non
             if (width is not None and image.width != width) or (height is not None and image.height != height):
                 raise NativeError('original_dimensions_mismatch')
             image.verify()
-    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         raise NativeError("image_decode_failed") from None

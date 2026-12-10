@@ -25,6 +25,7 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import ssl
@@ -96,8 +97,10 @@ SYNC_FILENAME_RE = re.compile(r'^hx_yingmi_(bond|org|plan|prod)_es_sync_(\d{8})\
 SYNC_OK_FILENAME_RE = re.compile(r'^hx_yingmi_(bond|org|plan|prod)_es_sync_(\d{8})\.ok$', re.IGNORECASE)
 SYNC_PREFIX_RE = re.compile(r'hx_yingmi_(bond|org|plan|prod)_es_sync(?:_(\d{8}))?', re.IGNORECASE)
 
-# 标点边界与自然语言连接词切分器
+# 标点边界与自然语言连接词切分器（区分硬标点边界与水平空格分词，支持人工空格分词组合识别）
 PUNCT_BOUNDARY_RE = re.compile(r'[\s,，。！？、；：;:!?\n\r\t（）()【】\[\]《》<>“”"\'‘’/\\|]+')
+HARD_PUNCT_BOUNDARY_RE = re.compile(r'[,，。！？、；：;:!?\n\r（）()【】\[\]《》<>“”"\'‘’/\\|]+')
+HORIZONTAL_SPACE_RE = re.compile(r'[ \t\u3000]+')
 PAREN_ENTITY_SPAN_RE = re.compile(r'[A-Za-z0-9\u4e00-\u9fff_-]+(?:[（(][A-Za-z0-9\u4e00-\u9fff_-]{1,20}[)）][A-Za-z0-9\u4e00-\u9fff_-]*)+')
 CONNECTOR_SPLIT_RE = re.compile(
     r'(?:请问一下|帮我看一下|帮我查一下|帮我看下|帮我查下|麻烦查下|麻烦看下|查一下|看一下|询一下|问一下|'
@@ -105,12 +108,66 @@ CONNECTOR_SPLIT_RE = re.compile(
     r'买入|卖出|融出|融入|出给|借入|质押|押券|报价|询价|成交|'
     r'的|和|与|及|或|用|拿|买|卖|看|查|询|有|在|给|把|向|对|跟|吗|呢|吧|啊)+'
 )
+PURE_TENOR_TOKEN_RE = re.compile(r'^(?:O/N|T/N|S/N|\d{1,3}\s*[DWMYdwmy]|DR\d{3}|R\d{3}|GC\d{3})$')
+ATTACHED_SERIAL_IN_TEXT_RE = re.compile(
+    r'(?<=[\u4e00-\u9fff])(?:第?\s*(?:\d+|[零〇一二两三四五六七八九十百]+)\s*[号期])(?:\s*[A-Za-z](?:款|类|份额)?)?'
+    # 债券简称/无“号”产品的尾部期次（如 00国开03、25农行二级03A、贵宾丰元158）：数字紧贴汉字且位于词尾。
+    # 若不保护，滑窗会切出“00国开”“25农行二级”这种无期次残片，绕过期次门控命中相邻期次。
+    # 排除 7D/3M 这类期限字母，以及后接汉字/单位的年份或数量（25农行、7天、5000万）。
+    r'|(?<=[\u4e00-\u9fff])\d{1,4}(?:[A-CE-LN-VXZa-ce-ln-vxz])?(?![0-9A-Za-z\u4e00-\u9fff.%])'
+)
 
 # 支持复合代码（如 110066.IB、242580011.IB、110059.SH、ZX-001）与 4~32 位纯代码
 COMPOSITE_CODE_RE = re.compile(r'(?<![A-Za-z0-9._-])[A-Za-z0-9]{2,24}\.[A-Za-z]{2,6}(?![A-Za-z0-9])')
 PLAIN_CODE_RE = re.compile(r'(?<![A-Za-z0-9.])[A-Za-z0-9_-]{4,32}(?![A-Za-z0-9.])')
 QUANTITY_UNIT_AFTER_RE = re.compile(r'^\s*(?:(?:bp|BP|[kKwWeE])(?![A-Za-z0-9])|万|亿|元|块|%|天|日|个月|月|年|点|折|手|张)')
 MONETARY_TOKEN_RE = re.compile(r'\d+(?:\.\d+)?\s*(?:万元|亿元|万|亿|(?:bp|BP|[kKwWeE])(?![A-Za-z0-9])|%)')
+
+# 金融实体结构化噪声标签与通用产品类型清洗正则
+CHANNEL_BRACKET_RE = re.compile(r'【[^】]{1,28}】')
+BOND_CONNECT_TAIL_RE = re.compile(r'(?:[（(]\s*(?:债券通|BC|bc)\s*[)）]|\bBC)\s*$')
+ISSUE_OR_VARIETY_PAREN_RE = re.compile(
+    r'^[（(]\s*(?:第?\s*(?:\d+|[零〇一二两三四五六七八九十百千万]+)\s*[期号]|品种\s*[一二三四五六七八九十1-9A-Za-z]+)\s*[)）]'
+)
+MARKETING_TAIL_PAREN_RE = re.compile(r'(?<=[号期天款类])([（(][^）)]*(?:[)）]|$))$')
+CN_SERIAL_EXPR_RE = re.compile(r'(第?\s*)([零〇一二两三四五六七八九十百千万]+)(\s*[号期])')
+EXPLICIT_SERIAL_RE = re.compile(r'第?\s*(\d+|[零〇一二两三四五六七八九十百千万]+)\s*(?:号|期)')
+INSTRUMENT_ISSUE_RE = re.compile(r'(?:MTN|PPN|SCP|CP|CD|ABN|ABS|PRN|NPB|GN)(?:0*)(\d{1,4})(?=[A-Za-z]|$)', re.IGNORECASE)
+EXCHANGE_BOND_ISSUE_RE = re.compile(r'(?<=[\u4e00-\u9fff])[GKZgkz]0*(\d{1,3})(?=$|[^A-Za-z0-9])')
+TENOR_FEATURE_RE = re.compile(
+    r'(?<!\d)(\d{1,4}|[零〇一二两三四五六七八九十百]+|半)\s*(天|日|个月|月|年)(?!度|第|面向|国家|中国|上海|北京|深圳|农村|商业|开发|进出口|工商|农业|建设|交通|民生|招商|兴业|浦发|中信|光大|平安|华夏|广发)'
+)
+IMPLICIT_TRAILING_SERIAL_RE = re.compile(
+    r'(?:[\u4e00-\u9fff]|[-—·\s])0*(\d{1,4})(?:\s*([A-Za-z])(?:款|类|份额)?)?$'
+)
+EXPLICIT_SHARE_CLASS_RE = re.compile(r'(?<![A-Za-z])([A-Za-z])\s*(?:款|类|份额|级)')
+VARIETY_CLASS_RE = re.compile(r'品种\s*([一二三四五1-5A-Ea-e])')
+TRAILING_CLASS_AFTER_UNIT_RE = re.compile(r'(?:号|期|天|日|\d)\s*([A-Za-z])$')
+
+PLAN_GENERIC_TYPE_SUFFIX_RE = re.compile(
+    r'(?:QDII|qdii)?(?:集合资金信托资产管理计划|集合资金资产管理计划|单一资金信托资产管理计划|'
+    r'集合资金信托计划|单一资金信托计划|财产权信托计划|集合资产管理计划|单一资产管理计划|'
+    r'定向资产管理计划|专项资产管理计划|固定收益类资产管理计划|权益类资产管理计划|混合类资产管理计划|'
+    r'资产管理计划|资金信托计划|集合信托计划|单一信托计划|信托计划|资管计划|集合计划|单一计划|专项计划|'
+    r'(?<=号)产品|(?<=号)计划)+$'
+)
+PRODUCT_GENERIC_TYPE_TOKEN_RE = re.compile(
+    r'(?:固定收益债权型封闭式理财产品|固定收益债权型理财产品|固定收益类封闭式理财产品|'
+    r'固定收益类理财产品|固收增强类理财产品|现金管理类理财产品|权益类理财产品|混合类理财产品|理财产品)'
+)
+PRODUCT_STRATEGY_FILLER_RE = re.compile(
+    r'(?:固定收益债权型封闭式|固定收益债权型|固定收益类封闭式|固定收益类|固收债权封闭式|固收纯债|'
+    r'固收增强|现金管理类|现金管理|封闭式|持有期|最短持有)'
+)
+BOND_GENERIC_TYPE_TOKEN_RE = re.compile(
+    r'(?:面向专业投资者公开发行公司债券|面向专业投资者非公开发行公司债券|公开发行可转换公司债券|'
+    r'可转换公司债券|无固定期限资本债券|二级资本债券|科技创新公司债券|专项公司债券|'
+    r'定向债务融资工具|超短期融资券|短期融资券|中期票据|同业存单|金融债券|公司债券|企业债券|'
+    r'记账式附息|股份有限公司|有限责任公司|有限公司)'
+)
+INST_PREFIX_SPLIT_RE = re.compile(
+    r'^(?:[\u4e00-\u9fff]{2,10}?(?:国际信托|证券资管|资产管理|基金管理|信托|理财|资管|基金|证券|银行|财富|资本|资产|保险))(?:[\u4e00-\u9fff]{2,6}?系列)?(.*)$'
+)
 
 # 纯通用机构/产品/债券后缀停用词：禁止单独进入模糊/子串召回导致全库误命中
 GENERIC_BOILERPLATE_SPANS: set[str] = {
@@ -120,7 +177,8 @@ GENERIC_BOILERPLATE_SPANS: set[str] = {
     '有限责任公司', '股份有限公司', '管理有限公司', '理财有限责任公司', '基金管理有限公司',
     '计划', '产品', '债券', '机构', '代码', '简称', '全称', '市场', '集合', '单一', '定向', '专项',
     '资管计划', '资产管理计划', '集合计划', '单一计划', '集合资产管理计划', '单一资产管理计划',
-    '理财产品', '固收', '纯债', '稳健', '现金', '添利', '最短持有',
+    '集合资金信托计划', '单一资金信托计划', '资金信托计划', '信托计划', '仅直销',
+    '理财产品', '固收', '纯债', '稳健', '现金', '添利', '最短持有', '封闭式',
     '转债', '可转债', '公司债', '企业债', '国债', '国开', '永续', '永续债', '二级', '二级债',
     '二级资本债', '可转换公司债券', '公司债券', '无固定期限资本债券', '中期票据', '短期融资券', '超短期融资券', '同业存单',
 }
@@ -135,6 +193,9 @@ MAX_SYNC_ZIP_ENTRIES = 64
 MAX_SYNC_ZIP_SINGLE_BYTES = 128 * 1024 * 1024
 MAX_SYNC_ZIP_TOTAL_BYTES = 256 * 1024 * 1024
 DAILY_SCHEDULE_GRACE_MINUTES = 15
+LARGE_SYNC_STREAM_THRESHOLD_BYTES = 8 * 1024 * 1024
+DEFAULT_STREAM_CHUNK_BYTES = 2 * 1024 * 1024
+STREAM_BULK_BATCH_UNITS = 5000
 
 
 def decode_sync_bytes(raw: bytes) -> str:
@@ -410,18 +471,349 @@ def expand_uploaded_sync_items(files: list[dict]) -> tuple[list[dict], set[tuple
     return expanded, ok_markers
 
 
+def _cn_numeral_to_int_str(raw: str) -> str:
+    s = (raw or '').strip()
+    if not s:
+        return ''
+    if s.isdigit():
+        return str(int(s))
+    if s == '半':
+        return '6'
+    digits = {'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
+    units = {'十': 10, '百': 100, '千': 1000, '万': 10000}
+    if not any(ch in units for ch in s):
+        if all(ch in digits for ch in s):
+            return str(int(''.join(str(digits[ch]) for ch in s)))
+        return s
+    total = 0
+    num = 0
+    for ch in s:
+        if ch in digits:
+            num = digits[ch]
+        elif ch == '万':
+            total = (total + (num or 1)) * 10000
+            num = 0
+        elif ch in units:
+            total += (num or 1) * units[ch]
+            num = 0
+    return str(total + num)
+
+
+def strip_financial_noise_tags(raw_text: str, entity_type: str = '') -> str:
+    """剥离金融主数据末尾渠道/交易标签（如【仅直销】【T1】【次日转投】、(债券通)/(BC) 及产品营销后缀括号）。"""
+    s = unicodedata.normalize('NFKC', raw_text or '').strip()
+    if not s:
+        return ''
+    s = CHANNEL_BRACKET_RE.sub('', s).strip()
+    s = re.sub(r'(?:[（(]\s*(?:债券通|BC|bc)\s*[)）]|(?<=[0-9A-Za-z])(?:BC|bc))\s*$', '', s).strip()
+    if entity_type in ('plan', 'product', ''):
+        m_tail = MARKETING_TAIL_PAREN_RE.search(s)
+        if m_tail and not ISSUE_OR_VARIETY_PAREN_RE.match(m_tail.group(1)):
+            s = s[: m_tail.start()].strip()
+    return s
+
+
+def normalize_cn_serials_in_text(text: str) -> str:
+    """将文本中的中文期次/编号（如 三号、第一期、(一期)、(二十三期)）统一归一为无“第”阿拉伯数字（3号、1期、23期）。"""
+    s = CN_SERIAL_EXPR_RE.sub(lambda m: f'{_cn_numeral_to_int_str(m.group(2))}{m.group(3).strip()}', text)
+    s = re.sub(
+        r'[（(]\s*第?\s*(\d+|[零〇一二两三四五六七八九十百千万]+)\s*([期号])\s*[)）]',
+        lambda m: f'{_cn_numeral_to_int_str(m.group(1))}{m.group(2)}',
+        s,
+    )
+    s = re.sub(r'第\s*(\d+\s*[期号])', lambda m: m.group(1).replace(' ', ''), s)
+    return s
+
+
+def extract_financial_features(raw_text: str, entity_type: str = '') -> dict:
+    """提取四类金融实体的结构化身份锚点：发行年份(year_2d)、主编号/期次(serials)、持有期限(tenors)、份额/品种类别(classes)。"""
+    cleaned = strip_financial_noise_tags(raw_text, entity_type)
+    if not cleaned:
+        return {'cleaned': '', 'year_2d': None, 'serials': (), 'tenors': (), 'classes': ()}
+
+    year_2d: str | None = None
+    m_y4 = re.search(r'((?:19|20)\d{2})\s*年(?:度)?', cleaned)
+    if m_y4:
+        year_2d = m_y4.group(1)[-2:]
+    else:
+        m_y4_lead = re.match(r'^((?:19|20)\d{2})(?=[\s\-—·]*[\u4e00-\u9fff])', cleaned)
+        if m_y4_lead:
+            year_2d = m_y4_lead.group(1)[-2:]
+        else:
+            m_y2 = re.match(r'^(\d{2})\s*年(?:度)?(?=[\u4e00-\u9fff])', cleaned)
+            if m_y2:
+                year_2d = m_y2.group(1)
+            elif entity_type in ('bond', '') and re.match(r'^(\d{2})\s*[\u4e00-\u9fff]{2,}', cleaned):
+                year_2d = cleaned[:2]
+
+    tenors: list[str] = []
+    tenor_spans: list[tuple[int, int]] = []
+    for tm in TENOR_FEATURE_RE.finditer(cleaned):
+        raw_num, unit = tm.group(1), tm.group(2)
+        if unit == '年' and raw_num.isdigit() and len(raw_num) == 4 and raw_num.startswith(('19', '20')):
+            continue
+        if raw_num == '半' and unit == '年':
+            t_norm = '6M'
+        else:
+            n_val = _cn_numeral_to_int_str(raw_num)
+            u_code = 'D' if unit in ('天', '日') else ('M' if unit in ('个月', '月') else 'Y')
+            t_norm = f'{n_val}{u_code}'
+        if t_norm not in tenors:
+            tenors.append(t_norm)
+        tenor_spans.append((tm.start(), tm.end()))
+
+    serials: list[str] = []
+    for sm in EXPLICIT_SERIAL_RE.finditer(cleaned):
+        val = _cn_numeral_to_int_str(sm.group(1))
+        if val and val not in serials:
+            serials.append(val)
+    for im in INSTRUMENT_ISSUE_RE.finditer(cleaned):
+        val = str(int(im.group(1)))
+        if val not in serials:
+            serials.append(val)
+    for em in EXCHANGE_BOND_ISSUE_RE.finditer(cleaned):
+        val = str(int(em.group(1)))
+        if val not in serials:
+            serials.append(val)
+
+    if not serials:
+        m_imp = re.search(r'(?:[\u4e00-\u9fff]|[-—·\s])(\d{1,4})(?:\s*([A-Za-z])(?:款|类|份额)?)?$', cleaned)
+        if m_imp:
+            d_start, d_end = m_imp.span(1)
+            # 排除开头两位债券年份及已识别的期限数字
+            is_leading_year = (d_start == 0 and year_2d is not None and (d_end - d_start) == 2)
+            overlaps_tenor = any(ts <= d_start and d_end <= te for ts, te in tenor_spans)
+            tail_letter = (m_imp.group(2) or '').upper()
+            is_pure_tenor_unit = bool(
+                tail_letter in ('D', 'W', 'M', 'Y')
+                and re.fullmatch(r'\d{1,3}\s*[DWMYdwmy]', cleaned[d_start:])
+                and d_start == 0
+            )
+            if not is_leading_year and not overlaps_tenor and not is_pure_tenor_unit:
+                serials.append(str(int(m_imp.group(1))))
+
+    classes: list[str] = []
+    variety_map = {'一': 'A', '1': 'A', '二': 'B', '2': 'B', '三': 'C', '3': 'C', '四': 'D', '4': 'D', '五': 'E', '5': 'E'}
+    for vm in VARIETY_CLASS_RE.finditer(cleaned):
+        vc = variety_map.get(vm.group(1), vm.group(1).upper())
+        if vc not in classes:
+            classes.append(vc)
+    for cm in EXPLICIT_SHARE_CLASS_RE.finditer(cleaned):
+        cc = cm.group(1).upper()
+        if cc not in classes:
+            classes.append(cc)
+    m_tc = TRAILING_CLASS_AFTER_UNIT_RE.search(cleaned)
+    if m_tc:
+        tc = m_tc.group(1).upper()
+        # 排除独立期限如 7D / 14D 以及交易所券种前缀 G1/K1/Z1（字母在数字前，此处字母在末尾）
+        if not re.fullmatch(r'(?:借|出|押)?\s*\d{1,3}\s*[DWY]', cleaned, re.IGNORECASE):
+            if tc not in classes:
+                classes.append(tc)
+
+    return {
+        'cleaned': cleaned,
+        'year_2d': year_2d,
+        'serials': tuple(serials),
+        'tenors': tuple(tenors),
+        'classes': tuple(classes),
+    }
+
+
+def _has_distinctive_brand_cjk(candidate: str) -> bool:
+    if not candidate or len(candidate) < 3:
+        return False
+    rem = re.sub(r'(?:第?\d+[号期天日月年]|品种[一二三四五1-5a-e]|[a-z](?:款|类|份额|级))', '', candidate)
+    cjk = [ch for ch in re.findall(r'[\u4e00-\u9fff]', rem) if ch not in {'号', '期', '款', '类', '天', '日', '月', '年'}]
+    return len(cjk) >= 2
+
+
+def extract_canonical_cores(raw_text: str, entity_type: str = '') -> dict[str, str]:
+    """将金融实体名称拆解为标准化核心层：
+    - `clean`: 去渠道标签 + 中文编号转阿拉伯数字 + 去连接横线/空格/括号
+    - `core`: 在 `clean` 基础上剥离通用金融产品类型（如“集合资金信托计划”“固定收益类理财产品”）与次要封闭天数后缀
+    - `abbr_core`: 2字机构简称 + 品牌编号核（如“中粮福临广盈7号”“中信贵宾丰元158号”“华夏合盈46号”）
+    - `brand_core`: 剥离前置机构名后的【产品品牌+编号】核心（如“福临广盈7号”“合盈46号”“安享中嘉19号”，必须含>=2个特征汉字）
+    """
+    stripped = strip_financial_noise_tags(raw_text, entity_type)
+    if not stripped:
+        return {'clean': '', 'core': '', 'slim_core': '', 'abbr_core': '', 'brand_core': ''}
+    norm_ser = normalize_cn_serials_in_text(stripped)
+    low = unicodedata.normalize('NFKC', norm_ser).casefold().strip()
+
+    # 提取显式连字符右侧品牌段（如 中粮信托-福临广盈7号... / 五矿信托磐石系列-安享中嘉19号...）
+    dash_rhs = ''
+    for sep in ('-', '—', '–', '·'):
+        if sep in low:
+            parts = [p.strip() for p in low.split(sep) if p.strip()]
+            if len(parts) >= 2:
+                dash_rhs = ''.join(parts[1:])
+                break
+
+    def _compact(s: str) -> str:
+        return re.sub(r'[\s\-—–·_（）()【】\[\]《》"\'‘’“”]+', '', s)
+
+    clean = _compact(low)
+    inst2_m = re.match(r'^([\u4e00-\u9fff]{2})', clean)
+    inst2 = inst2_m.group(1) if inst2_m else ''
+
+    core_work = low
+    slim_work = low
+    if entity_type == 'plan':
+        core_work = PLAN_GENERIC_TYPE_SUFFIX_RE.sub('', core_work)
+        slim_work = re.sub(r'系列(?=[-\s—·]|[\u4e00-\u9fff])', '', core_work)
+    elif entity_type == 'product':
+        core_work = PRODUCT_GENERIC_TYPE_TOKEN_RE.sub('', core_work)
+        core_work_no_days = re.sub(r'(\d+号)\d+天$', r'\1', _compact(core_work))
+        slim_work = PRODUCT_STRATEGY_FILLER_RE.sub('', core_work)
+        slim_work = re.sub(r'(\d+号)\d+天$', r'\1', _compact(slim_work))
+        core = core_work_no_days if len(core_work_no_days) >= 4 else _compact(core_work)
+        slim_core = slim_work if len(slim_work) >= 4 else core
+        brand_src = _compact(PRODUCT_STRATEGY_FILLER_RE.sub('', PRODUCT_GENERIC_TYPE_TOKEN_RE.sub('', dash_rhs))) if dash_rhs else ''
+        if not _has_distinctive_brand_cjk(brand_src):
+            brand_src = ''
+            m_inst = INST_PREFIX_SPLIT_RE.match(slim_core)
+            if m_inst and _has_distinctive_brand_cjk(m_inst.group(1)):
+                brand_src = m_inst.group(1)
+        abbr_core = (inst2 + brand_src) if (inst2 and brand_src and not brand_src.startswith(inst2)) else ''
+        return {
+            'clean': clean,
+            'core': core or clean,
+            'slim_core': slim_core or core or clean,
+            'abbr_core': abbr_core,
+            'brand_core': brand_src,
+        }
+    elif entity_type == 'bond':
+        core_work = BOND_GENERIC_TYPE_TOKEN_RE.sub('', core_work)
+        slim_work = core_work
+    elif entity_type == 'institution':
+        slim_work = re.sub(r'(?:股份有限公司|有限责任公司|有限公司)$', '', core_work)
+
+    core = _compact(core_work)
+    if len(core) < 2:
+        core = clean
+    slim_core = _compact(slim_work)
+    if len(slim_core) < 2:
+        slim_core = core
+
+    brand_core = ''
+    if entity_type in ('plan', 'product'):
+        if dash_rhs:
+            b_cand = _compact(PLAN_GENERIC_TYPE_SUFFIX_RE.sub('', dash_rhs))
+            if _has_distinctive_brand_cjk(b_cand):
+                brand_core = b_cand
+        if not brand_core:
+            m_inst = INST_PREFIX_SPLIT_RE.match(slim_core)
+            if m_inst and _has_distinctive_brand_cjk(m_inst.group(1)):
+                brand_core = m_inst.group(1)
+    abbr_core = (inst2 + brand_core) if (inst2 and brand_core and not brand_core.startswith(inst2)) else ''
+
+    return {
+        'clean': clean,
+        'core': core,
+        'slim_core': slim_core,
+        'abbr_core': abbr_core,
+        'brand_core': brand_core,
+    }
+
+
+def _is_ordered_subsequence(needle: str, haystack: str) -> bool:
+    if not needle or not haystack or len(needle) > len(haystack):
+        return False
+    it = iter(haystack)
+    return all(ch in it for ch in needle)
+
+
+PURE_BOILERPLATE_COMPOSITION_RE = re.compile(
+    r'^(?:股份|有限|责任|公司|集团|控股|实业|国际|中国|上海|北京|深圳|广东|浙江|江苏|'
+    r'银行|证券|信托|基金|理财|保险|资管|资产|管理|投资|财务|期货|'
+    r'集合|单一|定向|专项|资金|计划|产品|债券|机构|代码|简称|全称|市场|'
+    r'固定收益|固收|纯债|债权|封闭式|封闭|持有期|最短持有|现金|类|型|'
+    r'可转换|可转债|转债|公开|非公开|发行|面向专业投资者|无固定期限|二级资本|二级|'
+    r'永续债|永续|中期票据|超短期融资券|短期融资券|定向债务融资工具|同业存单|金融|企业|国债|仅直销)+$'
+)
+
+
+STANDARD_BOILERPLATE_TEMPLATES: tuple[str, ...] = (
+    '银行股份有限公司',
+    '证券股份有限公司',
+    '集团股份有限公司',
+    '控股股份有限公司',
+    '保险股份有限公司',
+    '期货股份有限公司',
+    '信托有限责任公司',
+    '理财有限责任公司',
+    '资产管理有限公司',
+    '基金管理有限公司',
+    '投资管理有限公司',
+    '证券资产管理有限公司',
+    '财务有限责任公司',
+    '国际信托有限公司',
+    'qdii集合资产管理计划',
+    '集合资金信托资产管理计划',
+    '集合资金资产管理计划',
+    '单一资金信托资产管理计划',
+    '集合资金信托计划',
+    '单一资金信托计划',
+    '财产权信托计划',
+    '固定收益类资产管理计划',
+    '集合资产管理计划',
+    '单一资产管理计划',
+    '定向资产管理计划',
+    '专项资产管理计划',
+    '固定收益债权型封闭式理财产品',
+    '固定收益类封闭式理财产品',
+    '固定收益类理财产品',
+    '固收纯债最短持有期理财产品',
+    '现金管理类理财产品',
+    '面向专业投资者公开发行公司债券',
+    '面向专业投资者非公开发行公司债券',
+    '公开发行可转换公司债券',
+    '无固定期限资本债券',
+    '二级资本债券',
+    '科技创新公司债券',
+    '定向债务融资工具',
+    '超短期融资券',
+)
+
+
+BARE_SERIAL_OR_VARIETY_ONLY_RE = re.compile(
+    r'^(?:第?\s*(?:\d+|[零〇一二两三四五六七八九十百千万]+)\s*[号期天日月年]|'
+    r'品种\s*[一二三四五六七八九十1-9a-z]+|[a-z]\s*(?:款|类|份额|级)|[\s\-—·（）()]+)+$'
+)
+
+
 def is_generic_boilerplate_span(text: str) -> bool:
     norm = normalize_entity_name(text)
     if not norm:
         return True
-    return text.strip() in GENERIC_BOILERPLATE_SPANS or norm in GENERIC_BOILERPLATE_SPANS
+    if text.strip() in GENERIC_BOILERPLATE_SPANS or norm in GENERIC_BOILERPLATE_SPANS:
+        return True
+    if BARE_SERIAL_OR_VARIETY_ONLY_RE.match(norm):
+        return True
+    if PURE_BOILERPLATE_COMPOSITION_RE.match(norm) or any(norm in tpl for tpl in STANDARD_BOILERPLATE_TEMPLATES):
+        return True
+    stripped = strip_financial_noise_tags(text)
+    if not stripped:
+        return True
+    s_norm = normalize_entity_name(stripped)
+    return (
+        not s_norm
+        or s_norm in GENERIC_BOILERPLATE_SPANS
+        or bool(BARE_SERIAL_OR_VARIETY_ONLY_RE.match(s_norm))
+        or bool(PURE_BOILERPLATE_COMPOSITION_RE.match(s_norm))
+        or any(s_norm in tpl for tpl in STANDARD_BOILERPLATE_TEMPLATES)
+    )
 
 
 def segment_query_spans(text: str, max_spans: int = MAX_CANDIDATE_SPANS) -> tuple[list[dict], bool]:
-    """对输入查询文本执行金融实体分词与候选词片提取（兼顾精确代码、连接词切分与容错滑动窗口）。"""
+    """对输入查询文本执行金融实体分词与候选词片提取（支持复合代码、人工空格分词组合、编号防截断与容错滑动窗口）。"""
     spans: list[dict] = []
     located: dict[tuple[int, int], dict] = {}
     truncated = False
+
+    # 记录明确金额/利率区间（如 2000万、1.5亿、15bp、1.52%）及紧贴产品名后的编号区间（如 7号、158号）
+    monetary_ranges = [(m.start(), m.end()) for m in MONETARY_TOKEN_RE.finditer(text)]
+    attached_serial_ranges = [(m.start(), m.end()) for m in ATTACHED_SERIAL_IN_TEXT_RE.finditer(text)]
 
     def push(start: int, end: int, *, code_token: bool = False, source_tag: str = 'window') -> bool:
         nonlocal truncated
@@ -438,6 +830,9 @@ def segment_query_spans(text: str, max_spans: int = MAX_CANDIDATE_SPANS) -> tupl
             if start > 0 and text[start - 1].isascii() and text[start - 1].isalnum() and text[start].isascii() and text[start].isalnum():
                 return True
             if end < len(text) and text[end - 1].isascii() and text[end - 1].isalnum() and text[end].isascii() and text[end].isalnum():
+                return True
+            # 严禁滑动窗口在紧贴实体的编号（如“福临广盈7号”的“7号”）前1~3字处腰斩，避免无编号残片误召回其他期次
+            if any(start < ser_s and max(start + 2, ser_s - 3) <= end < ser_e for ser_s, ser_e in attached_serial_ranges):
                 return True
         key = (start, end)
         if key in located:
@@ -459,9 +854,6 @@ def segment_query_spans(text: str, max_spans: int = MAX_CANDIDATE_SPANS) -> tupl
         located[key] = item
         return True
 
-    # 记录明确金额/利率区间（如 2000万、1.5亿、15bp、1.52%），防止滑动窗口把金额数字切入模糊实体名称
-    monetary_ranges = [(m.start(), m.end()) for m in MONETARY_TOKEN_RE.finditer(text)]
-
     # 第 1 优先级：提取复合代码（如 110066.IB、242580011.IB、110059.SH）与纯代码 Token
     composite_ranges: list[tuple[int, int]] = []
     for m in COMPOSITE_CODE_RE.finditer(text):
@@ -479,6 +871,61 @@ def segment_query_spans(text: str, max_spans: int = MAX_CANDIDATE_SPANS) -> tupl
         if tok.isdigit() and QUANTITY_UNIT_AFTER_RE.match(text[e : e + 6]):
             continue
         push(s, e, code_token=True, source_tag='code_token')
+
+    # 第 1.5 优先级：识别人工空格分词的复合金融实体短语（如 "中粮 福临 广盈 7号"、"25 农行 二级 01A"、"华夏 悦慧 90天 M"）
+    space_verb_stop = {'借', '出', '发', '押', '收', '买', '卖', '询', '报', '给'}
+
+    def _is_entity_space_component(ts: int, te: int) -> bool:
+        tok = text[ts:te].strip()
+        if not tok or len(tok) > 20 or tok in space_verb_stop:
+            return False
+        if re.match(r'^(?:借|出|押|收)\d', tok):
+            return False
+        if any(cs <= ts and te <= ce for cs, ce in composite_ranges):
+            return False
+        if any(ms < te and ts < me for ms, me in monetary_ranges):
+            return False
+        if PURE_TENOR_TOKEN_RE.match(tok):
+            return False
+        if CONNECTOR_SPLIT_RE.search(tok):
+            return False
+        return bool(re.search(r'[A-Za-z0-9\u4e00-\u9fff]', tok))
+
+    hard_clauses: list[tuple[int, int]] = []
+    h_last = 0
+    for h_mark in HARD_PUNCT_BOUNDARY_RE.finditer(text):
+        if h_mark.start() > h_last:
+            hard_clauses.append((h_last, h_mark.start()))
+        h_last = h_mark.end()
+    if h_last < len(text):
+        hard_clauses.append((h_last, len(text)))
+
+    for hc_s, hc_e in hard_clauses:
+        hc_str = text[hc_s:hc_e]
+        if not HORIZONTAL_SPACE_RE.search(hc_str):
+            continue
+        space_toks: list[tuple[int, int]] = []
+        t_last = 0
+        for sp_m in HORIZONTAL_SPACE_RE.finditer(hc_str):
+            if sp_m.start() > t_last:
+                space_toks.append((hc_s + t_last, hc_s + sp_m.start()))
+            t_last = sp_m.end()
+        if t_last < len(hc_str):
+            space_toks.append((hc_s + t_last, hc_e))
+        if len(space_toks) < 2:
+            continue
+        # 提取连续实体组件构成的 2~6 词组合（优先全长组合，使整段人工空格分词一次完整高亮）
+        n_toks = len(space_toks)
+        valid_flags = [_is_entity_space_component(ts, te) for ts, te in space_toks]
+        for span_tok_cnt in range(min(6, n_toks), 1, -1):
+            for idx_s in range(0, n_toks - span_tok_cnt + 1):
+                idx_e = idx_s + span_tok_cnt
+                if not all(valid_flags[idx_s:idx_e]):
+                    continue
+                comb_s, comb_e = space_toks[idx_s][0], space_toks[idx_e - 1][1]
+                if comb_e - comb_s <= 48 and re.search(r'[\u4e00-\u9fff]', text[comb_s:comb_e]):
+                    if not push(comb_s, comb_e, source_tag='space_phrase'):
+                        return spans, True
 
     # 第 2 优先级：提取含括号的完整实体短语（如 25农行二级资本债01A（BC）、华泰证券(上海)资产管理有限公司），并按标点与连接词切分自然短语
     def _push_paren_segment(seg_s: int, seg_e: int) -> bool:
@@ -643,17 +1090,58 @@ def _typo_distance(left: str, right: str) -> int | None:
 
 
 def _compatible_entity_tokens(span_text: str, label_text: str, entity_type: str) -> bool:
-    q_nums, q_cls = _critical_tokens(span_text)
-    l_nums, l_cls = _critical_tokens(label_text)
-    if q_nums and l_nums and q_nums != l_nums:
+    """结构化金融要素一致性门控：隔离渠道标签【T1】与次要持有天数（如658号448天），严格校验主编号/期次、年份、持有期限与份额类别。"""
+    qf = extract_financial_features(span_text, entity_type)
+    lf = extract_financial_features(label_text, entity_type)
+
+    if qf['serials']:
+        if not lf['serials'] or qf['serials'] != lf['serials']:
+            return False
+    if entity_type == 'bond' and qf['year_2d'] and lf['year_2d'] and qf['year_2d'] != lf['year_2d']:
         return False
-    if entity_type in ('plan', 'product', 'account') and q_cls and l_cls and q_cls != l_cls:
+    if qf['tenors']:
+        if lf['tenors'] and qf['tenors'] != lf['tenors']:
+            return False
+        if not lf['tenors'] and not lf['serials']:
+            return False
+    if entity_type in ('plan', 'product', 'account', 'bond') and qf['classes'] and lf['classes'] and qf['classes'] != lf['classes']:
         return False
     return True
 
 
+SERIAL_UNIT_CJK = frozenset('号期款类年度天日月第')
+
+
+def _single_stray_char_subsequence_score(q_core: str, qf: dict, targets: tuple[str, ...], entity_type: str) -> float | None:
+    """错字叠加缺字（如“中粮福云7号”→“中粮福临广盈7号”）：去掉恰好一个主数据里不存在的字后，
+    剩余串须是目标核的保序子序列，且机构字头（前 2 字）一致、编号一致、至少保留 3 个特征汉字。
+    得分低于所有零错字档与整串错字档；是否被近邻品牌更好地解释由检索层裁决。"""
+    if entity_type not in ('plan', 'product') or not qf.get('serials') or len(q_core) < 5:
+        return None
+    for pos in range(2, len(q_core)):
+        ch = q_core[pos]
+        if not ('\u4e00' <= ch <= '\u9fff') or ch in SERIAL_UNIT_CJK:
+            continue
+        reduced = q_core[:pos] + q_core[pos + 1:]
+        if sum(1 for c in reduced if '\u4e00' <= c <= '\u9fff' and c not in SERIAL_UNIT_CJK) < 3:
+            continue
+        for tgt in targets:
+            if not tgt or ch in tgt or len(tgt) < len(reduced) or reduced[:2] != tgt[:2]:
+                continue
+            if _is_ordered_subsequence(reduced, tgt):
+                return 0.78
+    return None
+
+
 def align_span_to_field(span_text: str, field_value: str, field_kind: str, entity_type: str) -> float | None:
-    """计算分词片段与实体单个字段（全称/简称/代码）的匹配得分（1.0=精确一致，<1.0=代码连续包含或名称模糊/子串匹配）。"""
+    """计算分词片段与实体单个字段（全称/简称/代码）的 6 层结构化匹配得分：
+    - Tier 1 (1.00): 归一化全称/简称/代码精确一致
+    - Tier 2 (0.94~0.97): 剥离渠道标签与通用金融产品类型后的核心标识精确一致（含省略“号”如“福临广盈7”）
+    - Tier 3 (0.85~0.92): 零错字连续子串/前缀匹配（严格高于任何错字模糊分，杜绝错字反超）
+    - Tier 4 (0.84~0.92): 零错字结构化保序子序列匹配（覆盖“中粮福临7号”“中粮 福临 广盈 7号”“25 农行 二级 01A”）
+    - Tier 5 (0.81~0.87): 锚定主编号的组件字袋高覆盖匹配（覆盖“中粮广临7号”等局部语序颠倒）
+    - Tier 6 (<=0.83): OCR / 同音近形编辑距离容错匹配（严禁无编号残片跨期次错字误配）
+    """
     if not field_value:
         return None
     if field_kind == 'code':
@@ -679,16 +1167,130 @@ def align_span_to_field(span_text: str, field_value: str, field_kind: str, entit
         return None
     if not _compatible_entity_tokens(span_text, field_value, entity_type):
         return None
-    if min(len(left), len(right)) >= 2 and (left in right or right in left):
-        if len(left) == 2 and len(right) > 10:
-            return None
-        return round(min(0.92, 0.68 + 0.24 * min(len(left), len(right)) / max(len(left), len(right))), 6)
-    dist = _typo_distance(left, right)
-    if dist is None:
+
+    qf = extract_financial_features(span_text, entity_type)
+    lf = extract_financial_features(field_value, entity_type)
+    qc = extract_canonical_cores(span_text, entity_type)
+    lc = extract_canonical_cores(field_value, entity_type)
+    q_core = qc['core']
+    q_slim = qc['slim_core']
+    d_clean = lc['clean']
+    d_core = lc['core']
+    d_slim = lc['slim_core']
+    d_abbr = lc['abbr_core']
+    d_brand = lc['brand_core']
+    if not q_core or not d_core:
         return None
+
+    has_explicit_unit = bool(re.search(r'[号期]', span_text))
+    q_variants = [q_core]
+    if q_slim and q_slim not in q_variants:
+        q_variants.append(q_slim)
+    if entity_type in ('plan', 'product') and re.search(r'[\u4e00-\u9fff]\d{1,4}$', q_core):
+        q_variants.append(q_core + '号')
+        if q_slim and re.search(r'[\u4e00-\u9fff]\d{1,4}$', q_slim) and (q_slim + '号') not in q_variants:
+            q_variants.append(q_slim + '号')
+
+    # Tier 2: 核心标识精确命中（带机构全称/简称的完整核 0.96~0.97 严格高于仅品牌核 0.93~0.94，保证完整输入绝不退化为截断品牌后缀）
+    full_core_targets = {t for t in (d_clean, d_core, d_slim) if len(t) >= 3}
+    for qv in q_variants:
+        if qv in full_core_targets:
+            return 0.97 if has_explicit_unit else 0.95
+    if d_abbr and len(d_abbr) >= 4:
+        for qv in q_variants:
+            if qv == d_abbr:
+                return 0.96 if has_explicit_unit else 0.95
+    if d_brand and len(d_brand) >= 3:
+        for qv in q_variants:
+            if qv == d_brand:
+                return 0.94 if has_explicit_unit else 0.93
+
+    numberless_vs_numbered_series = bool(
+        not qf['serials'] and not qf['tenors'] and lf['serials'] and entity_type in ('plan', 'product')
+    )
+
+    # Tier 3: 零错字连续子串/前缀匹配
+    matched_tgt_len = 0
+    for qv in q_variants:
+        if len(qv) >= 3:
+            for tgt in (d_slim, d_core, d_clean):
+                if tgt and (qv in tgt or tgt in qv):
+                    matched_tgt_len = len(tgt)
+                    break
+            if matched_tgt_len:
+                break
+    if not matched_tgt_len and min(len(left), len(right)) >= 2 and (left in right or right in left):
+        matched_tgt_len = len(right)
+    if matched_tgt_len:
+        if len(q_core) == 2 and len(right) > 10:
+            return None
+        if numberless_vs_numbered_series:
+            return round(min(0.72, 0.52 + 0.20 * min(len(q_core), matched_tgt_len) / max(matched_tgt_len, 1)), 6)
+        ref_len = max(matched_tgt_len, len(q_core), 1)
+        ratio = min(len(q_core), matched_tgt_len) / ref_len
+        return round(min(0.92, 0.85 + 0.07 * ratio), 6)
+
+    # Tier 4: 结构化保序子序列匹配（如 "中粮福临7号"、"中粮 福临 广盈 7号"、"25 农行 二级 01A"、"长城玄武红利3号"）
+    if not numberless_vs_numbered_series and len(q_core) >= 4 and (qf['serials'] or qf['tenors'] or len(q_core) >= 5):
+        subseq_targets = [t for t in dict.fromkeys([d_slim, d_core, d_clean]) if len(t) >= len(q_core)]
+        for qv in q_variants:
+            for tgt in subseq_targets:
+                if len(qv) <= len(tgt) and _is_ordered_subsequence(qv, tgt):
+                    # 校验首部锚点（前2字吻合机构/年份字头，或命中品牌核首部）防止跨机构随机单字巧合串联
+                    head_ok = (qv[:2] == tgt[:2]) or (bool(d_brand) and len(qv) <= len(d_brand) and qv[:2] == d_brand[:2] and _is_ordered_subsequence(qv, d_brand))
+                    if not head_ok and qf['year_2d'] and lf['year_2d'] and qf['year_2d'] == lf['year_2d']:
+                        q_cjk_h = re.findall(r'[\u4e00-\u9fff]', qv)
+                        head_ok = len(q_cjk_h) >= 2 and ''.join(q_cjk_h[:2]) in tgt
+                    if head_ok:
+                        ratio = min(1.0, len(qv) / max(len(d_slim or d_core), 1))
+                        return round(min(0.92, 0.84 + 0.08 * ratio), 6)
+
+    # Tier 5: 锚定主编号/期限的组件字符集覆盖匹配（如 "中粮广临7号" -> 机构字头"中粮" + 品牌字{'广','临'}⊆"福临广盈" + 编号7）
+    has_strong_anchor = bool(
+        (qf['serials'] and qf['serials'] == lf['serials'])
+        or (qf['tenors'] and qf['tenors'] == lf['tenors'] and qf['classes'] and qf['classes'] == lf['classes'])
+    )
+    if has_strong_anchor:
+        unit_chars = {'号', '期', '款', '类', '年', '度', '天', '日', '月', '第'}
+        q_cjk = [ch for ch in re.findall(r'[\u4e00-\u9fff]', q_slim or q_core) if ch not in unit_chars]
+        d_cjk = [ch for ch in re.findall(r'[\u4e00-\u9fff]', d_slim or d_core) if ch not in unit_chars]
+        b_cjk = [ch for ch in re.findall(r'[\u4e00-\u9fff]', d_brand) if ch not in unit_chars]
+        if len(q_cjk) >= 3 and d_cjk:
+            d_cjk_set = set(d_cjk)
+            hit_cnt = sum(1 for ch in q_cjk if ch in d_cjk_set)
+            cov = hit_cnt / len(q_cjk)
+            req_cov = 1.0 if len(q_cjk) <= 5 else 0.85
+            if cov >= req_cov:
+                inst_anchored = len(d_cjk) >= 2 and q_cjk[:2] == d_cjk[:2] and any(ch in set(d_cjk[2:]) for ch in q_cjk[2:])
+                brand_anchored = bool(b_cjk) and all(ch in set(b_cjk) for ch in q_cjk)
+                if inst_anchored or brand_anchored:
+                    ratio = min(1.0, len(q_cjk) / max(len(d_cjk), 1))
+                    if cov < 1.0:
+                        # 字袋未全覆盖 = 查询里有主数据不存在的字（如“盈”配“广悦”），本质是错字容错：
+                        # 必须落在错字档（<=0.80），不得高于任何零错字命中；是否被近邻品牌解释由检索层再裁决。
+                        return round(min(0.80, 0.74 + 0.06 * ratio), 6)
+                    return round(min(0.87, 0.81 + 0.06 * ratio), 6)
+
+    # Tier 6: OCR / 编辑距离模糊容错（禁止无编号片段跨期次错字匹配编号产品/资管计划；封顶 0.83 严禁反超零错字命中）
+    if numberless_vs_numbered_series:
+        return None
+    dist = _typo_distance(left, right)
+    if dist is None and len(q_core) >= 4 and len(d_core) >= 4:
+        dist = _typo_distance(q_core, d_core)
+    if dist is None and entity_type in ('plan', 'product') and qf['serials'] and len(q_core) >= 4:
+        # 简称核（机构2字+品牌+编号，如“华夏合盈46号”）上的整串错字：让“华夏合赢46号”整段命中，
+        # 而不是只剩滑窗切片“合赢46号”。只做整串比较、不滑窗、只容 1 个错字（简称核很短，容 2 字会把
+        # “中粮福临7号”配成“中粮智睿7号”这种整段品牌被替换的伪命中），编号已由门控保证一致。
+        for tgt in (d_abbr, d_brand):
+            if tgt and len(tgt) >= 4:
+                d_alt = _edit_within(q_core, tgt, 1)
+                if d_alt is not None and (dist is None or d_alt < dist):
+                    dist = d_alt
+    if dist is None:
+        return _single_stray_char_subsequence_score(q_core, qf, (d_abbr, d_slim, d_core, d_clean), entity_type)
     if dist == 0:
-        return round(min(0.90, 0.65 + 0.25 * len(left) / max(len(left), len(right))), 6)
-    return round(1.0 - dist / len(left), 6)
+        return round(min(0.84, 0.68 + 0.16 * len(left) / max(len(left), len(right))), 6)
+    return round(min(0.83, 1.0 - dist / max(len(left), 1)), 6)
 
 
 def normalize_requested_types(raw_types, enabled: tuple[str, ...] = ENABLED_ENTITY_TYPES) -> list[str]:
@@ -715,17 +1317,74 @@ def normalize_requested_types(raw_types, enabled: tuple[str, ...] = ENABLED_ENTI
     return out
 
 
+CORE_EXACT_MIN_SCORE = 0.93
+
+
+def significant_cjk(text: str) -> str:
+    """取片段/名称中的特征汉字串（去渠道标签、中文编号转数字后，剔除号/期/款/年等单位字），保持原顺序。"""
+    norm = normalize_entity_name(normalize_cn_serials_in_text(strip_financial_noise_tags(text or '')))
+    return ''.join(ch for ch in norm if '\u4e00' <= ch <= '\u9fff' and ch not in SERIAL_UNIT_CJK)
+
+
+def _hit_missing_chars(hit: dict, q_sig: str) -> frozenset[str]:
+    """查询特征字中，该实体全称/简称/别名里都不存在的字（即这条命中靠错字容错才成立的部分）。"""
+    names = [hit.get('full_name') or '', hit.get('short_name') or '', hit.get('matched_value') or '']
+    names.extend(a for a in (hit.get('aliases') or []) if isinstance(a, str))
+    known: set[str] = set()
+    for nm in names:
+        known.update(normalize_entity_name(nm))
+    return frozenset(ch for ch in q_sig if ch not in known)
+
+
+def _same_span_dominance(found: list[dict]) -> list[dict]:
+    """同一词片 [start, end) 上的跨实体裁决（不论类型）：
+    1. 零缺字压制错字：若另一实体能解释查询里更多的字（其缺字集是本实体缺字集的真子集），本实体只是靠错字凑上的近邻品牌，
+       丢弃（“福临广盈7号”在广盈7号存在时不再挂上广悦7号）。
+    2. 精确/核心精确压制局部匹配：同词片已有得分 >= 0.93 的命中（片段就是该实体的全称/简称/代码或去样板后的核），
+       则丢弃同词片上仅靠子串/子序列/字袋/错字成立的其它实体（“中粮信托”不再带回该机构全部计划、
+       “华夏合盈46号”产品核精确时不再并列“合盈增强46号”资管计划）。同为 >= 0.93 的多类型命中全部保留。
+    """
+    by_span: dict[tuple[int, int], list[dict]] = defaultdict(list)
+    for item in found:
+        by_span[(item['start'], item['end'])].append(item)
+    kept: list[dict] = []
+    for group in by_span.values():
+        if len(group) == 1:
+            kept.extend(group)
+            continue
+        top = max(h['score'] for h in group)
+        if top >= CORE_EXACT_MIN_SCORE:
+            group = [h for h in group if h['score'] >= CORE_EXACT_MIN_SCORE]
+        q_sig = significant_cjk(group[0]['text'])
+        if q_sig and len(group) > 1:
+            misses = [_hit_missing_chars(h, q_sig) for h in group]
+            group = [
+                h for h, miss in zip(group, misses)
+                if not miss or not any(other < miss for other in misses)
+            ]
+        kept.extend(group)
+    return kept
+
+
 def collapse_fuzzy_hits(found: list[dict], requested_types: list[str]) -> list[dict]:
-    """合并同一实体重叠词片，并抑制已被同类型精确长词片完全覆盖的内部短模糊噪声词片。"""
+    """合并同一实体重叠词片，并抑制已被高置信复合实体完整覆盖的严格更短内部子碎片（如“中粮信托-福临广盈7号”内的“中粮信托”子片）。"""
     order = {t: idx for idx, t in enumerate(requested_types)}
+    found = _same_span_dominance(found)
 
     def _overlap(a: dict, b: dict) -> bool:
         return a['start'] < b['end'] and b['start'] < a['end']
 
     def _better(new: dict, old: dict) -> bool:
-        return (new['score'], new['end'] - new['start'], -new['start']) > (
+        new_len = new['end'] - new['start']
+        old_len = old['end'] - old['start']
+        # 同一实体：完整包含内部非精确子片的长复合区间（如 [0,11) "中粮 福临 广盈 7号" ⊃ [3,11) "福临 广盈 7号"）始终优先保留全长
+        if new['start'] <= old['start'] and old['end'] <= new['end'] and new_len > old_len and new['score'] >= 0.84 and old['score'] < 1.0:
+            return True
+        if old['start'] <= new['start'] and new['end'] <= old['end'] and old_len > new_len and old['score'] >= 0.84 and new['score'] < 1.0:
+            return False
+        return (new['score'], new_len, -new['start']) > (
             old['score'],
-            old['end'] - old['start'],
+            old_len,
             -old['start'],
         )
 
@@ -744,23 +1403,44 @@ def collapse_fuzzy_hits(found: list[dict], requested_types: list[str]) -> list[d
             for idx in reversed(overlapping_idxs[1:]):
                 del per_entity[idx]
 
-    # 2. 若某区间已被某类型的精确匹配 (score == 1.0) 完整覆盖，则抑制严格落在该区间内部的其它实体低分模糊噪声
-    exact_spans = [item for item in per_entity if item['score'] >= 1.0]
+    # 2. 若某长区间已被高置信复合实体 (score >= 0.80) 完整覆盖，则抑制严格落在该区间内部的更短子碎片
+    #    注意：同一区间 [start, end) 长度相等的多类型命中（如 '中信' 同时命中机构与转债简称）全部完整保留！
+    strong_covers = [item for item in per_entity if item['score'] >= 0.80]
     cleaned: list[dict] = []
     for item in per_entity:
-        if item['score'] < 1.0:
-            strictly_inside_exact = any(
-                ex['start'] <= item['start']
-                and item['end'] <= ex['end']
-                and (ex['end'] - ex['start']) > (item['end'] - item['start'])
-                for ex in exact_spans
-            )
-            if strictly_inside_exact:
-                continue
-        cleaned.append(item)
+        item_len = item['end'] - item['start']
+        is_code_hit = item.get('matched_on') == 'code'
+        suppressed = False
+        if not is_code_hit:
+            for cov in strong_covers:
+                if cov is item:
+                    continue
+                cov_len = cov['end'] - cov['start']
+                if cov['start'] <= item['start'] and item['end'] <= cov['end'] and cov_len > item_len:
+                    if item['score'] < 1.0:
+                        suppressed = True
+                        break
+                    # 复合资管计划/理财产品/债券命中完整长短语时，抑制其内部严格更短的发行机构字头精确子片（如 [0,4) 中粮信托 ⊂ [0,11) 中粮信托-福临广盈7号）
+                    if cov['score'] >= 0.93 or (
+                        cov['entity_type'] in ('plan', 'product', 'bond')
+                        and item['entity_type'] == 'institution'
+                        and cov['score'] >= 0.80
+                    ):
+                        suppressed = True
+                        break
+        if not suppressed:
+            cleaned.append(item)
 
-    # 3. 同一词片同一类型最多保留前 5 名高分候选，按原文位置与类型顺序稳定输出
-    cleaned.sort(key=lambda r: (r['start'], -(r['end'] - r['start']), order.get(r['entity_type'], 99), -r['score'], r['entity_id']))
+    # 3. 按原文阅读顺序 + 同起点最长跨度 + 同跨度最高得分稳定排序
+    cleaned.sort(
+        key=lambda r: (
+            r['start'],
+            -(r['end'] - r['start']),
+            -r['score'],
+            order.get(r['entity_type'], 99),
+            r['entity_id'],
+        )
+    )
     return cleaned
 
 
@@ -918,6 +1598,32 @@ def validate_es_sync_dir(raw_dir: str | Path, *, base_root: Path | None = None) 
     return resolved
 
 
+NUMBERED_MENTION_REMAINDER_RE = re.compile(
+    r'^[\u4e00-\u9fff]{2,16}(?:第)?(?:\d{1,4}|[零〇一二两三四五六七八九十百]{1,4})[号期](?:[A-Za-z](?:款|类|份额)?)?$'
+)
+
+
+def _drop_issuer_prefix_of_numbered_mention(found: list[dict], text: str) -> list[dict]:
+    """丢弃“从带编号产品名上切下来的、不含编号的字头片段”上的命中（机构字头、无编号系列前缀等）。
+    如“中粮福临广盈8号”“中粮信托福临广盈8号”：整段是一只带编号的计划/产品，“中粮”“中粮信托”“粮信托”只是它的
+    发行人限定词或残片。该编号不存在时，不能退化成把句子解析为中粮信托有限责任公司，或带回该机构全部无编号前缀计划
+    （编号存在时这些片段本就被覆盖它的计划命中抑制）。只处理无空格/标点、无连接词的连续串，且片段之后到串尾
+    恰好是「品牌(>=2 字) + 编号」。"""
+    out: list[dict] = []
+    n = len(text)
+    for h in found:
+        s, e = h['start'], h['end']
+        if h.get('matched_on') != 'code' and e < n and not PUNCT_BOUNDARY_RE.match(text[e]):
+            run_end = e
+            while run_end < n and not PUNCT_BOUNDARY_RE.match(text[run_end]):
+                run_end += 1
+            rest = re.sub(r'[-—–·]+', '', unicodedata.normalize('NFKC', text[e:run_end]))
+            if NUMBERED_MENTION_REMAINDER_RE.match(rest) and not CONNECTOR_SPLIT_RE.search(rest):
+                continue
+        out.append(h)
+    return out
+
+
 class EsFuzzyService:
     """支持真实远端 Elasticsearch 7.17 集群与本地纯离线索引镜像双模式的四类主数据同步与分词模糊搜索服务。"""
 
@@ -935,15 +1641,28 @@ class EsFuzzyService:
         storage_path: Path | None = None,
         ca_file: str | None = None,
         index_schema_path: Path | None = None,
+        preserve_existing: bool | None = None,
     ) -> None:
         self._lock = threading.RLock()
         clean_es_url = validate_outbound_http_url(es_base_url, allow_empty=True).rstrip('/')
         self.es_base_url = clean_es_url
         self.es_index = (es_index or 'huaxia_entity_master').strip()
-        self.es_api_key = (es_api_key or '').strip()
+        raw_es_key = (es_api_key or '').strip()
+        if not raw_es_key:
+            es_user = (os.environ.get('ES_USERNAME') or os.environ.get('ES_USER') or '').strip()
+            es_pwd = os.environ.get('ES_PASSWORD') or ''
+            if es_user:
+                b64_cred = base64.b64encode(f'{es_user}:{es_pwd}'.encode('utf-8')).decode('ascii')
+                raw_es_key = f'Basic {b64_cred}'
+        self.es_api_key = raw_es_key
         self.es_timeout = max(2, int(es_timeout or 10))
         self.sync_dir = validate_es_sync_dir(sync_dir) if sync_dir is not None else None
         self.require_ok_file = bool(require_ok_file)
+        if preserve_existing is None:
+            raw_pe = (os.environ.get('ES_PRESERVE_EXISTING') or '').strip().lower()
+            self.preserve_existing = raw_pe in ('1', 'true', 'yes', 'on')
+        else:
+            self.preserve_existing = bool(preserve_existing)
         self._schedule_cfg = parse_sync_schedule(sync_schedule)
         self._auto_start_scheduler = bool(auto_start_scheduler)
         self.storage_path = storage_path
@@ -951,9 +1670,11 @@ class EsFuzzyService:
         self.index_schema_path = index_schema_path
         self._local_tls = threading.local()
 
-        # 本地内存索引：entity_type -> {entity_id: doc} + O(1)/倒排加速结构（20万+行毫秒级检索）
+        # 本地内存索引：entity_type -> {entity_id: doc} + O(1)/倒排加速结构；远端超大文件流式同步时仅保留远端计数与抽样预览（内存 < 100MB）
         self._docs: dict[str, dict[str, dict]] = {t: {} for t in ENABLED_ENTITY_TYPES}
         self._inv: dict[str, dict] = {t: self._empty_inverted_index() for t in ENABLED_ENTITY_TYPES}
+        self._remote_counts: dict[str, int] = {t: 0 for t in ENABLED_ENTITY_TYPES}
+        self._remote_previews: dict[str, list[dict]] = {t: [] for t in ENABLED_ENTITY_TYPES}
         self._sync_history: dict[str, dict] = {}
         self._last_remote_sync_status: dict = {}
         self._last_dir_fingerprint: dict[str, tuple] = {}
@@ -968,13 +1689,18 @@ class EsFuzzyService:
 
         if self.storage_path and self.storage_path.is_file():
             self._load_local_snapshot()
-        if sum(len(v) for v in self._docs.values()) == 0 and self.sync_dir and self.sync_dir.is_dir():
+        total_known = sum(len(v) for v in self._docs.values()) + sum(self._remote_counts.values())
+        if total_known == 0 and self.sync_dir and self.sync_dir.is_dir():
             try:
-                self.sync_from_directory(
-                    self.sync_dir,
-                    push_remote=bool(self.es_base_url),
-                    require_ok_file=self.require_ok_file,
-                )
+                discovered_init = discover_sync_txt_files(self.sync_dir, require_ok_file=self.require_ok_file)
+                init_bytes = sum(p.stat().st_size for p in discovered_init.values()) if discovered_init else 0
+                # 超大生产主数据目录（>8MB，如行内 241MB/380万行）不在构造函数与 check-config 中同步阻塞，避免拖慢 /healthz 启动探针
+                if 0 < init_bytes <= LARGE_SYNC_STREAM_THRESHOLD_BYTES:
+                    self.sync_from_directory(
+                        self.sync_dir,
+                        push_remote=bool(self.es_base_url),
+                        require_ok_file=self.require_ok_file,
+                    )
             except Exception:
                 pass
         if self._auto_start_scheduler and self._schedule_cfg.get('enabled'):
@@ -990,6 +1716,21 @@ class EsFuzzyService:
             'char_gram': defaultdict(list),
         }
 
+    @staticmethod
+    def _iter_doc_name_alias_pairs(doc: dict, etype: str) -> list[tuple[str, str]]:
+        full_name, short_name, _ = extract_entity_triplet(doc, etype)
+        pairs: list[tuple[str, str]] = []
+        if full_name:
+            pairs.append(('name', full_name))
+        seen_aliases: set[str] = set()
+        for raw_al in [short_name, *(doc.get('aliases') or [])]:
+            if isinstance(raw_al, str):
+                al = raw_al.strip()
+                if al and al not in seen_aliases:
+                    seen_aliases.add(al)
+                    pairs.append(('alias', al))
+        return pairs
+
     def _rebuild_inverted_index(self, etype: str) -> None:
         inv = self._empty_inverted_index()
         doc_list = list(self._docs[etype].values())
@@ -1000,21 +1741,22 @@ class EsFuzzyService:
         char_gram = inv['char_gram']
 
         for idx, doc in enumerate(doc_list):
-            full_name, short_name, code = extract_entity_triplet(doc, etype)
+            _, _, code = extract_entity_triplet(doc, etype)
             grams_seen: set[str] = set()
-            for kind, val in (('name', full_name), ('alias', short_name)):
-                if not val:
-                    continue
+            for kind, val in self._iter_doc_name_alias_pairs(doc, etype):
                 n_val = normalize_entity_name(val)
                 if not n_val:
                     continue
                 exact_name[n_val].append((idx, kind, val))
-                vlen = len(n_val)
-                if vlen >= 2:
-                    for off in range(vlen - 1):
-                        grams_seen.add(n_val[off : off + 2])
-                for ch in set(n_val):
-                    grams_seen.add(ch)
+                # 同时对原始归一串与中文期次转阿拉伯数字串建 1/2-gram 倒排（如“三号”同步索引“3号”）
+                n_ser = normalize_entity_name(normalize_cn_serials_in_text(val))
+                for gram_src in dict.fromkeys([n_val, n_ser]):
+                    vlen = len(gram_src)
+                    if vlen >= 2:
+                        for off in range(vlen - 1):
+                            grams_seen.add(gram_src[off : off + 2])
+                    for ch in set(gram_src):
+                        grams_seen.add(ch)
             for g in grams_seen:
                 char_gram[g].append(idx)
 
@@ -1029,15 +1771,23 @@ class EsFuzzyService:
         self._inv[etype] = inv
 
     def _opener(self):
+        use_https = self.es_base_url.lower().startswith('https://')
+        cached_scheme = getattr(self._local_tls, 'scheme', None)
         op = getattr(self._local_tls, 'opener', None)
-        if op is None:
-            ctx = ssl.create_default_context(cafile=self.ca_file)
-            op = urllib.request.build_opener(
+        if op is None or cached_scheme != use_https:
+            handlers: list[urllib.request.BaseHandler] = [
                 urllib.request.ProxyHandler({}),
                 NoRedirectHandler(),
-                urllib.request.HTTPSHandler(context=ctx),
-            )
+            ]
+            if use_https:
+                ctx = ssl.create_default_context(cafile=self.ca_file)
+                handlers.append(urllib.request.HTTPSHandler(context=ctx))
+            else:
+                # 纯 HTTP 内网 ES 地址不初始化 OpenSSL 默认 CA 上下文，杜绝离线精简容器无系统 CA 证书时子线程异常
+                handlers.append(urllib.request.HTTPHandler())
+            op = urllib.request.build_opener(*handlers)
             self._local_tls.opener = op
+            self._local_tls.scheme = use_https
         return op
 
     def _es_headers(self, content_type: str | None = None) -> dict[str, str]:
@@ -1071,6 +1821,11 @@ class EsFuzzyService:
             raw = resp.read()
             return json.loads(raw.decode('utf-8')) if raw else {}
 
+    def _load_target_index_schema(self) -> dict:
+        if self.index_schema_path and self.index_schema_path.is_file():
+            return json.loads(self.index_schema_path.read_text(encoding='utf-8'))
+        return self._default_index_mapping()
+
     def ensure_remote_index(self) -> str:
         req = urllib.request.Request(
             f'{self.es_base_url}/{self.es_index}',
@@ -1084,9 +1839,39 @@ class EsFuzzyService:
         except urllib.error.HTTPError as he:
             if he.code != 404:
                 raise
-        schema = json.loads(self.index_schema_path.read_text(encoding='utf-8')) if (self.index_schema_path and self.index_schema_path.is_file()) else self._default_index_mapping()
+        schema = self._load_target_index_schema()
         self._es_request(f'/{self.es_index}', body=schema, method='PUT')
         return 'created'
+
+    def ensure_remote_mapping_additive(self) -> dict:
+        """无损初始化或增量演进远端 ES 索引：
+        - 索引不存在：PUT 创建完整 settings + mappings；
+        - 索引已存在：绝不删除或重建索引，仅通过 PUT /<index>/_mapping 增量补齐新增字段定义，100% 保留已有 ES 数据。
+        """
+        idx_state = self.ensure_remote_index()
+        if idx_state == 'created':
+            return {'index_status': 'created', 'mapping_status': 'created_with_index', 'es_index': self.es_index}
+        schema = self._load_target_index_schema()
+        mappings = schema.get('mappings') if isinstance(schema, dict) else None
+        props = mappings.get('properties') if isinstance(mappings, dict) else None
+        if not isinstance(props, dict) or not props:
+            return {'index_status': 'exists', 'mapping_status': 'noop', 'es_index': self.es_index}
+        try:
+            self._es_request(f'/{self.es_index}/_mapping', body={'properties': props}, method='PUT')
+            return {'index_status': 'exists', 'mapping_status': 'updated_additive', 'es_index': self.es_index}
+        except urllib.error.HTTPError as he:
+            if he.code == 400:
+                return {
+                    'index_status': 'exists',
+                    'mapping_status': 'kept_existing_compatible',
+                    'es_index': self.es_index,
+                    'http_status': 400,
+                }
+            raise
+
+    def remote_document_count(self) -> int:
+        resp = self._es_request(f'/{self.es_index}/_count', method='GET')
+        return int(resp.get('count') or 0)
 
     @staticmethod
     def _default_index_mapping() -> dict:
@@ -1096,9 +1881,18 @@ class EsFuzzyService:
                     'number_of_shards': 1,
                     'number_of_replicas': 0,
                     'analysis': {
+                        'tokenizer': {
+                            'hx_gram_tok': {
+                                'type': 'ngram',
+                                'min_gram': 1,
+                                'max_gram': 2,
+                                'token_chars': ['letter', 'digit'],
+                            }
+                        },
                         'analyzer': {
                             'hx_name': {'type': 'custom', 'tokenizer': 'keyword', 'filter': ['lowercase']},
-                        }
+                            'hx_gram': {'type': 'custom', 'tokenizer': 'hx_gram_tok', 'filter': ['lowercase']},
+                        },
                     },
                 }
             },
@@ -1107,10 +1901,24 @@ class EsFuzzyService:
                 'properties': {
                     'entity_id': {'type': 'keyword'},
                     'entity_type': {'type': 'keyword'},
-                    'name': {'type': 'text', 'analyzer': 'hx_name', 'fields': {'keyword': {'type': 'keyword', 'ignore_above': 512}}},
+                    'name': {
+                        'type': 'text',
+                        'analyzer': 'hx_name',
+                        'fields': {
+                            'keyword': {'type': 'keyword', 'ignore_above': 512},
+                            'gram': {'type': 'text', 'analyzer': 'hx_gram'},
+                        },
+                    },
                     'short_name': {'type': 'keyword', 'ignore_above': 512},
                     'code': {'type': 'keyword', 'ignore_above': 256},
-                    'aliases': {'type': 'text', 'analyzer': 'hx_name', 'fields': {'keyword': {'type': 'keyword', 'ignore_above': 512}}},
+                    'aliases': {
+                        'type': 'text',
+                        'analyzer': 'hx_name',
+                        'fields': {
+                            'keyword': {'type': 'keyword', 'ignore_above': 512},
+                            'gram': {'type': 'text', 'analyzer': 'hx_gram'},
+                        },
+                    },
                     'codes': {'type': 'keyword'},
                     'version': {'type': 'integer'},
                     'reviewed': {'type': 'boolean'},
@@ -1144,15 +1952,25 @@ class EsFuzzyService:
 
     def _push_docs_to_remote_es(self, docs: list[dict], delete_ids: list[str] | None = None) -> dict:
         idx_state = self.ensure_remote_index()
+        allow_delete = (os.environ.get('ES_ALLOW_DELETE') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+        eff_deletes = [] if (self.preserve_existing and not allow_delete) else list(delete_ids or [])
+        skipped_deletes = len(delete_ids or []) - len(eff_deletes)
         action_units: list[str] = []
-        for did in delete_ids or []:
+        for did in eff_deletes:
             action_units.append(json.dumps({'delete': {'_index': self.es_index, '_id': did}}, ensure_ascii=False))
         for doc in docs:
             meta_json = json.dumps({'index': {'_index': self.es_index, '_id': doc['entity_id']}}, ensure_ascii=False)
             doc_json = json.dumps(doc, ensure_ascii=False)
             action_units.append(f'{meta_json}\n{doc_json}')
         if not action_units:
-            return {'index_status': idx_state, 'bulk_actions': 0}
+            return {
+                'index_status': idx_state,
+                'bulk_actions': 0,
+                'bulk_indexed': 0,
+                'bulk_deleted': 0,
+                'preserve_existing': self.preserve_existing,
+                'skipped_deletes': skipped_deletes,
+            }
         # 按每批 1000 个完整动作单元拼装 NDJSON 提交 _bulk 并 refresh（严禁按行数切片劈裂 index 元数据与文档行）
         batch_units = 1000
         for i in range(0, len(action_units), batch_units):
@@ -1164,7 +1982,9 @@ class EsFuzzyService:
             'index_status': idx_state,
             'bulk_actions': len(action_units),
             'bulk_indexed': len(docs),
-            'bulk_deleted': len(delete_ids or []),
+            'bulk_deleted': len(eff_deletes),
+            'preserve_existing': self.preserve_existing,
+            'skipped_deletes': skipped_deletes,
         }
 
     def _save_local_snapshot(self) -> None:
@@ -1174,6 +1994,9 @@ class EsFuzzyService:
         payload = {
             'updated_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
             'sync_history': self._sync_history,
+            'remote_counts': self._remote_counts,
+            'remote_previews': self._remote_previews,
+            'last_remote_sync_status': self._last_remote_sync_status,
             'documents': {t: list(dmap.values()) for t, dmap in self._docs.items()},
         }
         tmp = self.storage_path.with_name(self.storage_path.name + '.tmp')
@@ -1184,8 +2007,13 @@ class EsFuzzyService:
         try:
             data = json.loads(self.storage_path.read_text(encoding='utf-8'))
             self._sync_history = data.get('sync_history') or {}
+            rc_in = data.get('remote_counts') or {}
+            rp_in = data.get('remote_previews') or {}
+            self._last_remote_sync_status = data.get('last_remote_sync_status') or {}
             docs_in = data.get('documents') or {}
             for t in ENABLED_ENTITY_TYPES:
+                self._remote_counts[t] = int(rc_in.get(t) or 0)
+                self._remote_previews[t] = list(rp_in.get(t) or [])
                 self._docs[t] = {d['entity_id']: d for d in (docs_in.get(t) or []) if isinstance(d, dict) and d.get('entity_id')}
                 self._rebuild_inverted_index(t)
         except Exception:
@@ -1312,8 +2140,9 @@ class EsFuzzyService:
             self._last_daily_slot = due_slots[-1]
 
         last_hh, last_mm = due_slots[-1][3], due_slots[-1][4]
+        # 每日定点槽位采用全量强制同步（force=True），确保即使上游原地覆盖同名同步文件也能完整刷入最新主数据
         self.run_scheduled_sync_once(
-            force=False,
+            force=True,
             now_dt=now,
             reason=f'daily@{last_hh:02d}:{last_mm:02d}',
         )
@@ -1476,6 +2305,8 @@ class EsFuzzyService:
 
             for etype in touched_types:
                 self._docs[etype] = staged_docs_by_type[etype]
+                self._remote_counts[etype] = len(staged_docs_by_type[etype])
+                self._remote_previews[etype] = list(staged_docs_by_type[etype].values())[:16]
                 self._rebuild_inverted_index(etype)
             self._sync_history.update(staged_history)
             self._last_remote_sync_status = remote_result
@@ -1495,6 +2326,166 @@ class EsFuzzyService:
             'counts_by_type': self.counts_by_type(),
         }
 
+    def _stream_sync_directory_to_remote_es(
+        self,
+        discovered: dict[str, Path],
+        *,
+        require_ok_file: bool = False,
+        chunk_bytes: int = DEFAULT_STREAM_CHUNK_BYTES,
+    ) -> dict:
+        """针对行内超大生产主数据文件（如 241MB / 380万+行）的低内存流式分块同步：
+        按 chunk_bytes 二进制流式切行、每 5000 条原子动作单元直接提交远端 ES `_bulk`，常驻内存稳定 < 100MB，杜绝 12GB OOM。
+        """
+        t0 = time.perf_counter()
+        eff_chunk = max(256, int(chunk_bytes or DEFAULT_STREAM_CHUNK_BYTES))
+        ok_seen = 0
+        for kind, path in discovered.items():
+            has_ok = path.with_suffix('.ok').is_file()
+            if has_ok:
+                ok_seen += 1
+            elif require_ok_file:
+                raise ValueError(f'SYNC_OK_FILE_MISSING:{path.name}')
+
+        idx_state = self.ensure_remote_index()
+        parsed_summaries: list[dict] = []
+        staged_history: dict[str, dict] = {}
+        staged_counts: dict[str, int] = {}
+        staged_previews: dict[str, list[dict]] = {}
+        total_bulk_actions = 0
+
+        def _flush_units(units: list[str]) -> None:
+            nonlocal total_bulk_actions
+            if not units:
+                return
+            payload = ('\n'.join(units) + '\n').encode('utf-8')
+            resp = self._es_request('/_bulk', body=payload, method='POST', content_type='application/x-ndjson')
+            if resp.get('errors'):
+                raise RuntimeError('ELASTICSEARCH_BULK_PARTIAL_ERROR')
+            total_bulk_actions += len(units)
+            units.clear()
+
+        for kind, path in discovered.items():
+            _, resolved_date = infer_file_kind_and_date(path.name, explicit_kind=kind)
+            etype = FILE_KIND_TO_ENTITY_TYPE[kind]
+            has_ok = path.with_suffix('.ok').is_file()
+            seen_id_digests: set[bytes] = set()
+            file_total_lines = 0
+            file_indexed = 0
+            file_rejected = 0
+            file_rejected_rows: list[dict] = []
+            skipped_hdr = False
+            first_non_empty_checked = False
+            preview_docs: list[dict] = []
+            pending_units: list[str] = []
+
+            with path.open('rb') as fp:
+                rem = b''
+                while True:
+                    buf = fp.read(eff_chunk)
+                    if not buf:
+                        raw_block = rem
+                        rem = b''
+                    else:
+                        merged = rem + buf
+                        nl_pos = merged.rfind(b'\n')
+                        if nl_pos < 0:
+                            rem = merged
+                            continue
+                        raw_block = merged[: nl_pos + 1]
+                        rem = merged[nl_pos + 1 :]
+
+                    if raw_block:
+                        # 仅首块允许剥离表头；后续块若首行碰巧同名也不误跳过，因此前置一行注释哑元行隔离行号1判断
+                        parse_in = raw_block if not first_non_empty_checked else (b'#_chunk\n' + raw_block)
+                        part = parse_es_sync_txt_content(
+                            parse_in,
+                            filename=path.name,
+                            file_kind=kind,
+                            sync_date=resolved_date,
+                        )
+                        if not first_non_empty_checked and (part['total_lines'] > 0 or part['skipped_header']):
+                            first_non_empty_checked = True
+                            skipped_hdr = bool(part['skipped_header'])
+                        file_total_lines += part['total_lines']
+                        file_rejected += part['rejected_count']
+                        if len(file_rejected_rows) < 50 and part['rejected_rows']:
+                            file_rejected_rows.extend(part['rejected_rows'][: 50 - len(file_rejected_rows)])
+
+                        for doc in part['documents']:
+                            eid = doc['entity_id']
+                            digest = hashlib.blake2b(eid.encode('utf-8'), digest_size=8).digest()
+                            if digest not in seen_id_digests:
+                                seen_id_digests.add(digest)
+                                file_indexed += 1
+                            if len(preview_docs) < 16:
+                                preview_docs.append(doc)
+                            meta_json = json.dumps({'index': {'_index': self.es_index, '_id': eid}}, ensure_ascii=False)
+                            doc_json = json.dumps(doc, ensure_ascii=False)
+                            pending_units.append(f'{meta_json}\n{doc_json}')
+                            if len(pending_units) >= STREAM_BULK_BATCH_UNITS:
+                                _flush_units(pending_units)
+
+                    if not buf and not rem:
+                        break
+
+            _flush_units(pending_units)
+            seen_id_digests.clear()
+
+            summary = {
+                'file_kind': kind,
+                'entity_type': etype,
+                'entity_type_label': ENTITY_TYPE_LABELS[etype],
+                'sync_date': resolved_date,
+                'filename': path.name,
+                'total_lines': file_total_lines,
+                'skipped_header': skipped_hdr,
+                'indexed_count': file_indexed,
+                'rejected_count': file_rejected,
+                'rejected_rows': file_rejected_rows,
+                'ok_file_present': has_ok,
+            }
+            parsed_summaries.append(summary)
+            staged_history[etype] = {
+                **summary,
+                'synced_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            }
+            staged_counts[etype] = file_indexed
+            staged_previews[etype] = preview_docs
+
+        self._es_request(f'/{self.es_index}/_refresh', body=b'', method='POST')
+        remote_result = {
+            'mode': 'es_http_stream_bulk',
+            'index_status': idx_state,
+            'bulk_actions': total_bulk_actions,
+            'bulk_indexed': sum(s['indexed_count'] for s in parsed_summaries),
+            'bulk_deleted': 0,
+        }
+
+        with self._lock:
+            for etype, cnt in staged_counts.items():
+                # 释放该类型超大本地内存字典，完全交由远端 ES 集群检索，仅保留计数与抽样预览供页面展示
+                self._docs[etype] = {}
+                self._inv[etype] = self._empty_inverted_index()
+                self._remote_counts[etype] = cnt
+                self._remote_previews[etype] = staged_previews.get(etype, [])
+            self._sync_history.update(staged_history)
+            self._last_remote_sync_status = remote_result
+            self._save_local_snapshot()
+
+        return {
+            'ok': True,
+            'driver': 'es-http',
+            'es_index': self.es_index,
+            'files_synced': len(parsed_summaries),
+            'ok_markers_seen': ok_seen,
+            'total_indexed': sum(s['indexed_count'] for s in parsed_summaries),
+            'total_rejected': sum(s['rejected_count'] for s in parsed_summaries),
+            'files': parsed_summaries,
+            'remote_es': remote_result,
+            'elapsed_ms': round((time.perf_counter() - t0) * 1000.0, 2),
+            'counts_by_type': self.counts_by_type(),
+        }
+
     def sync_from_directory(
         self,
         directory: Path | None = None,
@@ -1502,6 +2493,7 @@ class EsFuzzyService:
         target_date: str | None = None,
         push_remote: bool = True,
         require_ok_file: bool = False,
+        stream_chunk_bytes: int | None = None,
     ) -> dict:
         raw_target = directory if directory is not None else self.sync_dir
         target_dir = validate_es_sync_dir(raw_target) if raw_target is not None else None
@@ -1510,6 +2502,18 @@ class EsFuzzyService:
         discovered = discover_sync_txt_files(target_dir, target_date=target_date, require_ok_file=require_ok_file)
         if not discovered:
             raise FileNotFoundError(f'NO_SYNC_TXT_FILES_FOUND_IN:{target_dir}')
+
+        total_bytes = sum(p.stat().st_size for p in discovered.values())
+        if push_remote and self.es_base_url and (stream_chunk_bytes is not None or total_bytes > LARGE_SYNC_STREAM_THRESHOLD_BYTES):
+            res = self._stream_sync_directory_to_remote_es(
+                discovered,
+                require_ok_file=require_ok_file,
+                chunk_bytes=stream_chunk_bytes or DEFAULT_STREAM_CHUNK_BYTES,
+            )
+            with self._lock:
+                self._last_dir_fingerprint = self._compute_dir_fingerprint(target_dir, require_ok_file=require_ok_file)
+            return res
+
         files_payload = [
             {
                 'filename': path.name,
@@ -1531,13 +2535,19 @@ class EsFuzzyService:
 
     def counts_by_type(self) -> dict[str, int]:
         with self._lock:
-            return {t: len(self._docs[t]) for t in ENABLED_ENTITY_TYPES}
+            out: dict[str, int] = {}
+            for t in ENABLED_ENTITY_TYPES:
+                local_n = len(self._docs[t])
+                out[t] = local_n if local_n > 0 else (self._remote_counts.get(t, 0) if self.es_base_url else 0)
+            return out
 
     def status_snapshot(self, preview_per_type: int = 8) -> dict:
         with self._lock:
+            counts = self.counts_by_type()
             previews: dict[str, list[dict]] = {}
             for t in ENABLED_ENTITY_TYPES:
-                items = list(self._docs[t].values())[:preview_per_type]
+                source_items = list(self._docs[t].values()) if self._docs[t] else (self._remote_previews.get(t, []) if self.es_base_url else [])
+                items = source_items[:preview_per_type]
                 previews[t] = [
                     {
                         'entity_id': d['entity_id'],
@@ -1556,6 +2566,7 @@ class EsFuzzyService:
                 'es_base_url': self.es_base_url,
                 'es_index': self.es_index,
                 'es_api_key_configured': bool(self.es_api_key),
+                'preserve_existing': self.preserve_existing,
                 'sync_dir': str(self.sync_dir) if self.sync_dir else '',
                 'sync_scheduler': {
                     'enabled': bool(self._schedule_cfg.get('enabled')),
@@ -1577,8 +2588,8 @@ class EsFuzzyService:
                     {'code': 'alias', 'label': '简称'},
                     {'code': 'code', 'label': '代码'},
                 ],
-                'counts_by_type': self.counts_by_type(),
-                'total_documents': sum(len(v) for v in self._docs.values()),
+                'counts_by_type': counts,
+                'total_documents': sum(counts.values()),
                 'sync_history': self._sync_history,
                 'remote_sync': self._last_remote_sync_status,
                 'previews': previews,
@@ -1620,7 +2631,7 @@ class EsFuzzyService:
             found = self._search_local_index(spans, requested_types)
             driver_used = 'es-local-index'
 
-        collapsed = collapse_fuzzy_hits(found, requested_types)[:top_k]
+        collapsed = collapse_fuzzy_hits(_drop_issuer_prefix_of_numbered_mention(found, text), requested_types)[:top_k]
         grouped = {
             t: {
                 'entity_type': t,
@@ -1648,7 +2659,7 @@ class EsFuzzyService:
             'tokens': [
                 {'text': sp['text'], 'start': sp['start'], 'end': sp['end'], 'code_token': bool(sp.get('code_token')), 'source': sp.get('source', 'window')}
                 for sp in spans
-                if sp.get('source') in ('composite_code', 'code_token', 'segment', 'clause') or len(spans) <= 36
+                if sp.get('source') in ('composite_code', 'code_token', 'space_phrase', 'segment', 'clause') or len(spans) <= 36
             ][:60],
             'candidate_span_count': len(spans),
             'matches': collapsed,
@@ -1745,12 +2756,18 @@ class EsFuzzyService:
                     cand_doc_indices = range(len(docs))
                 else:
                     gram_map = inv['char_gram']
+                    n_ser_q = normalize_entity_name(normalize_cn_serials_in_text(stext))
                     q_grams: list[str] = []
-                    if len(n_name) >= 2:
-                        q_grams = list(dict.fromkeys(n_name[i : i + 2] for i in range(len(n_name) - 1)))
-                    if len(n_name) <= 4:
-                        for ch in dict.fromkeys(n_name):
-                            q_grams.append(ch)
+                    for q_src in dict.fromkeys([n_name, n_ser_q]):
+                        if len(q_src) >= 2:
+                            for i in range(len(q_src) - 1):
+                                bg = q_src[i : i + 2]
+                                if bg not in q_grams:
+                                    q_grams.append(bg)
+                    if len(n_name) <= 12:
+                        for ch in dict.fromkeys(n_ser_q or n_name):
+                            if ch not in q_grams:
+                                q_grams.append(ch)
                     hit_counts: Counter[int] = Counter()
                     for g in q_grams:
                         postings = gram_map.get(g)
@@ -1762,22 +2779,48 @@ class EsFuzzyService:
                         for didx in postings:
                             hit_counts[didx] += 2 if len(g) == 2 else 1
                     min_score = 2
-                    cand_doc_indices = [didx for didx, sc_cnt in hit_counts.most_common(64) if sc_cnt >= min_score]
+                    cand_doc_indices = [didx for didx, sc_cnt in hit_counts.most_common(96) if sc_cnt >= min_score]
 
                 for doc_idx in cand_doc_indices:
                     doc = docs[doc_idx]
-                    full_name, short_name, _ = extract_entity_triplet(doc, etype)
                     best_fz = None
-                    for kind, val in (('name', full_name), ('alias', short_name)):
-                        if not val:
-                            continue
+                    for kind, val in self._iter_doc_name_alias_pairs(doc, etype):
                         sc = align_span_to_field(stext, val, kind, etype)
                         if sc is not None and sc < 1.0:
                             if best_fz is None or sc > best_fz[0]:
                                 best_fz = (sc, kind, val)
                     if best_fz is not None:
-                        found.append(self._build_hit_item(span, etype, doc, best_fz[1], best_fz[2], 'fuzzy', best_fz[0]))
+                        hit = self._build_hit_item(span, etype, doc, best_fz[1], best_fz[2], 'fuzzy', best_fz[0])
+                        if self._typo_explained_by_other_doc(hit, inv, doc_idx):
+                            continue
+                        found.append(hit)
         return found
+
+    def _typo_explained_by_other_doc(self, hit: dict, inv: dict, doc_idx: int) -> bool:
+        """错字命中的品牌存在性校验：若查询里本实体没有的字（如“福临广悦7号”的“悦”对广盈7号）连同其余特征字
+        按顺序出现在同类另一份主数据里（福临广悦1号/2号），说明用户写的是另一个真实品牌、只是该品牌没有这个编号，
+        不是错字；此时不得用编辑距离把它配到近似品牌。不存在该字的品牌（“华夏合赢46号”的“赢”）仍按错字容错。"""
+        q_sig = significant_cjk(hit['text'])
+        if len(q_sig) < 2 or not _hit_missing_chars(hit, q_sig):
+            return False
+        gram_map = inv['char_gram']
+        cand: set[int] | None = None
+        for ch in sorted(set(q_sig), key=lambda c: len(gram_map.get(c, ()))):
+            postings = gram_map.get(ch)
+            if not postings:
+                return False
+            cand = set(postings) if cand is None else (cand & set(postings))
+            if not cand:
+                return False
+        docs = inv['doc_list']
+        etype = hit['entity_type']
+        for other_idx in cand or ():
+            if other_idx == doc_idx:
+                continue
+            for _kind, val in self._iter_doc_name_alias_pairs(docs[other_idx], etype):
+                if _is_ordered_subsequence(q_sig, significant_cjk(val)):
+                    return True
+        return False
 
     def lookup_best_entity(self, raw_mention: str, preferred_types: tuple[str, ...] = ENABLED_ENTITY_TYPES) -> dict | None:
         """针对语料已提取出的单个实体槽位（如本方产品户、对手资管户、质押债券代码/简称、对手机构），在 ES 中定位最优标准实体。"""
@@ -1792,36 +2835,34 @@ class EsFuzzyService:
         if not matches:
             return None
         prio = {t: idx for idx, t in enumerate(preferred_types)}
-        best = max(
-            matches,
-            key=lambda m: (
+
+        def _rank(m: dict) -> tuple:
+            return (
                 1 if m.get('match_stage') == 'exact' else 0,
                 m.get('score', 0.0),
                 m.get('end', 0) - m.get('start', 0),
                 -prio.get(m.get('entity_type', ''), 99),
-            ),
-        )
-        if best.get('match_stage') == 'exact':
-            best_score = best.get('score', 0.0)
-            best_len = best.get('end', 0) - best.get('start', 0)
-            top_exact = {
-                m['entity_id']
-                for m in matches
-                if m.get('match_stage') == 'exact'
-                and m.get('score', 0.0) == best_score
-                and (m.get('end', 0) - m.get('start', 0)) == best_len
-            }
-            if len(top_exact) == 1:
-                match_status = 'matched'
-                review_required = False
-            else:
-                match_status = 'ambiguous'
-                review_required = True
+            )
+
+        best = max(matches, key=_rank)
+        # 同阶段、同分、同跨度的不同实体（如“中粮福临7号”同时保序命中广盈7号与广悦7号）无法由查询本身区分：
+        # 不得按 entity_id 或列表顺序静默挑一个，必须标 ambiguous 并把并列候选交给人工。
+        best_key = _rank(best)[:3]
+        tied: dict[str, dict] = {}
+        for m in matches:
+            if _rank(m)[:3] == best_key:
+                tied.setdefault(m['entity_id'], m)
+        if len(tied) > 1:
+            match_status = 'ambiguous'
+            review_required = True
+        elif best.get('match_stage') == 'exact':
+            match_status = 'matched'
+            review_required = False
         else:
             match_status = 'review_required'
             review_required = True
 
-        return {
+        out = {
             'raw_mention': mention,
             'entity_id': best['entity_id'],
             'entity_type': best['entity_type'],
@@ -1838,6 +2879,18 @@ class EsFuzzyService:
             'code': best['code'],
             'score': best['score'],
         }
+        if len(tied) > 1:
+            out['ambiguous_candidates'] = [
+                {
+                    'entity_id': m['entity_id'],
+                    'entity_type': m['entity_type'],
+                    'code': m['code'],
+                    'full_name': m['full_name'],
+                    'score': m['score'],
+                }
+                for m in tied.values()
+            ]
+        return out
 
     def resolve_corpus_entities(self, domain: str, message: dict, engine_out: dict) -> dict:
         """在语料解析（特别是资金语料与现券语料）完成后，自动联动 ES 识别对应的【产品（理财产品）、资管计划、债券、机构】及全称/简称/代码。"""
@@ -2071,28 +3124,109 @@ class EsFuzzyService:
         }
 
     def _search_remote_es(self, spans: list[dict], requested_types: list[str], size: int = 5) -> list[dict]:
-        """在远端行内 Elasticsearch 7.17 集群通过 `_msearch` 执行 3 阶段（exact -> contains -> fuzzy）检索。"""
-        from huaxia.es_sync_fuzzy import PRIMARY_CODE_META_KEY
+        """在远端行内 Elasticsearch 7.17 集群（380万+主数据）执行亚 50ms 双阶段结构化骨架检索：
+        - Pass 1（单次 `_msearch`，零前导 `*` 名称通配符）：仅针对自然主词片（`composite_code`/`code_token`/`space_phrase`/`segment`/`clause`）
+          组合 `term` + 前缀锚定结构骨架通配符（如 `中粮*福*7*`、`中粮*7*`、`长城*三*`、`25*农行*1*`）+ `multi_match`，利用 Lucene FST 毫秒级定位；
+        - Pass 2（按需兜底 `_msearch`）：仅对 Pass 1 尚未覆盖的自然词片（如省略机构字头的“福临广盈7”、OCR 首字错别字“中讯证券”或无连接词黏连短句）
+          发送定向品牌骨架/OCR 通配查询，彻底根除全词片前导 `*` 导致的数秒超时。
+        """
+        cn_small = {
+            1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '七', 8: '八', 9: '九', 10: '十',
+            11: '十一', 12: '十二', 13: '十三', 14: '十四', 15: '十五', 16: '十六', 17: '十七', 18: '十八', 19: '十九', 20: '二十',
+        }
+        inst_filler_chars = {'信', '托', '理', '财', '资', '管', '证', '券', '基', '金', '银', '行', '财', '富', '公', '司', '有', '限'}
 
         def _wildcard_lit(s: str) -> str:
             return ''.join('\\' + ch if ch in '*?\\' else ch for ch in s)
 
-        def _ocr_patterns(s: str) -> list[str]:
+        def _serial_tokens(ser: str) -> list[str]:
+            toks = [ser]
+            if ser.isdigit():
+                iv = int(ser)
+                if 1 <= iv <= 9:
+                    z2 = f'{iv:02d}'
+                    if z2 not in toks:
+                        toks.append(z2)
+                if iv in cn_small:
+                    toks.append(cn_small[iv])
+            return toks
+
+        def _prefix_skeleton_patterns(raw_s: str, et: str) -> list[str]:
+            """构造零前导 `*` 的前缀锚定通配模式，确保在 380 万行 ES 索引上走 FST 前缀树毫秒级扫描。"""
+            pats: list[str] = []
+            nfkc_s = unicodedata.normalize('NFKC', raw_s).strip()
+            comp = re.sub(r'\s+', '', nfkc_s)
+            if not comp or len(comp) < 2:
+                return pats
+            for v in dict.fromkeys([nfkc_s, comp, comp.replace('-', ''), comp.replace('-', '·')]):
+                if 2 <= len(v) <= 36 and ' ' not in v:
+                    pats.append(_wildcard_lit(v) + '*')
+
+            qf = extract_financial_features(raw_s, et)
+            cjk = re.findall(r'[\u4e00-\u9fff]', qf['cleaned'])
+
+            # A. 中文机构/品牌字头锚定（如 "中粮福临7号" -> "中粮*福*7*", "中粮*7*"；"中粮广临7号" -> "中粮*广*7*", "中粮*临*7*", "中粮*7*"）
+            if not comp[0].isascii() and len(cjk) >= 2:
+                head2 = _wildcard_lit(''.join(cjk[:2]))
+                brand_chars = [ch for ch in cjk[2:] if ch not in inst_filler_chars and ch not in {'号', '期', '款', '类', '天', '年', '月'}]
+                if qf['serials']:
+                    for st in _serial_tokens(qf['serials'][0]):
+                        st_lit = _wildcard_lit(st)
+                        for bch in brand_chars[:2]:
+                            pats.append(f'{head2}*{_wildcard_lit(bch)}*{st_lit}*')
+                        pats.append(f'{head2}*{st_lit}*')
+                elif qf['tenors']:
+                    m_tn = re.match(r'\d+', qf['tenors'][0])
+                    if m_tn:
+                        tn = m_tn.group(0)
+                        if qf['classes']:
+                            pats.append(f'{head2}*{tn}*{_wildcard_lit(qf["classes"][0])}*')
+                        pats.append(f'{head2}*{tn}*')
+                elif len(cjk) >= 4:
+                    tail2 = _wildcard_lit(''.join(cjk[-2:]))
+                    pats.append(f'{head2}*{tail2}*')
+
+            # B. 年份数字开头债券简称/全称骨架（如 "25 农行 二级 01A" -> "25*农行*1*"；"2000国开一期" -> "2000*国*一*", "00*国开*1*"）
+            m_num = re.match(r'^(\d{2,4})', comp)
+            if m_num and cjk:
+                y_lead = m_num.group(1)
+                iss2 = _wildcard_lit(''.join(cjk[:2])) if len(cjk) >= 2 else _wildcard_lit(cjk[0])
+                iss1 = _wildcard_lit(cjk[0])
+                ser_list = _serial_tokens(qf['serials'][0]) if qf['serials'] else ['']
+                for st in ser_list:
+                    st_seg = f'*{_wildcard_lit(st)}*' if st else '*'
+                    pats.append(f'{y_lead}*{iss2}{st_seg}')
+                    pats.append(f'{y_lead}*{iss1}{st_seg}')
+                    if len(y_lead) == 4:
+                        pats.append(f'{y_lead[-2:]}*{iss2}{st_seg}')
+                    elif len(y_lead) == 2:
+                        pats.append(f'20{y_lead}*{iss1}{st_seg}')
+            return list(dict.fromkeys(pats))[:14]
+
+        def _unanchored_fallback_patterns(raw_s: str, et: str) -> list[str]:
+            """仅在 Pass 1 未命中时构造定向子串、品牌+编号骨架（如 `*福临广盈7*`, `*福临*7*`）与单字 `?` OCR 容错模式。"""
             out: list[str] = []
-            for cand in dict.fromkeys([s, unicodedata.normalize('NFKC', s)]):
+            nfkc_s = unicodedata.normalize('NFKC', raw_s).strip()
+            comp = re.sub(r'\s+', '', nfkc_s)
+            for cand in dict.fromkeys([raw_s.strip(), nfkc_s, comp]):
                 if 2 <= len(cand) <= 32:
                     out.append('*' + _wildcard_lit(cand) + '*')
-                if 4 <= len(cand) <= 16:
-                    chars = [_wildcard_lit(c) for c in cand]
-                    for i in range(len(chars)):
-                        out.append('*' + ''.join(chars[:i]) + '?' + ''.join(chars[i + 1 :]) + '*')
-            return list(dict.fromkeys(out))
+            qf = extract_financial_features(raw_s, et)
+            cjk = [ch for ch in re.findall(r'[\u4e00-\u9fff]', qf['cleaned']) if ch not in {'号', '期', '款', '类', '天', '年', '月'}]
+            if len(cjk) >= 2 and qf['serials']:
+                b2 = _wildcard_lit(''.join(cjk[:2]))
+                for st in _serial_tokens(qf['serials'][0]):
+                    out.append(f'*{b2}*{_wildcard_lit(st)}*')
+            if 4 <= len(comp) <= 16:
+                chars = [_wildcard_lit(c) for c in comp]
+                for i in range(len(chars)):
+                    out.append('*' + ''.join(chars[:i]) + '?' + ''.join(chars[i + 1 :]) + '*')
+            return list(dict.fromkeys(out))[:24]
 
         def _msearch(bodies: list[dict]) -> list[dict]:
             if not bodies:
                 return []
             all_res: list[dict] = []
-            # 分批发送 _msearch，避免单次请求过大
             step = 80
             for i in range(0, len(bodies), step):
                 sub = bodies[i : i + step]
@@ -2108,114 +3242,172 @@ class EsFuzzyService:
                 all_res.extend(rows)
             return all_res
 
-        exact_keys: list[tuple[dict, str]] = []
-        exact_bodies: list[dict] = []
-        for sp in spans:
+        def _build_pass1_body(sp: dict, et: str, q_size: int) -> dict:
             st = sp['text']
             st_nfkc = unicodedata.normalize('NFKC', st)
-            name_variants = list(dict.fromkeys([st, st_nfkc]))
+            st_comp = re.sub(r'\s+', '', st_nfkc)
+            name_variants = list(dict.fromkeys([v for v in (st, st_nfkc, st_comp) if v]))
             code_variants = list(dict.fromkeys([st, st.upper(), st.lower(), st_nfkc, st_nfkc.upper(), st_nfkc.lower()]))
-            for et in requested_types:
-                mkey = PRIMARY_CODE_META_KEY[et]
-                should: list[dict] = []
-                for nv in name_variants:
-                    should.append({'term': {'name.keyword': nv}})
-                    should.append({'term': {'short_name': nv}})
-                    should.append({'term': {'aliases.keyword': nv}})
-                for cv in code_variants:
-                    should.append({'term': {'code': cv}})
-                    should.append({'term': {'codes': cv}})
-                    should.append({'term': {f'metadata.{mkey}': cv}})
-                exact_keys.append((sp, et))
-                exact_bodies.append({
-                    'size': size,
-                    'track_total_hits': False,
-                    'query': {'bool': {'filter': [{'term': {'entity_type': et}}], 'should': should, 'minimum_should_match': 1}},
-                })
+            mkey = PRIMARY_CODE_META_KEY[et]
+            should: list[dict] = []
+            for nv in name_variants:
+                should.append({'term': {'name.keyword': nv}})
+                should.append({'term': {'short_name': nv}})
+                should.append({'term': {'aliases.keyword': nv}})
+            for cv in code_variants:
+                should.append({'term': {'code': cv}})
+                should.append({'term': {'codes': cv}})
+                should.append({'term': {f'metadata.{mkey}': cv}})
 
-        found: list[dict] = []
-        contains_keys: list[tuple[dict, str]] = []
-        contains_bodies: list[dict] = []
-        fuzzy_keys: list[tuple[dict, str]] = []
-        fuzzy_bodies: list[dict] = []
-
-        for (sp, et), row in zip(exact_keys, _msearch(exact_bodies)):
-            hits = self._parse_es_row_hits(sp, et, row, 'exact')
-            if hits:
-                found.extend(hits)
-            if sp.get('code_token') and not any(h['matched_on'] == 'code' for h in hits):
-                needle = normalize_entity_code(sp['text'])
+            if sp.get('code_token'):
+                needle = normalize_entity_code(st)
                 if len(needle) >= 4:
                     pat = {'value': '*' + _wildcard_lit(needle) + '*', 'case_insensitive': True}
-                    mkey = PRIMARY_CODE_META_KEY[et]
-                    contains_keys.append((sp, et))
-                    contains_bodies.append({
-                        'size': size,
-                        'track_total_hits': False,
-                        'query': {
-                            'bool': {
-                                'filter': [{'term': {'entity_type': et}}],
-                                'should': [
-                                    {'wildcard': {'code': pat}},
-                                    {'wildcard': {'codes': pat}},
-                                    {'wildcard': {f'metadata.{mkey}': pat}},
-                                ],
-                                'minimum_should_match': 1,
-                            }
-                        },
-                    })
-            if hits or sp.get('code_token') or is_generic_boilerplate_span(sp['text']):
-                continue
-            pats = _ocr_patterns(sp['text'])
-            fz_should: list[dict] = [
-                {
+                    should.append({'wildcard': {'code': pat}})
+                    should.append({'wildcard': {'codes': pat}})
+                    should.append({'wildcard': {f'metadata.{mkey}': pat}})
+            elif not is_generic_boilerplate_span(st):
+                should.append({
                     'multi_match': {
-                        'query': sp['text'],
+                        'query': st_comp or st,
                         'fields': ['name^3', 'aliases^2'],
                         'type': 'best_fields',
-                        'fuzziness': 1 if len(sp['text']) <= 5 else 2,
-                        'prefix_length': 0,
+                        'fuzziness': 1 if len(st_comp or st) <= 5 else 2,
+                        'prefix_length': 1,
                         'max_expansions': 50,
                         'lenient': True,
                         'fuzzy_transpositions': True,
                     }
-                }
-            ]
-            for p in pats:
-                fz_should.append({'wildcard': {'name.keyword': {'value': p, 'case_insensitive': True}}})
-                fz_should.append({'wildcard': {'aliases.keyword': {'value': p, 'case_insensitive': True}}})
-                fz_should.append({'wildcard': {'short_name': {'value': p, 'case_insensitive': True}}})
-            fuzzy_keys.append((sp, et))
-            fuzzy_bodies.append({
-                'size': size,
-                'track_total_hits': False,
-                'query': {'bool': {'filter': [{'term': {'entity_type': et}}], 'should': fz_should, 'minimum_should_match': 1}},
-            })
+                })
+                for p in _prefix_skeleton_patterns(st, et):
+                    wclause = {'value': p, 'case_insensitive': True}
+                    should.append({'wildcard': {'name.keyword': wclause}})
+                    should.append({'wildcard': {'short_name': wclause}})
+                    should.append({'wildcard': {'aliases.keyword': wclause}})
 
-        for (sp, et), row in zip(contains_keys, _msearch(contains_bodies)):
-            found.extend(self._parse_es_row_hits(sp, et, row, 'contains'))
-        for (sp, et), row in zip(fuzzy_keys, _msearch(fuzzy_bodies)):
-            found.extend(self._parse_es_row_hits(sp, et, row, 'fuzzy'))
+            return {
+                'size': q_size,
+                'track_total_hits': False,
+                'query': {'bool': {'filter': [{'term': {'entity_type': et}}], 'should': should, 'minimum_should_match': 1}},
+            }
+
+        def _build_pass2_body(sp: dict, et: str, q_size: int) -> dict | None:
+            st = sp['text']
+            if sp.get('code_token') or is_generic_boilerplate_span(st):
+                return None
+            st_nfkc = unicodedata.normalize('NFKC', st)
+            st_comp = re.sub(r'\s+', '', st_nfkc)
+            should: list[dict] = []
+            for nv in dict.fromkeys([v for v in (st, st_nfkc, st_comp) if v]):
+                should.append({'term': {'name.keyword': nv}})
+                should.append({'term': {'short_name': nv}})
+                should.append({'term': {'aliases.keyword': nv}})
+            should.append({
+                'multi_match': {
+                    'query': st_comp or st,
+                    'fields': ['name^3', 'aliases^2'],
+                    'type': 'best_fields',
+                    'fuzziness': 1 if len(st_comp or st) <= 5 else 2,
+                    'prefix_length': 0,
+                    'max_expansions': 50,
+                    'lenient': True,
+                    'fuzzy_transpositions': True,
+                }
+            })
+            for p in _unanchored_fallback_patterns(st, et):
+                wclause = {'value': p, 'case_insensitive': True}
+                should.append({'wildcard': {'name.keyword': wclause}})
+                should.append({'wildcard': {'short_name': wclause}})
+                should.append({'wildcard': {'aliases.keyword': wclause}})
+            return {
+                'size': q_size,
+                'track_total_hits': False,
+                'query': {'bool': {'filter': [{'term': {'entity_type': et}}], 'should': should, 'minimum_should_match': 1}},
+            }
+
+        q_size = max(size * 3, 25)
+        primary_sources = {'composite_code', 'code_token', 'space_phrase', 'segment', 'clause'}
+        primary_spans = [sp for sp in spans if sp.get('source') in primary_sources] or spans[:16]
+
+        pass1_keys: list[tuple[dict, str]] = []
+        pass1_bodies: list[dict] = []
+        for sp in primary_spans:
+            for et in requested_types:
+                pass1_keys.append((sp, et))
+                pass1_bodies.append(_build_pass1_body(sp, et, q_size))
+
+        found: list[dict] = []
+        for (sp, et), row in zip(pass1_keys, _msearch(pass1_bodies)):
+            found.extend(self._parse_es_row_hits(sp, et, row, 'auto'))
+
+        # 检查哪些自然词片尚未被 Pass 1 的高置信命中覆盖；仅对未覆盖词片（及其最长核心 ngram）触发 Pass 2
+        covered_ranges = [(h['start'], h['end']) for h in found if h['score'] >= 0.80]
+        uncovered_primary = [
+            sp
+            for sp in primary_spans
+            if not sp.get('code_token')
+            and not any(cs <= sp['start'] and sp['end'] <= ce for cs, ce in covered_ranges)
+        ]
+
+        if uncovered_primary:
+            fallback_spans: list[dict] = []
+            seen_fb: set[tuple[int, int]] = set()
+            for p_sp in uncovered_primary:
+                key_p = (p_sp['start'], p_sp['end'])
+                if key_p not in seen_fb:
+                    seen_fb.add(key_p)
+                    fallback_spans.append(p_sp)
+                # 若该自然分句内部未用连接词分隔（如“见中讯证券”“前缀中信后缀”），仅在未重叠覆盖时补充最多 12 个优先长 ngram
+                if not any(cs < p_sp['end'] and p_sp['start'] < ce for cs, ce in covered_ranges):
+                    min_ng_len = 2 if (p_sp['end'] - p_sp['start']) <= 8 else 4
+                    inner_ngs = [
+                        ng
+                        for ng in spans
+                        if ng.get('source') == 'ngram'
+                        and p_sp['start'] <= ng['start']
+                        and ng['end'] <= p_sp['end']
+                        and (ng['end'] - ng['start']) >= min_ng_len
+                        and not is_generic_boilerplate_span(ng['text'])
+                    ]
+                    inner_ngs.sort(key=lambda x: (-(x['end'] - x['start']), x['start']))
+                    for ng in inner_ngs[:12]:
+                        k_ng = (ng['start'], ng['end'])
+                        if k_ng not in seen_fb:
+                            seen_fb.add(k_ng)
+                            fallback_spans.append(ng)
+
+            pass2_keys: list[tuple[dict, str]] = []
+            pass2_bodies: list[dict] = []
+            for sp in fallback_spans[:20]:
+                for et in requested_types:
+                    b2 = _build_pass2_body(sp, et, q_size)
+                    if b2 is not None:
+                        pass2_keys.append((sp, et))
+                        pass2_bodies.append(b2)
+            for (sp, et), row in zip(pass2_keys, _msearch(pass2_bodies)):
+                found.extend(self._parse_es_row_hits(sp, et, row, 'auto'))
+
         return found
 
     def _parse_es_row_hits(self, span: dict, entity_type: str, row: dict, stage: str) -> list[dict]:
         hits_arr = ((row or {}).get('hits') or {}).get('hits') or []
-        out: list[dict] = []
+        is_code_tok = bool(span.get('code_token'))
+        exact_out: list[dict] = []
+        non_exact_out: list[dict] = []
+
         for h in hits_arr:
             src = h.get('_source')
             if not isinstance(src, dict) or src.get('entity_type') != entity_type:
                 continue
             if src.get('active', True) is False or src.get('reviewed', True) is False:
                 continue
-            full_name, short_name, code = extract_entity_triplet(src, entity_type)
-            candidates = []
+            _, _, code = extract_entity_triplet(src, entity_type)
+            candidates: list[tuple[str, str]] = []
             if stage != 'contains':
-                if full_name:
-                    candidates.append(('name', full_name))
-                if short_name:
-                    candidates.append(('alias', short_name))
+                candidates.extend(self._iter_doc_name_alias_pairs(src, entity_type))
             if stage != 'fuzzy' and code:
                 candidates.append(('code', code))
+
             best = None
             for kind, val in candidates:
                 sc = align_span_to_field(span['text'], val, kind, entity_type)
@@ -2223,10 +3415,36 @@ class EsFuzzyService:
                     continue
                 if stage == 'exact' and sc < 1.0:
                     continue
+                # 与本地索引 3 阶段契约严格对齐：代码 Token 非精确命中时仅允许代码连续子串 (contains)，不走名称模糊
+                if stage == 'auto' and is_code_tok and sc < 1.0 and kind != 'code':
+                    continue
+                if stage == 'auto' and not is_code_tok and sc < 1.0 and kind == 'code':
+                    continue
                 if best is None or sc > best[0]:
                     best = (sc, kind, val)
+
             if best is not None:
-                eff_stage = 'exact' if best[0] >= 1.0 else stage
+                if best[0] >= 1.0:
+                    eff_stage = 'exact'
+                elif best[1] == 'code':
+                    eff_stage = 'contains'
+                else:
+                    eff_stage = 'fuzzy' if stage == 'auto' else stage
                 es_sc = h.get('_score')
-                out.append(self._build_hit_item(span, entity_type, src, best[1], best[2], eff_stage, best[0], es_sc if isinstance(es_sc, (int, float)) else None))
-        return out
+                item = self._build_hit_item(
+                    span,
+                    entity_type,
+                    src,
+                    best[1],
+                    best[2],
+                    eff_stage,
+                    best[0],
+                    es_sc if isinstance(es_sc, (int, float)) else None,
+                )
+                if eff_stage == 'exact':
+                    exact_out.append(item)
+                else:
+                    non_exact_out.append(item)
+
+        # 若当前 (span, entity_type) 已存在 1.0 精确命中，则与 3 阶段模型一致直接返回精确命中，抑制同词片低分噪声
+        return exact_out if exact_out else non_exact_out

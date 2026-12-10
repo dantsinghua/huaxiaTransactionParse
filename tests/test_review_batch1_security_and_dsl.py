@@ -210,7 +210,8 @@ class ReviewBatch1SecurityAndDslTests(unittest.TestCase):
                     res["issues"],
                 )
 
-        # 图像支路空 ocr_output 必须安全阻断，乱码/缺 transcription JSON 安全降级阻断不崩溃
+        # 图像支路空 / 乱码 / 缺 transcription 的 OCR：不是提示词注入，不得标成 security_blocked；
+        # 坏转录绝不送模型（payload 为空），纯图片短路直出 needs_clarification 并记 OCR_FAILED，且不崩溃
         img_msg = {
             "message_id": "img-ocr-1",
             "conversation_id": "conv-ocr-1",
@@ -221,29 +222,21 @@ class ReviewBatch1SecurityAndDslTests(unittest.TestCase):
         pre_img = prepare_spot_context(json.dumps(img_msg, ensure_ascii=False), images_present=True)
         self.assertEqual((pre_img["fast"], pre_img["image_mode"]), ("no", "yes"))
 
-        empty_ocr = prepare_spot_prompt(
-            pre_img["message_json"],
-            pre_img["state_json"],
-            ocr_output="",
-            security_base_state_json=pre_img["security_base_state_json"],
-        )
-        self.assertEqual(empty_ocr["security_blocked"], "yes")
-        self.assertEqual(empty_ocr["processing_status"], "security_blocked")
-        self.assertEqual(
-            json.loads(empty_ocr["result_json"])["security"]["rule_ids"],
-            ["OCR_TRANSCRIPTION_MISSING"],
-        )
-
-        for malformed_ocr in ("not-valid-json", "<think>unclosed", "{\"transcription\": \"   \"}", "[1, 2]"):
-            with self.subTest(malformed_ocr=malformed_ocr):
+        for bad_ocr in ("", "not-valid-json", "<think>unclosed", "{\"transcription\": \"   \"}", "[1, 2]"):
+            with self.subTest(bad_ocr=bad_ocr):
                 bad_prep = prepare_spot_prompt(
                     pre_img["message_json"],
                     pre_img["state_json"],
-                    ocr_output=malformed_ocr,
+                    ocr_output=bad_ocr,
                     security_base_state_json=pre_img["security_base_state_json"],
                 )
-                self.assertEqual(bad_prep["security_blocked"], "yes")
-                self.assertEqual(bad_prep["processing_status"], "security_blocked")
+                self.assertEqual(bad_prep["security_blocked"], "yes")  # 短路直出路由，不进事件模型
+                self.assertEqual(bad_prep["payload_json"], "")
+                self.assertEqual(bad_prep["processing_status"], "needs_clarification")
+                bad_res = json.loads(bad_prep["result_json"])
+                self.assertNotIn("security", bad_res)
+                self.assertIn({"message_id": "img-ocr-1", "code": "OCR_FAILED"}, bad_res["issues"])
+                self.assertIn("img-ocr-1", json.loads(bad_prep["state_json"])["seen_message_ids"])
 
         # 纯文本支路 content_type="text" 且 ocr_output="" 正常放行
         txt_msg = {

@@ -21,6 +21,7 @@ from collections import Counter, OrderedDict, deque
 import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import http.server
 import json
 import logging
@@ -44,6 +45,9 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+_VENDOR_DIR = ROOT / 'vendor'
+if _VENDOR_DIR.is_dir() and str(_VENDOR_DIR) not in sys.path:
+    sys.path.insert(0, str(_VENDOR_DIR))
 
 from huaxia.context_client import DifyContextClient
 from huaxia.context_engine import _instant, _scope_date
@@ -56,6 +60,121 @@ from huaxia.corpus_io import (
     parse_four_column_text,
     read_es_sample_bytes,
 )
+from huaxia.im_protocol import ImEventError, build_dispatch_payload, normalize_event
+from huaxia.media_store import FileUploadError, MediaStore, parse_upload
+
+_PUBLIC_PATHS = frozenset({'/v1/messages', '/v1/files'})
+
+
+def public_routes_only() -> bool:
+    """对外只留上传消息（单条 IM 消息事件）、上传文件（对话附件转存）。MSG_RECEIVER_PUBLIC_ONLY=0 时恢复内部运维/测试台路由。"""
+    raw = os.environ.get('MSG_RECEIVER_PUBLIC_ONLY', '1').strip().lower()
+    return raw not in ('0', 'false', 'no', 'off')
+
+
+def spot_vision_setting() -> str:
+    """现券视觉开关（SPOT_VISION）：on / off / auto，缺省 auto。"""
+    raw = (os.environ.get('SPOT_VISION') or 'auto').strip().lower()
+    return raw if raw in ('on', 'off', 'auto') else 'auto'
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        val = int(str(os.environ.get(name) or default).strip())
+    except ValueError:
+        return default
+    return max(lo, min(hi, val))
+
+
+def _parse_bool_flag(raw, default: bool = True) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    s = str(raw).strip().lower()
+    if not s:
+        return default
+    if s in ('1', 'true', 'yes', 'on', 'enabled'):
+        return True
+    if s in ('0', 'false', 'no', 'off', 'disabled'):
+        return False
+    return default
+
+
+class ImAttachmentRollbackError(ValueError):
+    """附件缺失或完整性校验失败时触发文件+消息原子退回（HTTP 424），msg_parser 不动作，同会话严格队头保序等待。"""
+
+    def __init__(
+        self,
+        failed_files: list[dict],
+        *,
+        message_id: str = '',
+        session_id: str = '',
+        domain: str = '',
+        time_ms: int = 0,
+        message_seq: int = 0,
+    ) -> None:
+        super().__init__('ATTACHMENT_FILE_VERIFY_FAILED')
+        self.status = 424
+        self.failed_files = list(failed_files)
+        self.payload = {
+            'accepted': False,
+            'status': 'atomic_rollback',
+            'atomic_rollback': True,
+            'retryable': True,
+            'action': 'REUPLOAD_FILE_AND_RESEND_MESSAGE',
+            'error': 'ATTACHMENT_FILE_VERIFY_FAILED',
+            'failed_files': list(failed_files),
+            'message_id': message_id,
+            'session_id': session_id,
+            'domain': domain,
+            'time_ms': int(time_ms),
+            'message_seq': int(message_seq),
+        }
+
+
+def _attachment_only_result(message: dict, prev_state: dict | None, attachments: list[dict]) -> dict:
+    """只有语音/视频/文件、没有文字和图片的消息：落库留痕，不调用工作流，不改会话状态，不报错。"""
+    return {
+        'schema_version': 'spot-bond-context-1.0',
+        'message_id': message['message_id'],
+        'conversation_id': message['conversation_id'],
+        'version': (prev_state or {}).get('version', 0) if isinstance(prev_state, dict) else 0,
+        'processing_status': 'ok',
+        'message_intents': ['ATTACHMENT_ONLY'],
+        'message_analysis': {
+            'primary_intent': 'ATTACHMENT_ONLY',
+            'primary_intent_cn': '仅附件（暂不解析）',
+            'intents': ['ATTACHMENT_ONLY'],
+            'intents_cn': ['仅附件（暂不解析）'],
+            'target_inquiry_ids': [],
+            'target_quote_ids': [],
+            'target_fuzzy_inquiry_ids': [],
+            'attribution_level': 'NONE',
+            'attribution_reason': '消息只含附件，当前工作流不解析该格式',
+            'shorthand_recognitions': [],
+            'quote_count_in_message': 0,
+            'amendment_count_in_message': 0,
+            'deal_count_in_message': 0,
+            'needs_llm_fallback': False,
+            'llm_patch_allowed': False,
+            'gate_reasons': [],
+            'notices': [],
+        },
+        'message_items': [],
+        'quote_results': [],
+        'fuzzy_inquiry_results': [],
+        'current_results': [],
+        'final_results': [],
+        'amendment_results': [],
+        'deal_results': [],
+        'business_records': [],
+        'changes': [],
+        'issues': [],
+        'state': prev_state,
+    }
 from huaxia.es_sync_fuzzy import (
     EsFuzzyService,
     NoRedirectHandler,
@@ -69,6 +188,13 @@ from huaxia.integrations import (
     sign_webhook_payload,
     verify_webhook_signature,
 )
+from huaxia.parser_router import (
+    DOMAIN_TO_PARSER,
+    PARSER_TO_DOMAIN,
+    ParserMasterRouter,
+    RouteDecision,
+    normalize_parser_target,
+)
 from huaxia.persistence import (
     BatchIdConflictError,
     MessageIdConflictError,
@@ -76,6 +202,7 @@ from huaxia.persistence import (
     UnifiedRelationalStore,
     build_relational_store_from_env,
     epoch_ms_now,
+    image_meta_from_payload,
 )
 from huaxia.session_dispatcher import SessionParallelDispatcher, build_session_pair_id
 from huaxia.spot_bond_context import SPOT_INTENT_LABELS_CN
@@ -774,7 +901,7 @@ def _build_grounded_money_dsl_events(message: dict, state: dict, *, collateral_m
         return {'events': [{'event_type': 'collateral'}], 'collateral_items': col_items}
 
     # 提取通用有据要素
-    ACCT_PAT = r'([A-Za-z0-9\u4e00-\u9fff()（）-]{2,40}?(?:[0-9一二三四五六七八九十]+号|专户|产品|计划|基金|理财))'
+    ACCT_PAT = r'([A-Za-z0-9\u4e00-\u9fff()（）—–－-]{2,40}?(?:[0-9一二三四五六七八九十]+号|专户|产品|计划|基金|理财))'
     dir_val = ce._direction_from_source(message, 'sender')
     tenor_tokens = re.findall(r'隔夜|O/N|[1-9]\d*\s*(?:个月|[dDmM天日月])', raw, re.I)
     tenor_set = {ce._tenor(t) for t in tenor_tokens}
@@ -788,7 +915,7 @@ def _build_grounded_money_dsl_events(message: dict, state: dict, *, collateral_m
             r'这笔|上面|刚才|其余沿用|其他不动|改成|改为|改到|更正|调整|减到|减至|再?增加|再?减少|总计|合计|^好[，,\s].*发',
             raw,
         )
-        or (active and not is_new_inquiry_marker and not has_repo_verb and re.search(r'发(?:给)?' + ACCT_PAT, raw))
+        or (active and not is_new_inquiry_marker and not has_repo_verb and re.search(r'发(?:给)?\s*' + ACCT_PAT, raw))
     )
     if active and is_update_phrasing and not is_new_inquiry_marker:
         tgt = _resolve_target(raw)
@@ -812,6 +939,8 @@ def _build_grounded_money_dsl_events(message: dict, state: dict, *, collateral_m
                     upd_fields['our_account_raw'] = fa_acct
                 else:
                     upd_fields['counterparty_account_raw'] = fa_acct
+                if len(amts_all) == 1 and 'amount_wan' not in upd_fields:
+                    upd_fields['amount_wan'] = amts_all[0]
 
             if rates_all and re.search(r'利率|价格|改|更正|调', raw):
                 upd_fields['rate_pct'] = rates_all[-1]
@@ -860,27 +989,53 @@ def _build_grounded_money_dsl_events(message: dict, state: dict, *, collateral_m
     is_inventory_broadcast = bool(
         not m_init_acct
         and not m_send_acct
+        and not re.search(r'(?<!不)(?<!没)(?<!未)出给\s*', raw)
         and (
             re.search(r'继续出|还剩|单笔\s*\d|押券宽松|压券松|压券宽松|早~', raw)
             or (message.get('message_direction') == 'received' and '\n' in raw and has_repo_verb)
+            or (
+                message.get('message_direction') == 'received'
+                and re.match(r'^(?:早[~～\s,，]*)?(?:借|出)\s*(?:存单|利率|信用|国股|AAA|AA\+?)?\s*(?:隔夜|O/N|[1-9]\d*\s*(?:个月|[dDmM天日月]))', raw, re.I)
+                and not re.search(r'[?？]|吗|不$|给我|来\s*\d|收\s*\d', raw)
+            )
         )
     )
     if is_inventory_broadcast:
-        q_fields: dict = {}
-        if dir_val:
-            q_fields['funding_direction'] = dir_val
-        if tenor_val:
-            q_fields['tenor'] = tenor_val
-        if len(amts_all) == 1:
-            q_fields['amount_wan'] = amts_all[0]
-        if len(rates_all) == 1:
-            q_fields['rate_pct'] = rates_all[0]
-        ev = (
-            {'event_type': 'quote', 'fields': q_fields, 'field_sources': {k: [mid] for k in q_fields}}
-            if q_fields
-            else {'event_type': 'noop'}
-        )
-        return {'events': [ev], 'collateral_items': col_items} if collateral_mode else {'events': [ev]}
+        q_events: list[dict] = []
+        raw_q_lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if len(raw_q_lines) >= 2:
+            for q_ln in raw_q_lines:
+                ln_dir = ce._direction_from_source({**message, 'raw_text': q_ln}, 'sender') or dir_val
+                ln_tenors = {ce._tenor(t) for t in re.findall(r'隔夜|O/N|[1-9]\d*\s*(?:个月|[dDmM天日月])', q_ln, re.I)}
+                ln_amts = ce._amounts(q_ln)
+                ln_rates = ce._rates(q_ln)
+                qf_ln: dict = {}
+                if ln_dir:
+                    qf_ln['funding_direction'] = ln_dir
+                if len(ln_tenors) == 1:
+                    qf_ln['tenor'] = next(iter(ln_tenors))
+                if len(ln_amts) == 1:
+                    qf_ln['amount_wan'] = ln_amts[0]
+                if len(ln_rates) == 1:
+                    qf_ln['rate_pct'] = ln_rates[0]
+                if qf_ln:
+                    q_events.append({'event_type': 'quote', 'fields': qf_ln, 'field_sources': {k: [mid] for k in qf_ln}})
+        if not q_events:
+            q_fields: dict = {}
+            if dir_val:
+                q_fields['funding_direction'] = dir_val
+            if tenor_val:
+                q_fields['tenor'] = tenor_val
+            if len(amts_all) == 1:
+                q_fields['amount_wan'] = amts_all[0]
+            if len(rates_all) == 1:
+                q_fields['rate_pct'] = rates_all[0]
+            q_events = [
+                {'event_type': 'quote', 'fields': q_fields, 'field_sources': {k: [mid] for k in q_fields}}
+                if q_fields
+                else {'event_type': 'noop'}
+            ]
+        return {'events': q_events, 'collateral_items': col_items} if collateral_mode else {'events': q_events}
 
     open_fields: dict = {}
     if m_init_acct:
@@ -1083,7 +1238,7 @@ class DifyDslNodeExecutor:
         merge_node = 'imagemerge' if (prompt_node == 'imageprompt' and 'imagemerge' in self._mains) else 'textmerge'
         fin = self._call_node(
             merge_node,
-            model_output='{"events":[]}',
+            model_output='',
             message_json=p_out.get('message_json') or msg_json,
             state_json=prep['state_json'],
             master_data_json=prep.get('master_data_json', master_data_json),
@@ -2744,6 +2899,15 @@ class SessionEngineHub:
         start_background_workers: bool = False,
         journal_path: Path | None = None,
         logger: logging.Logger | None = None,
+        media_store: MediaStore | None = None,
+        llm_enabled: bool | None = None,
+        im_atomic_file_check: bool | None = None,
+        spot_engine_driver: str | None = None,
+        spot_parser_driver=None,
+        repo_engine_driver: str | None = None,
+        repo_parser_driver=None,
+        mq_publisher=None,
+        parser_router: ParserMasterRouter | None = None,
     ) -> None:
         self.logger = logger or logging.getLogger('huaxia.msg_receiver')
         self.max_workers = max(1, int(max_workers))
@@ -2752,6 +2916,7 @@ class SessionEngineHub:
         self._max_qidian_cache = max(64, int(max_qidian_cache))
         self.db_store = db_store
         self.source_auth = source_auth or SourceAuthRegistry.from_env()
+        self.parser_router = parser_router or ParserMasterRouter.from_env(source_auth=self.source_auth)
         norm_qmode = str(qidian_ingest_mode or 'sync').strip().lower()
         self.qidian_ingest_mode = 'async' if norm_qmode == 'async' else 'sync'
         self.upstream_webhook_secret = (upstream_webhook_secret or '').strip() or None
@@ -2764,13 +2929,80 @@ class SessionEngineHub:
             index_schema_path=_resolve_entity_index_schema_path(),
         )
         self.journal_path = journal_path
+        if media_store is None:
+            raw_media = (os.environ.get('MSG_RECEIVER_MEDIA_DIR') or '').strip()
+            if raw_media:
+                media_root = Path(raw_media) if Path(raw_media).is_absolute() else (ROOT / raw_media)
+            elif journal_path is not None:
+                media_root = Path(journal_path).parent / 'media'
+            else:
+                media_root = ROOT / 'outputs' / 'msg_receiver_runtime' / 'media'
+            media_store = MediaStore(
+                media_root,
+                max_bytes=_env_int('IM_FILE_MAX_BYTES', 100 * 1024 * 1024, 1, 150 * 1024 * 1024),
+                db_store=db_store,
+            )
+        self.media_store = media_store
+        # 外部 IM 单条消息：重排窗口（毫秒）、缺省业务域与附件原子退回校验开关
+        self.im_reorder_window_ms = _env_int('IM_REORDER_WINDOW_MS', 1500, 0, 60_000)
+        dflt_dom = (os.environ.get('IM_DEFAULT_DOMAIN') or 'spot_bond').strip().lower()
+        self.im_default_domain = dflt_dom if dflt_dom in ('spot_bond', 'money_market') else 'spot_bond'
+        self.im_atomic_file_check = (
+            _parse_bool_flag(os.environ.get('IM_ATOMIC_FILE_CHECK'), True)
+            if im_atomic_file_check is None
+            else bool(im_atomic_file_check)
+        )
+        self._llm_enabled_explicit = llm_enabled is not None or ('LLM_ENABLED' in os.environ)
+        self.llm_enabled = (
+            _parse_bool_flag(os.environ.get('LLM_ENABLED'), True)
+            if llm_enabled is None
+            else bool(llm_enabled)
+        )
         self.env_file_path = env_file_path
         self.ca_file = (ca_file or '').strip() or None
         self._journal_lock = threading.Lock()
         self._config_lock = threading.RLock()
+        self._tls = threading.local()
 
         clean_spot_url = validate_outbound_http_url(spot_dify_url, allow_empty=True).rstrip('/')
         clean_money_url = validate_outbound_http_url(money_dify_url, allow_empty=True).rstrip('/')
+
+        raw_spot_drv = (
+            spot_engine_driver
+            if spot_engine_driver is not None
+            else (os.environ.get('SPOT_ENGINE_DRIVER') or 'auto')
+        ).strip().lower()
+        if raw_spot_drv not in ('auto', 'msg_parser', 'bond_parser', 'dsl', 'dify_legacy'):
+            raise ValueError(f'INVALID_SPOT_ENGINE_DRIVER:{raw_spot_drv}')
+        if raw_spot_drv == 'dify_legacy' and not (clean_spot_url and (spot_dify_key or '').strip()):
+            raise ValueError('DIFY_LEGACY_REQUIRES_URL_AND_KEY:spot_bond')
+        self.spot_engine_driver = raw_spot_drv
+        self.spot_parser_driver = spot_parser_driver
+        if self.spot_engine_driver in ('msg_parser', 'bond_parser') and self.spot_parser_driver is None:
+            from huaxia.bond_parser import build_bond_parser_driver
+            self.spot_parser_driver = build_bond_parser_driver()
+
+        raw_repo_drv = (
+            repo_engine_driver
+            if repo_engine_driver is not None
+            else (os.environ.get('REPO_ENGINE_DRIVER') or 'auto')
+        ).strip().lower()
+        if raw_repo_drv not in ('auto', 'repo_parser', 'dsl', 'dify_legacy'):
+            raise ValueError(f'INVALID_REPO_ENGINE_DRIVER:{raw_repo_drv}')
+        if raw_repo_drv == 'dify_legacy' and not (clean_money_url and (money_dify_key or '').strip()):
+            raise ValueError('DIFY_LEGACY_REQUIRES_URL_AND_KEY:money_market')
+        self.repo_engine_driver = raw_repo_drv
+        self.repo_parser_driver = repo_parser_driver
+        if self.repo_engine_driver == 'repo_parser' and self.repo_parser_driver is None:
+            from huaxia.repo_parser import build_repo_parser_driver
+            self.repo_parser_driver = build_repo_parser_driver()
+
+        if mq_publisher is None:
+            from huaxia.mq_publisher import MqStagingPublisher
+            mq_publisher = MqStagingPublisher(db_store=self.db_store)
+        elif self.db_store is not None and getattr(mq_publisher, 'db_store', None) is None:
+            mq_publisher.db_store = self.db_store
+        self.mq_publisher = mq_publisher
 
         self.engine_mode = _normalize_mode(engine_mode, 'auto')
         self._workflow_cfg = {
@@ -2803,6 +3035,8 @@ class SessionEngineHub:
         self._qidian_inflight_batches: dict[tuple[str, str], tuple[str, threading.Event]] = {}
         self._qidian_inflight_messages: dict[str, str] = {}
         self._qidian_status: OrderedDict[str, dict] = OrderedDict()
+        self._im_session_barriers: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
+        self._im_inline_held: dict[tuple[str, str], list[tuple[int, int, str, str, dict]]] = {}
         self._metrics_lock = threading.Lock()
         self._active_sessions = 0
         self._peak_parallel_sessions = 0
@@ -2827,6 +3061,16 @@ class SessionEngineHub:
     def close(self) -> None:
         self._bg_coordinator.stop()
         self._dispatcher.close()
+        if getattr(self, 'spot_parser_driver', None) is not None and hasattr(self.spot_parser_driver, 'close'):
+            try:
+                self.spot_parser_driver.close()
+            except Exception:
+                pass
+        if getattr(self, 'repo_parser_driver', None) is not None and hasattr(self.repo_parser_driver, 'close'):
+            try:
+                self.repo_parser_driver.close()
+            except Exception:
+                pass
         if self.db_store is not None:
             self.db_store.close()
 
@@ -2851,6 +3095,20 @@ class SessionEngineHub:
                     account_domains=saved_rt.get('account_domains'),
                     default_domain=saved_rt.get('default_domain'),
                 )
+                self.parser_router.update_config(
+                    {
+                        'source_domains': saved_rt.get('source_domains'),
+                        'account_domains': saved_rt.get('account_domains'),
+                    }
+                )
+            saved_rc = self.db_store.load_config('router_config')
+            if isinstance(saved_rc, dict):
+                self.parser_router.update_config(saved_rc, source_auth=self.source_auth)
+            if not self._llm_enabled_explicit:
+                saved_wf = self.db_store.load_config('workflows_meta')
+                if isinstance(saved_wf, dict) and 'llm_enabled' in saved_wf:
+                    self.llm_enabled = _parse_bool_flag(saved_wf.get('llm_enabled'), self.llm_enabled)
+                    self._rebuild_workflow_runtimes()
         except Exception:
             self.logger.exception('[DB] failed to restore persisted runtime configs')
 
@@ -2871,6 +3129,23 @@ class SessionEngineHub:
             if disp:
                 self.parse_message(disp)
             self.db_store.finish_queued_qidian_message(claim, error=None)
+            return True
+        except ImAttachmentRollbackError as rbe:
+            req_fids = [str(f.get('file_id') or '') for f in rbe.failed_files if f.get('file_id')]
+            reason_s = 'ATTACHMENT_FILE_VERIFY_FAILED:' + ','.join(
+                f"{f.get('file_id') or '?'}:{f.get('reason') or 'VERIFY_FAILED'}" for f in rbe.failed_files
+            )
+            self.logger.warning(
+                '[ASYNC-PARSE-ROLLBACK] message_id=%s session=%s awaiting_file=%s',
+                claim.get('message_id'),
+                claim.get('session_id'),
+                reason_s,
+            )
+            self.db_store.transition_claimed_to_awaiting_file(
+                claim,
+                required_file_ids=req_fids,
+                reason=reason_s,
+            )
             return True
         except Exception as exc:
             err_s = f'{type(exc).__name__}:{exc}'
@@ -2919,6 +3194,9 @@ class SessionEngineHub:
                 if cfg['base_url']:
                     cfg['base_url'] = validate_outbound_http_url(cfg['base_url'], allow_empty=False).rstrip('/')
                 self._dsl_executors[dom] = get_or_compile_dsl_executor(cfg['dsl_path'], domain=dom)
+                if not self.llm_enabled:
+                    self._dify_clients[dom] = None
+                    continue
                 mode = cfg['mode']
                 has_remote = bool(cfg['base_url'] and cfg['api_key'])
                 if mode == 'dify' and not has_remote:
@@ -2949,10 +3227,11 @@ class SessionEngineHub:
                 cfg = self._workflow_cfg[dom]
                 client = self._dify_clients.get(dom)
                 dsl_exec = self._dsl_executors[dom]
-                active_driver = 'dify-http' if client is not None else 'dify-dsl'
+                active_driver = 'dify-http' if (self.llm_enabled and client is not None) else 'dify-dsl'
                 workflows[dom] = {
                     'domain': dom,
                     'mode': cfg['mode'],
+                    'llm_enabled': self.llm_enabled,
                     'active_driver': active_driver,
                     'base_url': cfg['base_url'],
                     'api_key_configured': bool(cfg['api_key']),
@@ -2963,6 +3242,7 @@ class SessionEngineHub:
                 }
             return {
                 'engine_mode': self.engine_mode,
+                'llm_enabled': self.llm_enabled,
                 'env_file': str(self.env_file_path) if self.env_file_path else '',
                 'workflows': workflows,
                 'spot_downstream_endpoints': self.pusher.stats_snapshot()['endpoints'],
@@ -2971,8 +3251,11 @@ class SessionEngineHub:
     def update_workflows_config(self, payload: dict) -> dict:
         with self._config_lock:
             backup_mode = self.engine_mode
+            backup_llm = self.llm_enabled
             backup_cfg = copy.deepcopy(self._workflow_cfg)
             try:
+                if 'llm_enabled' in payload and payload['llm_enabled'] is not None:
+                    self.llm_enabled = _parse_bool_flag(payload['llm_enabled'], self.llm_enabled)
                 if 'engine_mode' in payload and payload['engine_mode']:
                     self.engine_mode = _normalize_mode(str(payload['engine_mode']), self.engine_mode)
                 wf_in = payload.get('workflows') or {}
@@ -3015,6 +3298,7 @@ class SessionEngineHub:
                     persist_env_updates(
                         self.env_file_path,
                         {
+                            'LLM_ENABLED': 'true' if self.llm_enabled else 'false',
                             'ENGINE_MODE': self.engine_mode,
                             'DIFY_SPOT_BOND_MODE': sc['mode'],
                             'DIFY_SPOT_BOND_BASE_URL': sc['base_url'],
@@ -3032,6 +3316,7 @@ class SessionEngineHub:
                     )
             except Exception:
                 self.engine_mode = backup_mode
+                self.llm_enabled = backup_llm
                 self._workflow_cfg = backup_cfg
                 self._rebuild_workflow_runtimes()
                 raise
@@ -3040,6 +3325,7 @@ class SessionEngineHub:
             snap_out = self.workflows_config_snapshot()
             if self.db_store is not None:
                 self.db_store.save_config('workflows_meta', {
+                    'llm_enabled': self.llm_enabled,
                     'engine_mode': self.engine_mode,
                     'spot_mode': self._workflow_cfg['spot_bond']['mode'],
                     'money_mode': self._workflow_cfg['money_market']['mode'],
@@ -3132,10 +3418,149 @@ class SessionEngineHub:
                 self._sessions.popitem(last=False)
             return sess
 
+    def _lookup_sticky_session_domain(self, candidate_session_ids: list[str]) -> str | None:
+        """查询给定候选 session_id 在内存或数据库中已有的活跃会话域（优先有活跃询价的会话，其次最近更新会话）。"""
+        hits: list[tuple[int, str, str]] = []
+        with self._registry_lock:
+            for sid in candidate_session_ids:
+                for dom in ('spot_bond', 'money_market'):
+                    sess = self._sessions.get((dom, sid))
+                    if sess is not None and int(sess.get('total_turns') or 0) > 0:
+                        st = sess.get('state') if isinstance(sess.get('state'), dict) else {}
+                        has_open = int(any(
+                            isinstance(i, dict) and i.get('status') not in ('cancelled', 'filled', 'expired')
+                            for i in (st.get('inquiries') or [])
+                        ))
+                        hits.append((has_open, str(sess.get('updated_at') or ''), dom))
+        if not hits and self.db_store is not None:
+            for sid in candidate_session_ids:
+                for dom in ('spot_bond', 'money_market'):
+                    try:
+                        loaded = self.db_store.load_session(dom, sid, max_turns=1)
+                    except Exception:
+                        loaded = None
+                    if loaded is not None and int(loaded.get('total_turns') or 0) > 0:
+                        st = loaded.get('state') if isinstance(loaded.get('state'), dict) else {}
+                        has_open = int(any(
+                            isinstance(i, dict) and i.get('status') not in ('cancelled', 'filled', 'expired')
+                            for i in (st.get('inquiries') or [])
+                        ))
+                        hits.append((has_open, str(loaded.get('updated_at') or ''), dom))
+        if not hits:
+            return None
+        hits.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return hits[0][2]
+
+    def decide_parser_route(
+        self,
+        *,
+        explicit_parser: str | None = None,
+        explicit_domain: str | None = None,
+        collector_id: str | None = None,
+        source_id: str | None = None,
+        account_id: str | None = None,
+        our_party: str | None = None,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        group_id: str | None = None,
+        group_name: str | None = None,
+        peer_id: str | None = None,
+        peer_name: str | None = None,
+        raw_text: str | None = None,
+        fallback_domain: str | None = None,
+    ) -> RouteDecision:
+        """总控路由入口：同步结合席位静态路由表（含 DB `hx_collector_sources`）、会话粘性与内容分类器裁决 bond_parser / repo_parser。"""
+        sa_snap = self.source_auth.routing_snapshot()
+        src_doms = sa_snap.get('source_domains') or {}
+        acc_doms = sa_snap.get('account_domains') or {}
+        if src_doms or acc_doms:
+            with self.parser_router._lock:
+                for k, v in src_doms.items():
+                    if k not in self.parser_router._collector_routes:
+                        nt = normalize_parser_target(v)
+                        if nt:
+                            self.parser_router._collector_routes[k] = nt
+                for k, v in acc_doms.items():
+                    if k not in self.parser_router._account_routes:
+                        nt = normalize_parser_target(v)
+                        if nt:
+                            self.parser_router._account_routes[k] = nt
+
+        if self.db_store is not None and not explicit_parser and not (explicit_domain and str(explicit_domain).strip().lower() != 'auto'):
+            for s_cand in (collector_id, source_id):
+                if s_cand:
+                    db_dom = self.db_store.get_collector_source_domain(str(s_cand))
+                    if db_dom in ('spot_bond', 'money_market'):
+                        return RouteDecision(
+                            target_parser=DOMAIN_TO_PARSER[db_dom],
+                            domain=db_dom,
+                            matched_layer='L2_COLLECTOR',
+                            reason=f'采集端 {s_cand} 命中数据库席位路由配置 -> {DOMAIN_TO_PARSER[db_dom]}',
+                            collector_id=str(collector_id or source_id or 'direct'),
+                            confidence=1.0,
+                        )
+        return self.parser_router.decide(
+            explicit_parser=explicit_parser,
+            explicit_domain=explicit_domain,
+            collector_id=collector_id,
+            source_id=source_id,
+            account_id=account_id,
+            our_party=our_party,
+            session_id=session_id,
+            conversation_id=conversation_id,
+            group_id=group_id,
+            group_name=group_name,
+            peer_id=peer_id,
+            peer_name=peer_name,
+            raw_text=raw_text,
+            fallback_domain=fallback_domain,
+            session_lookup_fn=self._lookup_sticky_session_domain,
+        )
+
     def normalize_inbound_message(self, payload: dict) -> tuple[str, str, dict]:
-        domain = str(payload.get('domain') or 'spot_bond').strip().lower()
-        if domain not in ('spot_bond', 'money_market'):
-            raise ValueError(f'UNSUPPORTED_DOMAIN:{domain}')
+        raw_dom_in = str(payload.get('domain') or '').strip().lower()
+        raw_tp_in = payload.get('target_parser') if payload.get('target_parser') is not None else payload.get('parser')
+        raw_cid_in = str(payload.get('collector_id') or payload.get('source_id') or '').strip() or None
+        raw_txt_preview = str(payload.get('raw_text') if payload.get('raw_text') is not None else (payload.get('content') or '')).strip()
+        raw_sid_preview = str(payload.get('session_id') or '').strip()
+        raw_conv_preview = str(payload.get('conversation_id') or '').strip()
+        raw_our_preview = str(payload.get('our_party') or payload.get('source_account_id') or '').strip() or None
+        raw_peer_preview = str(payload.get('counterparty') or payload.get('counterparty_name') or '').strip() or None
+
+        pre_decision = payload.get('route_decision') if isinstance(payload.get('route_decision'), dict) else None
+        if raw_dom_in and raw_dom_in not in ('spot_bond', 'money_market', 'auto'):
+            raise ValueError(f'UNSUPPORTED_DOMAIN:{raw_dom_in}')
+        if raw_tp_in is not None and normalize_parser_target(raw_tp_in, allow_auto=True) is None:
+            raise ValueError(f'UNSUPPORTED_PARSER_TARGET:{raw_tp_in}')
+
+        if pre_decision and pre_decision.get('domain') in ('spot_bond', 'money_market'):
+            domain = pre_decision['domain']
+        elif raw_dom_in == 'auto' or raw_tp_in is not None or (not raw_dom_in and raw_cid_in is not None):
+            dec = self.decide_parser_route(
+                explicit_parser=str(raw_tp_in) if raw_tp_in is not None else None,
+                explicit_domain=raw_dom_in or None,
+                collector_id=raw_cid_in,
+                source_id=raw_cid_in,
+                account_id=raw_our_preview,
+                our_party=raw_our_preview,
+                session_id=raw_sid_preview or raw_conv_preview or (build_session_pair_id(raw_our_preview, raw_peer_preview) if (raw_our_preview and raw_peer_preview) else None),
+                conversation_id=raw_conv_preview or raw_sid_preview or None,
+                peer_name=raw_peer_preview,
+                raw_text=raw_txt_preview,
+                fallback_domain='spot_bond',
+            )
+            domain = dec.domain
+            pre_decision = dec.to_dict()
+        else:
+            domain = raw_dom_in or 'spot_bond'
+            pre_decision = RouteDecision(
+                target_parser=DOMAIN_TO_PARSER[domain],
+                domain=domain,
+                matched_layer='L1_EXPLICIT' if raw_dom_in else 'L7_DEFAULT',
+                reason=f'请求指定 domain={domain} -> {DOMAIN_TO_PARSER[domain]}' if raw_dom_in else f'默认直连接口兜底 -> {DOMAIN_TO_PARSER[domain]}',
+                collector_id=raw_cid_in or 'direct',
+                confidence=1.0,
+            ).to_dict()
         default_our = '华夏资金交易员' if domain == 'money_market' else '我方交易员'
         default_peer = '对手方资金台' if domain == 'money_market' else '对手方经纪商'
         our_party = str(payload.get('our_party') or payload.get('source_account_id') or default_our).strip() or default_our
@@ -3157,13 +3582,13 @@ class SessionEngineHub:
             direction = 'sent'
 
         raw_ctype = str(payload.get('content_type') or 'text').strip().lower()
-        if raw_ctype not in ('text', 'image', 'mixed'):
+        if raw_ctype not in ('text', 'image', 'mixed', 'file'):
             raise ValueError(f'MESSAGE_CONTENT_TYPE_INVALID:{raw_ctype}')
         orig_imgs = payload.get('original_images') if isinstance(payload.get('original_images'), list) else []
         raw_text = str(payload.get('raw_text') if payload.get('raw_text') is not None else (payload.get('content') or '')).strip()
         if orig_imgs and raw_ctype == 'text':
             raw_ctype = 'mixed' if raw_text else 'image'
-        if not raw_text and raw_ctype not in ('image', 'mixed'):
+        if not raw_text and raw_ctype not in ('image', 'mixed', 'file'):
             raise ValueError('MESSAGE_CONTENT_EMPTY')
 
         if isinstance(payload.get('images_present'), bool):
@@ -3201,10 +3626,50 @@ class SessionEngineHub:
             msg['reply_to_message_id'] = str(payload['reply_to_message_id']).strip()
         if payload.get('reply_reference') is not None:
             msg['reply_reference'] = payload['reply_reference']
+        snap = payload.get('reply_snapshot')
+        if snap is not None:
+            if not isinstance(snap, dict):
+                raise ValueError('REPLY_SNAPSHOT_INVALID')
+            snap_text = snap.get('raw_text', '')
+            if not isinstance(snap_text, str) or len(snap_text) > 16000:
+                raise ValueError('REPLY_SNAPSHOT_TEXT_INVALID')
+            snap_type = snap.get('content_type') or 'text'
+            if snap_type not in ('text', 'image', 'mixed'):
+                raise ValueError('REPLY_SNAPSHOT_TYPE_INVALID')
+            snap_dir = snap.get('message_direction') or ''
+            if snap_dir not in ('', 'sent', 'received'):
+                raise ValueError('REPLY_SNAPSHOT_DIRECTION_INVALID')
+            msg['reply_snapshot'] = {
+                'message_id': str(snap.get('message_id') or '').strip(),
+                'raw_text': snap_text,
+                'content_type': snap_type,
+                'message_direction': snap_dir,
+                'message_time': str(snap.get('message_time') or ''),
+            }
+        vision = payload.get('vision')
+        if vision is not None:
+            if vision not in ('on', 'off', 'auto'):
+                raise ValueError('VISION_MODE_INVALID')
+            msg['vision'] = vision
         if isinstance(payload.get('source_sequence'), int) and not isinstance(payload.get('source_sequence'), bool):
             msg['source_sequence'] = payload['source_sequence']
         if isinstance(payload.get('source_text_complete'), bool):
             msg['source_text_complete'] = payload['source_text_complete']
+        if isinstance(payload.get('attachments'), list):
+            msg['attachments'] = [
+                {
+                    k: a.get(k)
+                    for k in ('type', 'file_id', 'sha256', 'name', 'mime', 'size', 'status', 'verified')
+                    if a.get(k) is not None
+                }
+                for a in payload['attachments'] if isinstance(a, dict)
+            ]
+        if isinstance(payload.get('im'), dict):
+            msg['im'] = dict(payload['im'])
+        if raw_cid_in:
+            msg['collector_id'] = raw_cid_in
+        if pre_decision is not None:
+            msg['route_decision'] = pre_decision
         return domain, session_id, msg
 
     @staticmethod
@@ -3230,13 +3695,63 @@ class SessionEngineHub:
         history: list[dict],
         *,
         image_paths: list[dict] | None = None,
+        verified_files: list[dict] | None = None,
+        llm_enabled_override: bool | None = None,
     ) -> tuple[dict, str]:
         with self._config_lock:
-            client = self._dify_clients.get('spot_bond')
+            eff_llm = self.llm_enabled if llm_enabled_override is None else (self.llm_enabled and bool(llm_enabled_override))
+            spot_mode = self._workflow_cfg['spot_bond']['mode']
+            client = self._dify_clients.get('spot_bond') if eff_llm else None
             dsl_exec = self._dsl_executors['spot_bond']
-        if client is not None:
-            parsed, proof = client.parse(message, prev_state or {}, history[-16:], image_paths=image_paths)
-            return parsed, f"dify-http:{proof.get('workflow_run_id', '')}"
+            spot_drv = self.spot_engine_driver
+            sp_driver = self.spot_parser_driver
+        self._last_dispatched_files = list(verified_files or [])
+        self._tls.last_parser_meta = None
+
+        use_bond_parser = spot_drv in ('msg_parser', 'bond_parser') or (
+            spot_drv == 'auto'
+            and bool((os.environ.get('BOND_PARSER_URL') or os.environ.get('BOND_PARSER_DRIVER') or '').strip())
+        )
+        if use_bond_parser:
+            if sp_driver is None:
+                from huaxia.bond_parser import build_bond_parser_driver
+                sp_driver = build_bond_parser_driver()
+                self.spot_parser_driver = sp_driver
+            opts = {} if eff_llm else {'llm_policy': {k: 'off' for k in ('residual_slots', 'speech_act', 'quote_residual', 'vision', 'review')}}
+            msg_for_parser = dict(message)
+            if image_paths and isinstance(image_paths[0], dict) and image_paths[0].get('bytes') and 'image_bytes' not in msg_for_parser:
+                msg_for_parser['image_bytes'] = image_paths[0]['bytes']
+            mp_resp = sp_driver.parse(msg_for_parser, prev_state or {}, history[-16:], options=opts or None)
+            trace = dict(mp_resp.parser_trace or {})
+            flags = [f if isinstance(f, dict) else f.to_dict() for f in (mp_resp.review_flags or [])]
+            rev_status = 'pending' if getattr(mp_resp, 'review_pending', False) else ('flagged' if flags else '')
+            if hasattr(mp_resp, 'engine_out'):
+                engine_out = dict(mp_resp.engine_out)
+                exec_tag = str(getattr(mp_resp, 'exec_tag', '') or f"msg-parser:{trace.get('driver', 'embedded')}:{trace.get('rule_version', 'spot-rules-2.0')}")
+            else:
+                engine_out = dict(mp_resp.result)
+                engine_out['state'] = mp_resp.state
+                drv_mode = str(trace.get('driver') or getattr(sp_driver, 'mode', 'embedded'))
+                rule_ver = str(trace.get('rule_version') or 'spot-rules-2.0')
+                exec_tag = f'msg-parser:{drv_mode}:{rule_ver}'
+            self._tls.last_parser_meta = {
+                'service': 'bond_parser',
+                'parser_trace': trace,
+                'review_flags': flags,
+                'review_status': rev_status,
+                'fast_path': bool(trace.get('fast_path', True)),
+                'business_rows': getattr(mp_resp, 'business_rows', None),
+            }
+            return engine_out, exec_tag
+
+        if spot_drv != 'dsl' and client is not None:
+            try:
+                parsed, proof = client.parse(message, prev_state or {}, history[-16:], image_paths=image_paths)
+                return parsed, f"dify-http:{proof.get('workflow_run_id', '')}"
+            except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError) as exc:
+                if spot_mode == 'dify' or spot_drv == 'dify_legacy':
+                    raise
+                self.logger.warning('[SPOT-FALLBACK] Dify HTTP failed (%s), falling back to deterministic DSL rules', exc)
         return dsl_exec.execute_spot_bond(message, prev_state, history)
 
     def _run_money_engine(
@@ -3246,14 +3761,66 @@ class SessionEngineHub:
         history: list[dict],
         *,
         image_paths: list[dict] | None = None,
+        verified_files: list[dict] | None = None,
+        llm_enabled_override: bool | None = None,
     ) -> tuple[dict, str]:
         with self._config_lock:
-            client = self._dify_clients.get('money_market')
+            eff_llm = self.llm_enabled if llm_enabled_override is None else (self.llm_enabled and bool(llm_enabled_override))
+            money_mode = self._workflow_cfg['money_market']['mode']
+            client = self._dify_clients.get('money_market') if eff_llm else None
             dsl_exec = self._dsl_executors['money_market']
-        if client is not None:
-            parsed, proof = client.parse(message, prev_state or {}, history[-16:], image_paths=image_paths)
-            return parsed, f"dify-http:{proof.get('workflow_run_id', '')}"
-        return dsl_exec.execute_money_market(message, prev_state, history)
+            repo_drv = self.repo_engine_driver
+            rp_driver = self.repo_parser_driver
+        self._last_dispatched_files = list(verified_files or [])
+        self._tls.last_parser_meta = None
+
+        use_repo_parser = repo_drv == 'repo_parser' or (
+            repo_drv == 'auto'
+            and bool((os.environ.get('REPO_PARSER_URL') or os.environ.get('REPO_PARSER_DRIVER') or '').strip())
+        )
+        if use_repo_parser:
+            if rp_driver is None:
+                from huaxia.repo_parser import build_repo_parser_driver
+                rp_driver = build_repo_parser_driver()
+                self.repo_parser_driver = rp_driver
+            opts = {'llm_enabled': bool(eff_llm)}
+            rp_resp = rp_driver.parse(message, prev_state or {}, history[-16:], options=opts)
+            trace = dict(rp_resp.parser_trace or {})
+            flags = [f if isinstance(f, dict) else f.to_dict() for f in (rp_resp.review_flags or [])]
+            rev_status = 'flagged' if flags else ''
+            engine_out = dict(rp_resp.result)
+            engine_out['state'] = rp_resp.state
+            drv_mode = str(trace.get('driver') or getattr(rp_driver, 'mode', 'embedded'))
+            rule_ver = str(trace.get('rule_version') or 'repo-rules-2.0')
+            exec_tag = f'repo-parser:{drv_mode}:{rule_ver}'
+            self._tls.last_parser_meta = {
+                'service': 'repo_parser',
+                'parser_trace': trace,
+                'review_flags': flags,
+                'review_status': rev_status,
+                'fast_path': bool(trace.get('fast_path', True)),
+                'business_rows': getattr(rp_resp, 'business_rows', None),
+            }
+            return engine_out, exec_tag
+
+        prev_deals = copy.deepcopy((prev_state or {}).get('deals') or []) if isinstance(prev_state, dict) else []
+        prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
+        if repo_drv != 'dsl' and client is not None:
+            try:
+                parsed, proof = client.parse(message, prev_state or {}, history[-16:], image_paths=image_paths)
+                if isinstance(parsed.get('state'), dict):
+                    from huaxia.repo_parser.rules import sync_repo_deals
+                    sync_repo_deals(parsed['state'], parsed, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+                return parsed, f"dify-http:{proof.get('workflow_run_id', '')}"
+            except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError) as exc:
+                if money_mode == 'dify' or repo_drv == 'dify_legacy':
+                    raise
+                self.logger.warning('[MONEY-FALLBACK] Dify HTTP failed (%s), falling back to deterministic DSL rules', exc)
+        out_res, out_tag = dsl_exec.execute_money_market(message, prev_state, history)
+        if isinstance(out_res.get('state'), dict):
+            from huaxia.repo_parser.rules import sync_repo_deals
+            sync_repo_deals(out_res['state'], out_res, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+        return out_res, out_tag
 
     def _select_money_date_bucket(self, sess: dict, message: dict) -> tuple[str, dict | None, list[dict]]:
         bdate = _scope_date(message)
@@ -3274,8 +3841,17 @@ class SessionEngineHub:
         return target_bdate, states_by_date.get(target_bdate), list(histories_by_date.get(target_bdate, ()))
 
     def parse_message(self, payload: dict) -> dict:
+        req_llm_override = (
+            _parse_bool_flag(payload.get('llm_enabled'), True)
+            if 'llm_enabled' in payload and payload.get('llm_enabled') is not None
+            else None
+        )
+        if isinstance(payload.get('attachments'), list):
+            payload = self._materialize_attachments(payload)
+        verified_files = payload.get('verified_files') if isinstance(payload.get('verified_files'), list) else None
         domain, session_id, message = self.normalize_inbound_message(payload)
         avail_images = self._extract_available_images(payload)
+        image_meta = image_meta_from_payload(payload.get('original_images'))
         sess = self._get_or_create_session(
             domain,
             session_id,
@@ -3309,14 +3885,48 @@ class SessionEngineHub:
                     active_now,
                     message['raw_text'][:100],
                 )
-                if domain == 'spot_bond':
-                    engine_out, exec_tag = self._run_spot_engine(message, prev_state, active_history, image_paths=avail_images)
+                if message.get('content_type') == 'file':
+                    # 只有语音/视频/文件：当前工作流不支持该格式，只留痕不解析、不报错
+                    engine_out = _attachment_only_result(message, prev_state, message.get('attachments') or [])
+                    exec_tag = 'attachment-only'
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self._annotate_im_message(sess, message, engine_out)
+                    ui_view = (build_spot_ui_view if domain == 'spot_bond' else build_money_ui_view)(message, engine_out, elapsed_ms)
+                elif domain == 'spot_bond':
+                    with self._config_lock:
+                        eff_llm = self.llm_enabled if req_llm_override is None else (self.llm_enabled and req_llm_override)
+                        using_dify = bool(eff_llm and self._dify_clients.get('spot_bond') is not None)
+                    eff_vision = self._effective_spot_vision(message, avail_images, using_dify)
+                    if eff_vision is not None:
+                        message['vision'] = eff_vision
+                    if eff_vision == 'off':
+                        avail_images = None
+                    reply_ctx = self._build_reply_context(domain, session_id, sess, message)
+                    if reply_ctx is not None:
+                        message['reply_context'] = reply_ctx
+                    engine_out, exec_tag = self._run_spot_engine(
+                        message,
+                        prev_state,
+                        active_history,
+                        image_paths=avail_images,
+                        verified_files=verified_files,
+                        llm_enabled_override=req_llm_override,
+                    )
+                    self._annotate_im_message(sess, message, engine_out)
                     es_resolved = self.es_service.resolve_corpus_entities('spot_bond', message, engine_out)
                     engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     ui_view = build_spot_ui_view(message, engine_out, elapsed_ms, es_entities=es_resolved)
                 else:
-                    engine_out, exec_tag = self._run_money_engine(message, prev_state, active_history, image_paths=avail_images)
+                    engine_out, exec_tag = self._run_money_engine(
+                        message,
+                        prev_state,
+                        active_history,
+                        image_paths=avail_images,
+                        verified_files=verified_files,
+                        llm_enabled_override=req_llm_override,
+                    )
+                    self._annotate_im_message(sess, message, engine_out)
                     es_resolved = self.es_service.resolve_corpus_entities('money_market', message, engine_out)
                     engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -3337,6 +3947,8 @@ class SessionEngineHub:
                         'raw_text': message['raw_text'],
                         'source_text_complete': bool(message.get('source_text_complete', True)),
                     }
+                    if message.get('reply_to_message_id'):
+                        hist_item['reply_to_message_id'] = message['reply_to_message_id']
                     if domain == 'money_market':
                         states_by_date = sess['states_by_date']
                         histories_by_date = sess['histories_by_date']
@@ -3368,6 +3980,48 @@ class SessionEngineHub:
                 ui_view['execution_engine'] = exec_tag
                 public_engine = {k: v for k, v in engine_out.items() if k != 'state'}
                 sess_epoch = sess.get('session_epoch') or ''
+                p_meta = getattr(self._tls, 'last_parser_meta', None)
+                self._tls.last_parser_meta = None
+
+                p_trace = p_meta.get('parser_trace') if isinstance(p_meta, dict) else None
+                p_flags = p_meta.get('review_flags') if isinstance(p_meta, dict) else None
+                p_rev_status = str(p_meta.get('review_status') or '') if isinstance(p_meta, dict) else ''
+                if isinstance(p_meta, dict):
+                    fast_flag = bool(p_meta.get('fast_path', True))
+                else:
+                    fast_flag = not str(exec_tag).startswith('dify-http:')
+
+                route_dec_obj = message.get('route_decision') if isinstance(message.get('route_decision'), dict) else {
+                    'target_parser': DOMAIN_TO_PARSER[domain],
+                    'domain': domain,
+                    'matched_layer': 'L7_DEFAULT',
+                    'reason': f'分发至 {DOMAIN_TO_PARSER[domain]}',
+                    'collector_id': str(message.get('collector_id') or 'direct'),
+                    'confidence': 1.0,
+                    'signals': [],
+                }
+                if isinstance(p_trace, dict) and 'route_decision' not in p_trace:
+                    p_trace = {**p_trace, 'route_decision': route_dec_obj}
+
+                if isinstance(p_meta, dict) and p_meta.get('business_rows') is not None:
+                    b_rows = list(p_meta['business_rows'])
+                elif domain == 'spot_bond':
+                    from huaxia.bond_parser.business_view import build_bond_business_rows
+                    b_rows = build_bond_business_rows(
+                        engine_out,
+                        message=message,
+                        parser_trace=p_trace or {'fast_path': fast_flag},
+                        review_flags=p_flags,
+                        fuzzy_service=self.es_service,
+                    )
+                else:
+                    from huaxia.repo_parser.business_view import build_repo_business_rows
+                    b_rows = build_repo_business_rows(
+                        engine_out,
+                        message=message,
+                        parser_trace=p_trace or {'fast_path': fast_flag},
+                        review_flags=p_flags,
+                    )
 
                 route_payloads = self.pusher.build_route_payloads(
                     domain,
@@ -3417,7 +4071,31 @@ class SessionEngineHub:
                         engine_result=public_engine,
                         occurred_at_ms=occ_ms,
                         outbox_drafts=outbox_drafts,
+                        images=image_meta,
+                        parser_trace=p_trace,
+                        review_flags=p_flags,
+                        review_status=p_rev_status,
                     )
+
+                mq_rec = None
+                if self.mq_publisher is not None and engine_out.get('processing_status') != 'security_blocked':
+                    try:
+                        mq_rec = self.mq_publisher.stage_parsed_turn(
+                            domain=domain,
+                            session_id=session_id,
+                            session_epoch=sess_epoch,
+                            turn_no=turn_no,
+                            message=message,
+                            engine_result=engine_out,
+                            business_rows=b_rows,
+                            fast_path=fast_flag,
+                            risk_flags=list(p_flags or []),
+                            execution_engine=exec_tag,
+                            collector_id=str(route_dec_obj.get('collector_id') or message.get('collector_id') or ''),
+                            route_decision=route_dec_obj,
+                        )
+                    except Exception:
+                        self.logger.exception('[MQ-STAGE] failed to stage parsed turn')
 
                 deliveries = self.pusher.push_for_message(
                     domain,
@@ -3430,15 +4108,33 @@ class SessionEngineHub:
                     route_payloads=route_payloads,
                 )
 
+                parser_digest = {
+                    'service': 'bond_parser' if domain == 'spot_bond' else 'repo_parser',
+                    'target_parser': DOMAIN_TO_PARSER[domain],
+                    'driver': str((p_trace or {}).get('driver') or exec_tag.split(':', 1)[0]),
+                    'fast_path': fast_flag,
+                    'fast_path_label': '纯规则直出' if fast_flag else '大模型辅助',
+                    'risk_flags': list(p_flags or []),
+                    'review_status': p_rev_status,
+                    'route_decision': route_dec_obj,
+                }
+
                 turn_record = {
                     'turn_no': turn_no,
                     'domain': domain,
+                    'target_parser': DOMAIN_TO_PARSER[domain],
+                    'route_decision': route_dec_obj,
                     'session_id': session_id,
+                    'session_epoch': sess_epoch,
                     'execution_engine': exec_tag,
                     'message': message,
                     'ui_view': ui_view,
                     'downstream_deliveries': deliveries,
                     'engine_result': public_engine,
+                    'parser': parser_digest,
+                    'business_rows': b_rows,
+                    'risk_flags': list(p_flags or []),
+                    'mq_event_id': mq_rec['event_id'] if mq_rec else '',
                 }
                 sess['turns'].append(turn_record)
                 if len(sess['turns']) > self._max_turns_per_session:
@@ -3475,6 +4171,221 @@ class SessionEngineHub:
                 with self._metrics_lock:
                     self._active_sessions -= 1
                     self._total_parsed += 1
+
+    def _verify_attachments_list(self, attachments: list[dict]) -> tuple[list[dict], list[dict]]:
+        """逐个严格校验附件完整性（sha256、字节大小、磁盘实体非空），返回 (verified_records, failed_files)。"""
+        verified_records: list[dict] = []
+        failed_files: list[dict] = []
+        for idx, att in enumerate(attachments):
+            if not isinstance(att, dict):
+                continue
+            fid = str(att.get('file_id') or '')
+            if self.media_store is None:
+                failed_files.append({
+                    'index': idx,
+                    'type': str(att.get('type') or 'file'),
+                    'file_id': fid,
+                    'name': str(att.get('name') or ''),
+                    'reason': 'MEDIA_STORE_UNAVAILABLE',
+                    'corrupted_purged': False,
+                })
+                continue
+            ver = self.media_store.verify(fid)
+            if not ver.get('ok'):
+                failed_files.append({
+                    'index': idx,
+                    'type': str(att.get('type') or 'file'),
+                    'file_id': fid,
+                    'name': str(att.get('name') or ''),
+                    'reason': str(ver.get('reason') or 'FILE_VERIFY_FAILED'),
+                    'corrupted_purged': bool(ver.get('corrupted_purged', False)),
+                })
+            else:
+                verified_records.append(ver)
+        return verified_records, failed_files
+
+    def _materialize_attachments(self, payload: dict) -> dict:
+        """消费时按 file_id 严格校验并加载附件，确保文件与消息同时完整送达 msg_parser。
+
+        - 默认开启 IM_ATOMIC_FILE_CHECK=1：任何附件缺失或 sha256/大小校验失败即触发原子退回，
+          清理损坏文件并抛 ImAttachmentRollbackError，msg_parser 绝不执行；
+        - 校验通过时：图片同步注入 original_images，所有附件完整字节+元数据同步注入 verified_files。
+        """
+        out = dict(payload)
+        atts: list[dict] = []
+        images: list[dict] = []
+        verified_files: list[dict] = []
+        failed_files: list[dict] = []
+        raw_atts = [a for a in (payload.get('attachments') or []) if isinstance(a, dict)]
+        for idx, att in enumerate(raw_atts):
+            item = dict(att)
+            fid = item.get('file_id')
+            ver = self.media_store.verify(fid) if self.media_store is not None else {'ok': False, 'reason': 'MEDIA_STORE_UNAVAILABLE'}
+            if ver.get('ok'):
+                meta = ver['meta']
+                raw = ver['bytes']
+                item['status'] = 'available'
+                item['verified'] = True
+                item['sha256'] = ver['sha256']
+                item['mime'] = meta.get('mime') or item.get('mime') or ''
+                item['size'] = ver['size']
+                item['name'] = item.get('name') or meta.get('name') or ''
+                verified_files.append({
+                    'file_id': ver['file_id'],
+                    'sha256': ver['sha256'],
+                    'type': item.get('type') or meta.get('type') or 'file',
+                    'name': item['name'],
+                    'mime': item['mime'],
+                    'size_bytes': ver['size'],
+                    'storage_path': meta.get('storage_path') or '',
+                    'bytes': raw,
+                })
+                if item.get('type') == 'image':
+                    images.append({
+                        'status': 'available',
+                        'data_base64': base64.b64encode(raw).decode('ascii'),
+                        'sha256': ver['sha256'],
+                        'size_bytes': ver['size'],
+                        'media_type': item['mime'],
+                    })
+            else:
+                failed_files.append({
+                    'index': idx,
+                    'type': str(item.get('type') or 'file'),
+                    'file_id': str(fid or ''),
+                    'name': str(item.get('name') or ''),
+                    'reason': str(ver.get('reason') or 'FILE_NOT_UPLOADED'),
+                    'corrupted_purged': bool(ver.get('corrupted_purged', False)),
+                })
+                item['status'] = 'missing'
+                item['verified'] = False
+                if item.get('type') == 'image':
+                    images.append({'status': 'missing_original', 'reason': str(ver.get('reason') or 'file_not_uploaded').lower()})
+            atts.append(item)
+        if failed_files and self.im_atomic_file_check:
+            im_meta = payload.get('im') if isinstance(payload.get('im'), dict) else {}
+            raise ImAttachmentRollbackError(
+                failed_files,
+                message_id=str(im_meta.get('message_id') or payload.get('message_id') or ''),
+                session_id=str(payload.get('session_id') or payload.get('conversation_id') or ''),
+                domain=str(payload.get('domain') or ''),
+                time_ms=int(im_meta.get('time_ms') or 0),
+                message_seq=int(im_meta.get('message_seq') or payload.get('source_sequence') or 0),
+            )
+        out['attachments'] = atts
+        if images:
+            out['original_images'] = images
+        if verified_files:
+            out['verified_files'] = verified_files
+        return out
+
+    def _annotate_im_message(self, sess: dict, message: dict, engine_out: dict) -> None:
+        """外部 IM 消息：迟到标记（MESSAGE_OUT_OF_ORDER）与不支持附件的 notice（ATTACHMENT_NOT_PARSED）。"""
+        im = message.get('im') if isinstance(message.get('im'), dict) else None
+        if im is None:
+            return
+        mid = str(message.get('message_id') or '')
+        key = (int(im.get('time_ms') or 0), int(im.get('message_seq') or 0))
+        last = sess.get('im_last_order')
+        if last is not None and tuple(last) > key:
+            engine_out.setdefault('issues', []).append({
+                'code': 'MESSAGE_OUT_OF_ORDER',
+                'message_id': mid,
+                'detail': {'time_ms': key[0], 'message_seq': key[1], 'last_time_ms': last[0], 'last_message_seq': last[1]},
+            })
+        else:
+            sess['im_last_order'] = key
+        unparsed = [a for a in (message.get('attachments') or []) if a.get('type') != 'image']
+        if unparsed:
+            ma = engine_out.setdefault('message_analysis', {})
+            notices = ma.setdefault('notices', [])
+            notices.append({
+                'message_id': mid,
+                'code': 'ATTACHMENT_NOT_PARSED',
+                'types': sorted({str(a.get('type')) for a in unparsed}),
+                'file_ids': [a.get('file_id') for a in unparsed],
+            })
+
+    def _effective_spot_vision(self, message: dict, avail_images: list[dict] | None, using_dify: bool) -> str | None:
+        """现券视觉开关。请求 vision 优先，其次 SPOT_VISION。非图片消息返回 None（不写入消息）。
+
+        - off：不上传原图、不进 OCR；
+        - on/auto + Dify：上传可用原图进 OCR；
+        - 本地 DSL 没有视觉模型：有原图字节但没有现成转录时按 off 处理（记 IMAGE_SKIPPED，不报错）。
+        """
+        is_image = message.get('content_type') in ('image', 'mixed') or bool(
+            re.search(r'\[/pic/[^\]]+\]', str(message.get('raw_text') or ''), re.I)
+        )
+        requested = str(message.get('vision') or '').strip().lower() or spot_vision_setting()
+        if requested not in ('on', 'off', 'auto'):
+            requested = 'auto'
+        if not is_image and 'vision' not in message:
+            return None
+        if requested == 'off':
+            return 'off'
+        if not using_dify and avail_images and not str(message.get('ocr_output') or '').strip():
+            return 'off'
+        return requested
+
+    def _build_reply_context(self, domain: str, session_id: str, sess: dict, message: dict) -> dict | None:
+        """被引消息在本会话已识别出的行情/询价/成交（内存轮次优先，其次数据库），压缩后随 message_json 送入 Dify。"""
+        rr = message.get('reply_reference') if isinstance(message.get('reply_reference'), dict) else {}
+        snap = message.get('reply_snapshot') if isinstance(message.get('reply_snapshot'), dict) else {}
+        ref = str(message.get('reply_to_message_id') or rr.get('message_id') or snap.get('message_id') or '').strip()
+        if not ref or ref == message.get('message_id'):
+            return None
+        record = None
+        for turn in reversed(sess.get('turns') or []):
+            if str((turn.get('message') or {}).get('message_id') or '') == ref:
+                record = {
+                    'source': 'session',
+                    'raw_text': (turn.get('message') or {}).get('raw_text') or '',
+                    'message_direction': (turn.get('message') or {}).get('message_direction'),
+                    'engine_result': turn.get('engine_result') or {},
+                }
+                break
+        if record is None and self.db_store is not None:
+            try:
+                loaded = self.db_store.load_message_record(domain, session_id, sess.get('session_epoch') or '', ref)
+            except Exception:
+                loaded = None
+            if loaded is not None:
+                record = {'source': 'database', **loaded}
+        if record is None:
+            return None
+        eng = record.get('engine_result') if isinstance(record.get('engine_result'), dict) else {}
+        analysis = eng.get('message_analysis') if isinstance(eng.get('message_analysis'), dict) else {}
+        target_ids = set(analysis.get('target_inquiry_ids') or [])
+        all_inqs = {
+            x.get('inquiry_id'): x for x in [*(eng.get('current_results') or []), *(eng.get('final_results') or [])]
+            if isinstance(x, dict) and x.get('inquiry_id')
+        }
+
+        def _slim_fields(item: dict, keys: tuple[str, ...]) -> dict:
+            f = item.get('fields') if isinstance(item.get('fields'), dict) else {}
+            return {k: f.get(k) for k in keys if f.get(k) is not None}
+
+        quotes = [
+            {'quote_id': q.get('quote_id'), **_slim_fields(q, ('bond_code', 'bond_name', 'quote_side', 'bid_yield_pct', 'ofr_yield_pct', 'bid_volume_wan', 'ofr_volume_wan'))}
+            for q in (eng.get('quote_results') or []) if isinstance(q, dict)
+        ][:20]
+        inquiries = [
+            {'inquiry_id': iid, 'status': all_inqs[iid].get('status'), **_slim_fields(all_inqs[iid], ('bond_code', 'bond_name', 'our_direction', 'yield_pct', 'counter_yield_pct', 'volume_wan', 'counter_volume_wan'))}
+            for iid in target_ids if iid in all_inqs
+        ][:20]
+        deals = [
+            {'deal_id': d.get('deal_id'), 'inquiry_id': d.get('inquiry_id'), 'status': d.get('status'), **_slim_fields(d, ('bond_code', 'bond_name', 'yield_pct', 'volume_wan', 'our_direction'))}
+            for d in (eng.get('deal_results') or []) if isinstance(d, dict)
+        ][:10]
+        return {
+            'message_id': ref,
+            'source': record['source'],
+            'message_direction': record.get('message_direction'),
+            'raw_text': str(record.get('raw_text') or '')[:2000],
+            'quotes': quotes,
+            'inquiries': inquiries,
+            'deals': deals,
+        }
 
     def parse_batch(self, messages: list[dict], *, default_domain: str = 'spot_bond', default_session_id: str | None = None, reset_before: bool = False) -> dict:
         """批量顺序/多会话导入解析：复用长生命周期全局会话调度器，跨会话并发、同会话严格 FIFO 串行！"""
@@ -3591,10 +4502,226 @@ class SessionEngineHub:
                     sess['total_turns'] = 0
                     sess['session_epoch'] = new_epoch
                     sess['updated_at'] = utc_now_iso()
+        with self._qidian_lock:
+            self._im_session_barriers.pop((domain, session_id), None)
+            self._im_inline_held.pop((domain, session_id), None)
         existed_db = False
         if self.db_store is not None:
             existed_db = self.db_store.reset_session(domain, session_id, new_epoch, purge=purge)
         return existed_mem or existed_db
+
+    def _resolve_im_domain(self, self_id: str) -> str:
+        """外部 IM 消息业务域：事件 domain（调用方已处理）→ QIDIAN_ACCOUNT_DOMAINS_JSON[self_id] → IM_DEFAULT_DOMAIN。"""
+        try:
+            acc = (self.source_auth.routing_snapshot().get('account_domains') or {}).get(self_id)
+        except Exception:
+            acc = None
+        return acc if acc in ('spot_bond', 'money_market') else self.im_default_domain
+
+    def receive_im_event(
+        self,
+        event: dict,
+        *,
+        authed_collector_id: str | None = None,
+        header_collector_id: str | None = None,
+    ) -> dict:
+        """POST /v1/messages：多外部 IM 采集端并发推送单条消息事件（go-cqhttp / OneBot v11 风格），经总控路由裁决分发至 bond_parser 或 repo_parser。"""
+        ev = normalize_event(event)
+        if ev['ignored']:
+            return {'accepted': True, 'ignored': True, 'post_type': ev['post_type']}
+        body_cid = ev.get('collector_id')
+        hdr_cid = (header_collector_id or '').strip() or None
+        if authed_collector_id:
+            if (body_cid and body_cid != authed_collector_id) or (hdr_cid and hdr_cid != authed_collector_id):
+                raise PermissionError('COLLECTOR_ID_MISMATCH')
+            eff_cid = authed_collector_id
+        else:
+            eff_cid = body_cid or hdr_cid or f"im:{ev['self_id']}"
+        ev['collector_id'] = eff_cid
+
+        decision = self.decide_parser_route(
+            explicit_parser=ev.get('target_parser'),
+            explicit_domain=ev.get('domain'),
+            collector_id=eff_cid,
+            source_id=f"im:{ev['self_id']}",
+            account_id=ev['self_id'],
+            our_party=ev.get('self_name') or ev['self_id'],
+            session_id=ev['session_id'],
+            conversation_id=ev['session_id'],
+            group_id=ev.get('group_id'),
+            group_name=ev.get('group_name'),
+            peer_id=ev.get('peer_id'),
+            peer_name=ev.get('peer_name'),
+            raw_text=ev['raw_text'],
+            fallback_domain=self.im_default_domain,
+        )
+        domain = decision.domain
+        route_dec_dict = decision.to_dict()
+        self.parser_router.record_dispatch(
+            decision,
+            protocol='im_event',
+            self_id=ev['self_id'],
+            session_id=ev['session_id'],
+            message_id=ev['message_id'],
+        )
+        payload = build_dispatch_payload(ev, domain, route_decision=route_dec_dict)
+        self.normalize_inbound_message(payload)
+        ack = {
+            'accepted': True,
+            'ignored': False,
+            'duplicate': False,
+            'status': 'queued',
+            'collector_id': eff_cid,
+            'self_id': ev['self_id'],
+            'message_id': ev['message_id'],
+            'message_type': ev['message_type'],
+            'direction': ev['direction'],
+            'session_id': ev['session_id'],
+            'domain': domain,
+            'target_parser': decision.target_parser,
+            'route_decision': route_dec_dict,
+            'time_ms': ev['time_ms'],
+            'message_seq': ev['message_seq'],
+        }
+        mid = ev['internal_message_id']
+        sha = ev['immutable_sha256']
+        sess_key = (domain, ev['session_id'])
+        if self.im_atomic_file_check and ev['attachments']:
+            _verified_list, failed_files = self._verify_attachments_list(ev['attachments'])
+            if failed_files:
+                req_fids = [str(f.get('file_id') or '') for f in failed_files if f.get('file_id')]
+                reason_str = 'ATTACHMENT_FILE_VERIFY_FAILED:' + ','.join(
+                    f"{f.get('file_id') or '?'}:{f.get('reason') or 'VERIFY_FAILED'}" for f in failed_files
+                )
+                if self.db_store is not None:
+                    b_state = self.db_store.record_im_file_barrier(
+                        source_id=f"im:{ev['self_id']}",
+                        message_id=mid,
+                        domain=domain,
+                        session_id=ev['session_id'],
+                        immutable_sha256=sha,
+                        occurred_at_ms=ev['time_ms'],
+                        source_sequence=ev['message_seq'],
+                        required_file_ids=req_fids,
+                        reason=reason_str,
+                        dispatch_payload=None,
+                    )
+                    if b_state == 'duplicate':
+                        return {**ack, 'duplicate': True, 'status': 'duplicate'}
+                else:
+                    with self._qidian_lock:
+                        prev_sha = self._qidian_messages.get(mid)
+                        if prev_sha is not None:
+                            if prev_sha != sha:
+                                raise MessageIdConflictError('MESSAGE_ID_CONTENT_CONFLICT')
+                            return {**ack, 'duplicate': True, 'status': 'duplicate'}
+                        self._im_session_barriers.setdefault(sess_key, {})[mid] = (
+                            int(ev['time_ms']),
+                            int(ev['message_seq']),
+                        )
+                self.logger.warning(
+                    '[IM-ROLLBACK] self=%s session=%s mid=%s time_ms=%s seq=%s failed_files=%s',
+                    ev['self_id'],
+                    ev['session_id'],
+                    ev['message_id'],
+                    ev['time_ms'],
+                    ev['message_seq'],
+                    failed_files,
+                )
+                raise ImAttachmentRollbackError(
+                    failed_files,
+                    message_id=ev['message_id'],
+                    session_id=ev['session_id'],
+                    domain=domain,
+                    time_ms=ev['time_ms'],
+                    message_seq=ev['message_seq'],
+                )
+
+        if self.db_store is not None:
+            state = self.db_store.enqueue_im_message(
+                source_id=f"im:{ev['self_id']}",
+                message_id=mid,
+                domain=domain,
+                session_id=ev['session_id'],
+                immutable_sha256=sha,
+                occurred_at_ms=ev['time_ms'],
+                source_sequence=ev['message_seq'],
+                dispatch_payload=payload,
+                available_at_ms=epoch_ms_now() + self.im_reorder_window_ms,
+            )
+            ack['status'] = state
+            ack['duplicate'] = state == 'duplicate'
+            if state == 'queued':
+                self._bg_coordinator.parse_wakeup.notify_all()
+            self.logger.info(
+                '[IM-INGRESS] self=%s session=%s mid=%s time_ms=%s seq=%s dir=%s status=%s',
+                ev['self_id'], ev['session_id'], ev['message_id'], ev['time_ms'], ev['message_seq'], ev['direction'], state,
+            )
+            return ack
+        ready_to_drain: list[tuple[int, int, str, str, dict]] = []
+        with self._qidian_lock:
+            barriers = self._im_session_barriers.get(sess_key)
+            if barriers and mid in barriers:
+                barriers.pop(mid, None)
+                if not barriers:
+                    self._im_session_barriers.pop(sess_key, None)
+            prev_sha = self._qidian_messages.get(mid)
+            if prev_sha is not None:
+                if prev_sha != sha:
+                    raise MessageIdConflictError('MESSAGE_ID_CONTENT_CONFLICT')
+                return {**ack, 'duplicate': True, 'status': 'duplicate'}
+            self._put_lru(self._qidian_messages, mid, sha, self._max_qidian_cache)
+            cur_order = (int(ev['time_ms']), int(ev['message_seq']))
+            active_barriers = self._im_session_barriers.get(sess_key) or {}
+            min_barrier = min(active_barriers.values()) if active_barriers else None
+            held_list = self._im_inline_held.setdefault(sess_key, [])
+            if min_barrier is not None and min_barrier <= cur_order:
+                held_list.append((cur_order[0], cur_order[1], mid, sha, payload))
+                held_list.sort(key=lambda x: (x[0], x[1]))
+                return {**ack, 'status': 'queued', 'queued_behind_barrier': True}
+            candidates = [*held_list, (cur_order[0], cur_order[1], mid, sha, payload)]
+            candidates.sort(key=lambda x: (x[0], x[1]))
+            still_held: list[tuple[int, int, str, str, dict]] = []
+            for item in candidates:
+                if min_barrier is not None and (item[0], item[1]) >= min_barrier:
+                    still_held.append(item)
+                else:
+                    ready_to_drain.append(item)
+            if still_held:
+                self._im_inline_held[sess_key] = still_held
+            else:
+                self._im_inline_held.pop(sess_key, None)
+        for idx_d, (_t_ms, _seq_n, item_mid, _item_sha, item_payload) in enumerate(ready_to_drain):
+            try:
+                self.parse_message(item_payload)
+            except BaseException:
+                with self._qidian_lock:
+                    self._qidian_messages.pop(item_mid, None)
+                    rem = ready_to_drain[idx_d + 1 :]
+                    if rem:
+                        existing_held = self._im_inline_held.setdefault(sess_key, [])
+                        existing_held.extend(rem)
+                        existing_held.sort(key=lambda x: (x[0], x[1]))
+                raise
+        return {**ack, 'status': 'processed'}
+
+    def receive_im_file(
+        self,
+        content_type: str,
+        body: bytes,
+        query: dict,
+        headers: dict[str, str] | None = None,
+    ) -> dict:
+        """POST /v1/files：转存对话里的图片/语音/视频/文件，严格校验 sha256/size 并返回 file_id。"""
+        upload = parse_upload(content_type, body, query, headers=headers)
+        out = self.media_store.save(upload)
+        if self.db_store is not None:
+            released = self.db_store.release_im_messages_awaiting_file(out['file_id'], self.media_store.verify)
+            if released > 0:
+                out['released_awaiting_messages'] = released
+                self._bg_coordinator.parse_wakeup.notify_all()
+        self.logger.info('[IM-FILE] file_id=%s type=%s size=%s duplicate=%s', out['file_id'], out['type'], out['size'], out['duplicate'])
+        return out
 
     def receive_qidian_batch(
         self,
@@ -3695,6 +4822,14 @@ class SessionEngineHub:
             eff_ct = raw_ct
             if attachments and eff_ct == 'text':
                 eff_ct = 'mixed' if m['raw_text'].strip() else 'image'
+            if m.get('reply_snapshot') is not None and (
+                not isinstance(m['reply_snapshot'], dict)
+                or not isinstance(m['reply_snapshot'].get('raw_text', ''), str)
+                or len(m['reply_snapshot'].get('raw_text', '') or '') > 16000
+            ):
+                return 422, {'error': 'REPLY_SNAPSHOT_INVALID'}, {}
+            if m.get('vision') is not None and m['vision'] not in ('on', 'off', 'auto'):
+                return 422, {'error': 'VISION_MODE_INVALID'}, {}
 
             imm_key = json.dumps(
                 {
@@ -3734,13 +4869,52 @@ class SessionEngineHub:
             eff_ct = m['_eff_content_type']
             attachments = m.get('original_images') or []
             has_text = bool((m.get('raw_text') or '').strip())
-            dom = self.source_auth.resolve_domain(
-                source_id=source_id,
-                source_account_id=m['source_account_id'],
-                explicit_domain=m.get('domain') or body.get('domain') or db_src_dom,
-                fallback_domain=default_domain,
-            )
             sess_id = f"{m['source_account_id']}-{m['conversation_id']}"
+            peer_hint = m['sender_id'] if m['message_direction'] == 'received' else m['conversation_id']
+            explicit_dom = m.get('domain') or body.get('domain') or db_src_dom
+            explicit_tp = m.get('target_parser') or m.get('parser') or body.get('target_parser')
+            if explicit_dom or explicit_tp or source_id in (self.parser_router.config_snapshot().get('collector_routes') or {}) or m['source_account_id'] in (self.parser_router.config_snapshot().get('account_routes') or {}):
+                q_dec = self.decide_parser_route(
+                    explicit_parser=str(explicit_tp) if explicit_tp is not None else None,
+                    explicit_domain=str(explicit_dom) if explicit_dom is not None else None,
+                    collector_id=source_id,
+                    source_id=source_id,
+                    account_id=m['source_account_id'],
+                    our_party=m['source_account_id'],
+                    session_id=sess_id,
+                    conversation_id=m['conversation_id'],
+                    peer_name=peer_hint,
+                    raw_text=m.get('raw_text') or '',
+                    fallback_domain=self.source_auth.resolve_domain(
+                        source_id=source_id,
+                        source_account_id=m['source_account_id'],
+                        explicit_domain=None,
+                        fallback_domain=default_domain,
+                    ),
+                )
+            else:
+                resolved_fb = self.source_auth.resolve_domain(
+                    source_id=source_id,
+                    source_account_id=m['source_account_id'],
+                    explicit_domain=None,
+                    fallback_domain=default_domain,
+                )
+                q_dec = RouteDecision(
+                    target_parser=DOMAIN_TO_PARSER[resolved_fb],
+                    domain=resolved_fb,
+                    matched_layer='L7_DEFAULT',
+                    reason=f'企点采集席位 {source_id} 默认路由 -> {DOMAIN_TO_PARSER[resolved_fb]}',
+                    collector_id=source_id,
+                    confidence=1.0,
+                )
+            dom = q_dec.domain
+            self.parser_router.record_dispatch(
+                q_dec,
+                protocol='qidian_batch',
+                self_id=m['source_account_id'],
+                session_id=sess_id,
+                message_id=mid,
+            )
             occ_ms = int(_instant(m).timestamp() * 1000)
             seq_val = m.get('source_sequence')
             seq_int = seq_val if isinstance(seq_val, int) and not isinstance(seq_val, bool) else 0
@@ -3767,7 +4941,12 @@ class SessionEngineHub:
                     'source_sequence': m.get('source_sequence'),
                     'reply_to_message_id': m.get('reply_to_message_id'),
                     'reply_reference': m.get('reply_reference'),
+                    'collector_id': source_id,
+                    'route_decision': q_dec.to_dict(),
                 }
+                for opt_k in ('reply_snapshot', 'vision', 'ocr_output'):
+                    if m.get(opt_k) is not None:
+                        disp_obj[opt_k] = m[opt_k]
             msg_entries.append({
                 'message_id': mid,
                 'immutable_sha256': msha,
@@ -3940,13 +5119,32 @@ class SessionEngineHub:
             if not isinstance(item, dict):
                 return 422, {'error': f'INVALID_MESSAGE_AT_{idx}'}
             merged = dict(item)
-            resolved_dom = self.source_auth.resolve_domain(
-                source_id=source_id,
-                source_account_id=str(merged.get('our_party') or merged.get('source_account_id') or ''),
+            wh_our = str(merged.get('our_party') or merged.get('source_account_id') or '')
+            wh_peer = str(merged.get('counterparty') or merged.get('counterparty_name') or '')
+            wh_sid = str(merged.get('session_id') or merged.get('conversation_id') or '')
+            wh_dec = self.decide_parser_route(
+                explicit_parser=merged.get('target_parser') or merged.get('parser') or body.get('target_parser'),
                 explicit_domain=merged.get('domain') or body.get('domain'),
+                collector_id=source_id,
+                source_id=source_id,
+                account_id=wh_our or None,
+                our_party=wh_our or None,
+                session_id=wh_sid or None,
+                conversation_id=wh_sid or None,
+                peer_name=wh_peer or None,
+                raw_text=str(merged.get('raw_text') or merged.get('content') or ''),
                 fallback_domain='spot_bond',
             )
-            merged['domain'] = resolved_dom
+            self.parser_router.record_dispatch(
+                wh_dec,
+                protocol='webhook',
+                self_id=wh_our or None,
+                session_id=wh_sid or None,
+                message_id=str(merged.get('message_id') or ''),
+            )
+            merged['domain'] = wh_dec.domain
+            merged['collector_id'] = source_id
+            merged['route_decision'] = wh_dec.to_dict()
             prepared.append(merged)
 
         if eff_mode == 'async':
@@ -3998,6 +5196,145 @@ class SessionEngineHub:
             return 200, self.parse_message(prepared[0])
         return 200, self.parse_batch(prepared, default_domain=prepared[0]['domain'])
 
+    def receive_collector_messages(
+        self,
+        body: dict,
+        *,
+        authed_collector_id: str | None = None,
+        header_collector_id: str | None = None,
+        ingest_mode: str = 'sync',
+    ) -> tuple[int, dict]:
+        """POST /v1/collectors/messages：统一多采集端并发上报总控网关。
+
+        同时兼容两类采集端报文：
+        1. IM 事件流（单条 `post_type` 事件，或 `{"collector_id": "...", "events": [...]}`）；
+        2. 标准化采集消息流（单条或 `{"collector_id": "...", "messages": [...]}`），由总控 `ParserMasterRouter`
+           逐条裁决下发至 `bond_parser` 或 `repo_parser`，跨会话并发、同会话严格 FIFO 顺序执行。
+        """
+        raw_cid = str(body.get('collector_id') or body.get('source_id') or '').strip() or None
+        hdr_cid = (header_collector_id or '').strip() or None
+        if authed_collector_id:
+            if (raw_cid and raw_cid != authed_collector_id) or (hdr_cid and hdr_cid != authed_collector_id):
+                return 403, {'error': 'COLLECTOR_ID_MISMATCH'}
+            eff_cid = authed_collector_id
+        else:
+            eff_cid = raw_cid or hdr_cid or 'collector-default'
+
+        # 形态 A：IM 单条或批量 OneBot 事件
+        if isinstance(body.get('events'), list) or 'post_type' in body:
+            ev_list = body['events'] if isinstance(body.get('events'), list) else [body]
+            if not ev_list:
+                return 422, {'error': 'COLLECTOR_EVENTS_EMPTY'}
+            acks = []
+            bond_cnt = 0
+            repo_cnt = 0
+            for ev_item in ev_list:
+                if not isinstance(ev_item, dict):
+                    return 422, {'error': 'EVENT_OBJECT_REQUIRED'}
+                ev_copy = dict(ev_item)
+                ev_copy.setdefault('collector_id', eff_cid)
+                if body.get('target_parser') and 'target_parser' not in ev_copy:
+                    ev_copy['target_parser'] = body['target_parser']
+                if body.get('domain') and 'domain' not in ev_copy:
+                    ev_copy['domain'] = body['domain']
+                ack = self.receive_im_event(
+                    ev_copy,
+                    authed_collector_id=authed_collector_id,
+                    header_collector_id=eff_cid,
+                )
+                if ack.get('target_parser') == 'bond_parser':
+                    bond_cnt += 1
+                elif ack.get('target_parser') == 'repo_parser':
+                    repo_cnt += 1
+                acks.append(ack)
+            if 'post_type' in body and not isinstance(body.get('events'), list):
+                return 200, acks[0]
+            return 200, {
+                'accepted': True,
+                'collector_id': eff_cid,
+                'total_events': len(acks),
+                'summary': {'bond_parser_count': bond_cnt, 'repo_parser_count': repo_cnt},
+                'acks': acks,
+            }
+
+        # 形态 B：标准化采集端单条或批量消息
+        eff_mode = str(ingest_mode or body.get('ingest_mode') or 'sync').strip().lower()
+        if eff_mode not in ('sync', 'async'):
+            return 422, {'error': 'COLLECTOR_INGEST_MODE_INVALID'}
+        is_single = body.get('messages') is None
+        raw_msgs = [body] if is_single else body.get('messages')
+        if not isinstance(raw_msgs, list) or not raw_msgs:
+            return 422, {'error': 'COLLECTOR_MESSAGES_EMPTY'}
+
+        prepared: list[dict] = []
+        decisions: list[dict] = []
+        bond_cnt = 0
+        repo_cnt = 0
+        for idx, item in enumerate(raw_msgs, 1):
+            if not isinstance(item, dict):
+                return 422, {'error': f'INVALID_MESSAGE_AT_{idx}'}
+            merged = dict(item)
+            item_cid = str(merged.get('collector_id') or merged.get('source_id') or eff_cid).strip() or eff_cid
+            if authed_collector_id and item_cid != authed_collector_id:
+                return 403, {'error': 'COLLECTOR_ID_MISMATCH'}
+            our_p = str(merged.get('our_party') or merged.get('source_account_id') or '').strip() or None
+            peer_p = str(merged.get('counterparty') or merged.get('counterparty_name') or '').strip() or None
+            sid_p = str(merged.get('session_id') or merged.get('conversation_id') or '').strip() or (
+                build_session_pair_id(our_p, peer_p) if (our_p and peer_p) else None
+            )
+            dec = self.decide_parser_route(
+                explicit_parser=merged.get('target_parser') or merged.get('parser') or body.get('target_parser'),
+                explicit_domain=merged.get('domain') or body.get('domain'),
+                collector_id=item_cid,
+                source_id=item_cid,
+                account_id=our_p,
+                our_party=our_p,
+                session_id=sid_p,
+                conversation_id=str(merged.get('conversation_id') or sid_p or '') or None,
+                group_id=str(merged.get('group_id') or '') or None,
+                group_name=str(merged.get('group_name') or '') or None,
+                peer_id=str(merged.get('peer_id') or '') or None,
+                peer_name=peer_p,
+                raw_text=str(merged.get('raw_text') if merged.get('raw_text') is not None else (merged.get('content') or '')),
+                fallback_domain=None,
+            )
+            self.parser_router.record_dispatch(
+                dec,
+                protocol='collector_api',
+                self_id=our_p,
+                session_id=sid_p,
+                message_id=str(merged.get('message_id') or ''),
+            )
+            if dec.target_parser == 'bond_parser':
+                bond_cnt += 1
+            else:
+                repo_cnt += 1
+            dec_dict = dec.to_dict()
+            merged['domain'] = dec.domain
+            merged['collector_id'] = item_cid
+            merged['route_decision'] = dec_dict
+            decisions.append(dec_dict)
+            prepared.append(merged)
+
+        if eff_mode == 'async':
+            code, res_async = self.receive_webhook_messages(
+                {'source_id': eff_cid, 'ingest_mode': 'async', 'messages': prepared},
+                ingest_mode='async',
+            )
+            if code in (200, 202):
+                res_async['collector_id'] = eff_cid
+                res_async['summary'] = {'bond_parser_count': bond_cnt, 'repo_parser_count': repo_cnt}
+                res_async['route_decisions'] = decisions
+            return code, res_async
+
+        if is_single:
+            out_one = self.parse_message(prepared[0])
+            return 200, out_one
+        batch_out = self.parse_batch(prepared, default_domain=prepared[0]['domain'], reset_before=False)
+        batch_out['collector_id'] = eff_cid
+        batch_out['summary'] = {'bond_parser_count': bond_cnt, 'repo_parser_count': repo_cnt}
+        return 200, batch_out
+
     def db_stats_snapshot(self) -> dict:
         if self.db_store is None:
             return {'enabled': False, 'dialect': 'memory', 'target': 'in-process-ordered-dict'}
@@ -4010,6 +5347,8 @@ class SessionEngineHub:
         return {
             'qidian_ingest_mode': self.qidian_ingest_mode,
             'routing': self.source_auth.routing_snapshot(),
+            'parser_router': self.parser_router.config_snapshot(),
+            'active_collectors': self.parser_router.collectors_snapshot(),
             'sources': sources,
         }
 
@@ -4019,6 +5358,12 @@ class SessionEngineHub:
             account_domains=payload.get('account_domains'),
             default_domain=payload.get('default_domain'),
         )
+        self.parser_router.update_config(
+            {
+                'source_domains': payload.get('source_domains'),
+                'account_domains': payload.get('account_domains'),
+            }
+        )
         if 'qidian_ingest_mode' in payload and payload['qidian_ingest_mode']:
             qm = str(payload['qidian_ingest_mode']).strip().lower()
             if qm not in ('sync', 'async'):
@@ -4026,11 +5371,30 @@ class SessionEngineHub:
             self.qidian_ingest_mode = qm
         if self.db_store is not None:
             self.db_store.save_config('source_routing', snap)
+            self.db_store.save_config('router_config', self.parser_router.config_snapshot())
             if isinstance(payload.get('source_domains'), dict):
                 for sid, dom in payload['source_domains'].items():
                     if str(sid).strip():
                         self.db_store.set_collector_source_domain(str(sid).strip(), str(dom).strip().lower() if dom else None)
         return {'updated': True, 'qidian_ingest_mode': self.qidian_ingest_mode, 'routing': snap}
+
+    def router_config_snapshot(self) -> dict:
+        return {
+            'router': self.parser_router.config_snapshot(),
+            'collectors': self.parser_router.collectors_snapshot(),
+        }
+
+    def update_router_config(self, payload: dict) -> dict:
+        cfg = self.parser_router.update_config(payload, source_auth=self.source_auth)
+        if self.db_store is not None:
+            self.db_store.save_config('router_config', cfg)
+            if isinstance(payload.get('collector_routes'), dict):
+                for cid, target in payload['collector_routes'].items():
+                    cid_s = str(cid).strip()
+                    if cid_s and '*' not in cid_s and '?' not in cid_s:
+                        dom_val = PARSER_TO_DOMAIN.get(normalize_parser_target(target) or '')
+                        self.db_store.set_collector_source_domain(cid_s, dom_val)
+        return {'updated': True, 'router': cfg}
 
     def meta_snapshot(self) -> dict:
         return {
@@ -4062,6 +5426,8 @@ class SessionEngineHub:
         return {
             'service': 'huaxia-msg-receiver',
             'status': 'ok',
+            'llm_enabled': self.llm_enabled,
+            'im_atomic_file_check': self.im_atomic_file_check,
             'engine_mode': self.engine_mode,
             'spot_dify_connected': self.spot_dify is not None,
             'money_dify_connected': self.money_dify is not None,
@@ -4074,6 +5440,8 @@ class SessionEngineHub:
             'peak_parallel_sessions': peak,
             'database': db_snap,
             'qidian_ingest_mode': self.qidian_ingest_mode,
+            'parser_router': self.parser_router.config_snapshot(),
+            'active_collectors_count': len(self.parser_router.collectors_snapshot()),
             'downstream': self.pusher.stats_snapshot(),
             'es_fuzzy': {
                 'driver': self.es_service.status_snapshot(preview_per_type=0)['driver'],
@@ -4160,6 +5528,24 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 allow_source_token=allow_source_token,
             )
 
+        def _authenticate_public(self, raw_body: bytes) -> tuple[bool, str | None, str | None]:
+            """对外多采集端鉴权：支持采集端专属密钥（COLLECTOR_API_KEYS_JSON / COLLECTOR_POST_SECRETS_JSON）
+            以及全局 Bearer/X-API-Key 或 go-cqhttp X-Signature；旧企点席位密钥 QIDIAN_SOURCE_KEYS_JSON 仍仅用于 /v1/qidian/batches。
+            """
+            secret = (os.environ.get('MSG_RECEIVER_POST_SECRET') or '').strip() or None
+            hdr_cid = (self.headers.get('X-Huaxia-Collector-Id') or '').strip() or None
+            return hub.parser_router.authenticate_collector_request(
+                raw_body=raw_body,
+                auth_header=self.headers.get('Authorization'),
+                x_api_key=self.headers.get('X-API-Key'),
+                x_signature=self.headers.get('X-Signature'),
+                x_huaxia_timestamp=self.headers.get('X-Huaxia-Timestamp'),
+                x_huaxia_signature=self.headers.get('X-Huaxia-Signature'),
+                claimed_collector_id=hdr_cid,
+                global_api_token=api_token,
+                global_post_secret=secret,
+            )
+
         def _check_auth(self) -> bool:
             ok, _ = self._authenticate(allow_source_token=False)
             return ok
@@ -4171,7 +5557,7 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 self.send_header('Vary', 'Origin')
                 self.send_header(
                     'Access-Control-Allow-Headers',
-                    'Content-Type, Authorization, X-API-Key, Idempotency-Key, X-Huaxia-Timestamp, X-Huaxia-Signature',
+                    'Content-Type, Authorization, X-API-Key, Idempotency-Key, X-Huaxia-Timestamp, X-Huaxia-Signature, X-Huaxia-Collector-Id',
                 )
                 self.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
 
@@ -4233,6 +5619,8 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
             self.end_headers()
 
         def do_DELETE(self):
+            if public_routes_only():
+                return self._send_json(404, {'error': 'NOT_FOUND'})
             if not self._check_auth():
                 return self._send_json(401, {'error': 'UNAUTHORIZED'})
             parsed = urllib.parse.urlsplit(self.path)
@@ -4250,6 +5638,8 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+            if public_routes_only():
+                return self._send_json(404, {'error': 'NOT_FOUND'})
             if path in ('/healthz', '/v1/health'):
                 return self._send_json(200, hub.health_snapshot())
             if path in ('/v1/templates/import.xlsx', '/v1/templates/import.csv') or path.startswith('/v1/entities/es-samples/'):
@@ -4296,6 +5686,10 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 return self._send_json(200, {'presets': items})
             if path == '/v1/qidian/sources':
                 return self._send_json(200, hub.collector_sources_snapshot())
+            if path == '/v1/collectors':
+                return self._send_json(200, hub.collector_sources_snapshot())
+            if path == '/v1/router/config':
+                return self._send_json(200, hub.router_config_snapshot())
             if path == '/v1/workflows/config':
                 return self._send_json(200, hub.workflows_config_snapshot())
             if path == '/v1/entities/es-status':
@@ -4364,6 +5758,25 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                         return self._send_json(200, {'revisions': []})
                     revs = hub.db_store.get_inquiry_revisions(parts[0], parts[1], parts[2])
                     return self._send_json(200, {'revisions': revs})
+            if path == '/v1/mq/outbox':
+                dom_f = ((qs.get('domain') or [''])[0]).strip() or None
+                top_f = ((qs.get('topic') or [''])[0]).strip() or None
+                sid_f = ((qs.get('session_id') or [''])[0]).strip() or None
+                st_f = ((qs.get('status') or [''])[0]).strip() or None
+                try:
+                    limit = int((qs.get('limit') or ['100'])[0])
+                except ValueError:
+                    return self._send_json(422, {'error': 'LIMIT_PARAM_INVALID'})
+                return self._send_json(200, {
+                    'items': hub.mq_publisher.list_staged(
+                        domain=dom_f,
+                        topic=top_f,
+                        session_id=sid_f,
+                        status=st_f,
+                        limit=limit,
+                    ) if hub.mq_publisher is not None else [],
+                    'stats': hub.mq_publisher.stats_snapshot() if hub.mq_publisher is not None else {},
+                })
             if path == '/v1/deliveries':
                 route = (qs.get('route') or [None])[0]
                 sid = (qs.get('session_id') or [None])[0]
@@ -4391,6 +5804,82 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+            if public_routes_only() and path not in _PUBLIC_PATHS:
+                return self._send_json(404, {'error': 'NOT_FOUND'})
+
+            # 0. 异步复核结果回写接口（POST /v1/internal/review-flags，支持 HMAC 签名或管理员 Bearer Token）
+            if path == '/v1/internal/review-flags':
+                raw_rf = self._read_raw_body(allow_empty=False)
+                if raw_rf is None:
+                    return
+                cb_secret = (os.environ.get('REVIEW_CALLBACK_SECRET') or '').strip()
+                authed_rf = False
+                if cb_secret:
+                    ts_h = (self.headers.get('X-Huaxia-Timestamp') or '').strip()
+                    sig_h = (self.headers.get('X-Huaxia-Signature') or '').strip().lower()
+                    if ts_h and sig_h:
+                        exp_sig = hmac.new(cb_secret.encode('utf-8'), ts_h.encode('utf-8') + b'.' + raw_rf, hashlib.sha256).hexdigest()
+                        authed_rf = hmac.compare_digest(sig_h, exp_sig)
+                elif self._check_auth():
+                    authed_rf = True
+                if not authed_rf:
+                    return self._send_json(401, {'error': 'UNAUTHORIZED'})
+                body_rf = self._parse_json_bytes(raw_rf)
+                if body_rf is None:
+                    return
+                ok_upd = False
+                dom_rf = str(body_rf.get('domain') or 'spot_bond')
+                sid_rf = str(body_rf.get('session_id') or '')
+                ep_rf = str(body_rf.get('session_epoch') or '')
+                mid_rf = str(body_rf.get('message_id') or '')
+                flags_rf = [f for f in (body_rf.get('flags') or []) if isinstance(f, dict)]
+                st_rf = str(body_rf.get('status') or 'done')
+                if hub.db_store is not None and sid_rf and mid_rf:
+                    ok_upd = hub.db_store.update_review_flags(
+                        domain=dom_rf,
+                        session_id=sid_rf,
+                        session_epoch=ep_rf,
+                        message_id=mid_rf,
+                        flags=flags_rf,
+                        status=st_rf,
+                    )
+                with hub._registry_lock:
+                    mem_sess = hub._sessions.get((dom_rf, sid_rf))
+                if mem_sess is not None:
+                    with mem_sess['lock']:
+                        for tr in mem_sess.get('turns') or []:
+                            if (tr.get('message') or {}).get('message_id') == mid_rf:
+                                merged_flags: OrderedDict[tuple[str, str, str, str], dict] = OrderedDict()
+                                for item in [*(tr.get('risk_flags') or []), *flags_rf]:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    sig = (
+                                        str(item.get('source') or 'F-D'),
+                                        str(item.get('code') or ''),
+                                        str(item.get('field') or ''),
+                                        str(item.get('target_ref') or ''),
+                                    )
+                                    merged_flags[sig] = item
+                                final_flags = list(merged_flags.values())
+                                tr['risk_flags'] = final_flags
+                                tr['review_flags'] = final_flags
+                                tr['review_status'] = st_rf
+                                if isinstance(tr.get('parser'), dict):
+                                    tr['parser']['risk_flags'] = final_flags
+                                    tr['parser']['review_status'] = st_rf
+                                seen_codes: list[str] = []
+                                for fl in final_flags:
+                                    if fl.get('code'):
+                                        cs = f"{fl['code']}({fl['field']})" if fl.get('field') else str(fl['code'])
+                                        if cs not in seen_codes:
+                                            seen_codes.append(cs)
+                                r_txt = '; '.join(seen_codes)
+                                for br in tr.get('business_rows') or []:
+                                    if isinstance(br, dict):
+                                        br['risk_flags'] = list(seen_codes)
+                                        br['risk_flags_text'] = r_txt
+                                ok_upd = True
+                return self._send_json(200 if ok_upd else 404, {'updated': ok_upd, 'message_id': mid_rf})
 
             # 1. 上游通用 Webhook 接入（允许使用 HMAC 签名鉴权或 Bearer Token）
             if path == '/v1/integrations/webhook/messages':
@@ -4418,7 +5907,84 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                     hub.logger.exception('[ERROR] unhandled exception on %s', path)
                     return self._send_json(500, {'error': f'{type(exc).__name__}:{exc}'})
 
-            # 2. 企点批次与实体模糊匹配支持多席位专属密钥鉴权
+            # 2. 对外多采集端接口：外部 IM 采集端的单条消息事件、对话附件转存（支持采集端独立密钥/签名或全局密钥）
+            if path in _PUBLIC_PATHS:
+                raw_pub = self._read_raw_body(allow_empty=False)
+                if raw_pub is None:
+                    return
+                ok_pub, authed_cid, pub_err = self._authenticate_public(raw_pub)
+                if not ok_pub:
+                    err_code = 403 if pub_err == 'COLLECTOR_ID_MISMATCH' else 401
+                    return self._send_json(err_code, {'error': pub_err or 'UNAUTHORIZED'})
+                try:
+                    if path == '/v1/files':
+                        hdr_dict = {k: v for k, v in self.headers.items()}
+                        return self._send_json(
+                            200,
+                            hub.receive_im_file(self.headers.get('Content-Type') or '', raw_pub, qs, headers=hdr_dict),
+                        )
+                    body_pub = self._parse_json_bytes(raw_pub)
+                    if body_pub is None:
+                        return
+                    return self._send_json(
+                        200,
+                        hub.receive_im_event(
+                            body_pub,
+                            authed_collector_id=authed_cid,
+                            header_collector_id=self.headers.get('X-Huaxia-Collector-Id'),
+                        ),
+                    )
+                except PermissionError as pe:
+                    return self._send_json(403, {'error': str(pe)})
+                except FileUploadError as fe:
+                    return self._send_json(fe.status, fe.payload if fe.payload is not None else {'error': str(fe)})
+                except ImAttachmentRollbackError as rbe:
+                    return self._send_json(rbe.status, rbe.payload)
+                except MessageIdConflictError:
+                    return self._send_json(409, {'error': 'MESSAGE_ID_CONTENT_CONFLICT'})
+                except ValueError as ve:
+                    return self._send_json(422, {'error': str(ve)})
+                except Exception as exc:
+                    hub.logger.exception('[ERROR] unhandled exception on %s', path)
+                    return self._send_json(500, {'error': f'{type(exc).__name__}:{exc}'})
+
+            # 2b. 统一多采集端并发上报网关 POST /v1/collectors/messages（同时支持各采集端专属 API Key/签名或管理员 Token）
+            if path == '/v1/collectors/messages':
+                raw_cm = self._read_raw_body(allow_empty=False)
+                if raw_cm is None:
+                    return
+                ok_cm, authed_cid, cm_err = self._authenticate_public(raw_cm)
+                if not ok_cm:
+                    if self._check_auth():
+                        ok_cm, authed_cid, cm_err = True, None, None
+                    else:
+                        err_code = 403 if cm_err == 'COLLECTOR_ID_MISMATCH' else 401
+                        return self._send_json(err_code, {'error': cm_err or 'UNAUTHORIZED'})
+                body_cm = self._parse_json_bytes(raw_cm)
+                if body_cm is None:
+                    return
+                mode_q = ((qs.get('mode') or [''])[0]).strip().lower() or None
+                try:
+                    c_code, c_obj = hub.receive_collector_messages(
+                        body_cm,
+                        authed_collector_id=authed_cid,
+                        header_collector_id=self.headers.get('X-Huaxia-Collector-Id'),
+                        ingest_mode=mode_q or str(body_cm.get('ingest_mode') or 'sync'),
+                    )
+                    return self._send_json(c_code, c_obj)
+                except PermissionError as pe:
+                    return self._send_json(403, {'error': str(pe)})
+                except ImAttachmentRollbackError as rbe:
+                    return self._send_json(rbe.status, rbe.payload)
+                except MessageIdConflictError:
+                    return self._send_json(409, {'error': 'MESSAGE_ID_CONTENT_CONFLICT'})
+                except ValueError as ve:
+                    return self._send_json(422, {'error': str(ve)})
+                except Exception as exc:
+                    hub.logger.exception('[ERROR] unhandled exception on %s', path)
+                    return self._send_json(500, {'error': f'{type(exc).__name__}:{exc}'})
+
+            # 3. 企点批次与实体模糊匹配支持多席位专属密钥鉴权（内部路由）
             allow_src_tok = path in ('/v1/qidian/batches', '/v1/entities/fuzzy-match')
             authed, bound_source = self._authenticate(allow_source_token=allow_src_tok)
             if not authed:
@@ -4508,6 +6074,26 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                     return self._send_json(q_code, q_obj, extra_headers=q_hdrs)
                 if path == '/v1/qidian/sources/routing':
                     return self._send_json(200, hub.update_source_routing(body))
+                if path == '/v1/router/config':
+                    return self._send_json(200, hub.update_router_config(body))
+                if path == '/v1/router/decide':
+                    dec = hub.decide_parser_route(
+                        explicit_parser=body.get('target_parser') or body.get('parser'),
+                        explicit_domain=body.get('domain'),
+                        collector_id=body.get('collector_id'),
+                        source_id=body.get('source_id'),
+                        account_id=body.get('account_id') or body.get('self_id'),
+                        our_party=body.get('our_party'),
+                        session_id=body.get('session_id'),
+                        conversation_id=body.get('conversation_id'),
+                        group_id=body.get('group_id'),
+                        group_name=body.get('group_name'),
+                        peer_id=body.get('peer_id'),
+                        peer_name=body.get('peer_name') or body.get('counterparty'),
+                        raw_text=body.get('raw_text') or body.get('content'),
+                        fallback_domain=body.get('fallback_domain'),
+                    )
+                    return self._send_json(200, dec.to_dict())
                 if path == '/v1/imports/parse-text':
                     msgs = parse_four_column_text(body.get('text') or '')
                     return self._send_json(200, {'messages': msgs, 'count': len(msgs)})
@@ -4669,6 +6255,8 @@ def build_hub_from_env(logger: logging.Logger, env_file_path: Path | None = None
         es_sync_dir = ROOT / 'datasets' / 'es_sync_samples'
     es_require_ok = (os.environ.get('ES_SYNC_REQUIRE_OK') or '').strip().lower() in ('1', 'true', 'yes')
     es_sync_schedule = (os.environ.get('ES_SYNC_SCHEDULE') or '').strip()
+    es_preserve_raw = os.environ.get('ES_PRESERVE_EXISTING')
+    es_preserve_existing = _parse_bool_flag(es_preserve_raw, True) if es_preserve_raw is not None else True
     es_srv = EsFuzzyService(
         es_base_url=os.environ.get('ES_BASE_URL'),
         es_index=os.environ.get('ES_INDEX', 'huaxia_entity_master'),
@@ -4681,6 +6269,7 @@ def build_hub_from_env(logger: logging.Logger, env_file_path: Path | None = None
         storage_path=data_dir / 'es_local_index.json',
         ca_file=os.environ.get('HTTP_CA_FILE'),
         index_schema_path=_resolve_entity_index_schema_path(),
+        preserve_existing=es_preserve_existing,
     )
     global_mode = os.environ.get('ENGINE_MODE', 'auto').strip().lower()
     return SessionEngineHub(
@@ -4709,6 +6298,8 @@ def build_hub_from_env(logger: logging.Logger, env_file_path: Path | None = None
         start_background_workers=start_background_tasks,
         journal_path=data_dir / 'sessions_journal.jsonl',
         logger=logger,
+        llm_enabled=_parse_bool_flag(os.environ.get('LLM_ENABLED'), True),
+        im_atomic_file_check=_parse_bool_flag(os.environ.get('IM_ATOMIC_FILE_CHECK'), True),
     )
 
 

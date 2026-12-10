@@ -281,6 +281,16 @@ def make_tester_handler(
                             {'Content-Disposition': f'attachment; filename="{fname}"'},
                         )
                 return self._send_json(404, {'error': 'SAMPLE_NOT_FOUND'})
+            if path == '/api/mq/outbox':
+                q_str = ('?' + parsed.query) if parsed.query else ''
+                code, res = gateway.call('GET', '/v1/mq/outbox' + q_str)
+                return self._send_json(code, res)
+            if path == '/api/collectors':
+                code, res = gateway.call('GET', '/v1/collectors')
+                return self._send_json(code, res)
+            if path == '/api/router/config':
+                code, res = gateway.call('GET', '/v1/router/config')
+                return self._send_json(code, res)
             if path.startswith('/api/sessions/'):
                 suffix = path[len('/api'):]
                 code, res = gateway.call('GET', '/v1' + suffix)
@@ -321,6 +331,21 @@ def make_tester_handler(
                 if path == '/api/workflows/probe':
                     body = json.loads(raw.decode('utf-8'))
                     code, res = gateway.call('POST', '/v1/workflows/probe', body)
+                    return self._send_json(code, res)
+
+                if path == '/api/router/config':
+                    body = json.loads(raw.decode('utf-8'))
+                    code, res = gateway.call('POST', '/v1/router/config', body)
+                    return self._send_json(code, res)
+
+                if path == '/api/router/decide':
+                    body = json.loads(raw.decode('utf-8'))
+                    code, res = gateway.call('POST', '/v1/router/decide', body)
+                    return self._send_json(code, res)
+
+                if path == '/api/collectors/messages':
+                    body = json.loads(raw.decode('utf-8'))
+                    code, res = gateway.call('POST', '/v1/collectors/messages', body)
                     return self._send_json(code, res)
 
                 if path == '/api/es/fuzzy-match':

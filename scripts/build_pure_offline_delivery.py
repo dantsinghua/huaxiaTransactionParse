@@ -262,8 +262,8 @@ def audit_zero_secrets_cdn_and_ascii_names(root_dir: Path) -> int:
     """Audit delivery tree: 100% ASCII English filenames/archive members, zero leaked API keys, zero host paths, zero site-packages, zero external CDN URLs."""
     secret_pat = re.compile(r'\b(?:app|sk)-[A-Za-z0-9]{18,}\b')
     host_path_pat = re.compile(r'(?:/mnt/c/Users/|/home/[a-zA-Z0-9._-]+/)')
-    text_scan_suffixes = {'.py', '.sh', '.md', '.html', '.example', '.yml', '.json', '.jsonl', '.txt', '.csv'}
-    host_path_suffixes = {'.json', '.jsonl', '.py', '.sh', '.md', '.html', '.example', '.yml'}
+    text_scan_suffixes = {'.py', '.sh', '.md', '.html', '.js', '.css', '.conf', '.example', '.yml', '.json', '.jsonl', '.txt', '.csv'}
+    host_path_suffixes = {'.json', '.jsonl', '.py', '.sh', '.md', '.html', '.js', '.css', '.conf', '.example', '.yml'}
 
     spot_bundled_dsl = root_dir / '05-dify-1.18-workflows/huaxia-spot-bond-context.yml'
     money_bundled_dsl = root_dir / '05-dify-1.18-workflows/huaxia-context.yml'
@@ -301,15 +301,15 @@ def audit_zero_secrets_cdn_and_ascii_names(root_dir: Path) -> int:
                 doc = json.loads(p.read_text(encoding='utf-8'))
                 if doc.get('workflow_sha256') != money_expected_sha:
                     raise RuntimeError(f'WORKFLOW_SHA256_MISMATCH in {p}: {doc.get("workflow_sha256")} != {money_expected_sha}')
-        if p.name == 'tester_ui.html':
+        if p.name in {'tester_ui.html', 'index.html', 'aurora.css'} or (p.suffix == '.js' and 'frontend' in rel.parts):
             txt = p.read_text(encoding='utf-8')
             urls = [
                 u
-                for u in re.findall(r'https?://[^\s"\'<>]+', txt)
-                if not u.startswith('http://127.0.0.1') and not u.startswith('http://localhost')
+                for u in re.findall(r'https?://[^\s"\'<>`]+', txt)
+                if not u.startswith(('http://127.0.0.1', 'http://localhost', 'https://oms.bank.internal'))
             ]
             if urls:
-                raise RuntimeError(f'EXTERNAL_URL_IN_TESTER_UI: {urls}')
+                raise RuntimeError(f'EXTERNAL_URL_IN_FRONTEND_ASSET [{p.name}]: {urls}')
         if p.name.endswith('.tar.gz'):
             with tarfile.open(p, 'r:gz') as tf:
                 for member in tf.getmembers():
@@ -392,9 +392,28 @@ def build_module_01_backend(bundle_root: Path, portable_py: Path) -> dict:
         copy_file(ROOT / sch_rel, d / sch_rel)
 
     copy_file(ROOT / 'msg_receiver.env.example', d / 'msg_receiver.env.example')
+    if (ROOT / 'msg_parser.env.example').is_file():
+        copy_file(ROOT / 'msg_parser.env.example', d / 'msg_parser.env.example')
     copy_file(ROOT / 'deploy/intranet/runtime/entity_index.json', d / 'deploy/intranet/runtime/entity_index.json')
     if (ROOT / 'deploy/intranet/runtime/schema.unified.mysql.sql').is_file():
         copy_file(ROOT / 'deploy/intranet/runtime/schema.unified.mysql.sql', d / 'deploy/intranet/runtime/schema.unified.mysql.sql')
+    if (ROOT / 'deploy/scaffolding').is_dir():
+        for sc_file in sorted((ROOT / 'deploy/scaffolding').iterdir()):
+            if sc_file.is_file():
+                is_exec = sc_file.suffix == '.sh' or sc_file.name == 'migrate_storage.py'
+                copy_file(sc_file, d / 'deploy/scaffolding' / sc_file.name, executable=is_exec)
+    try:
+        import importlib.util as _ilu
+        _pm_spec = _ilu.find_spec('pymysql')
+        if _pm_spec and _pm_spec.origin:
+            _pm_dir = Path(_pm_spec.origin).resolve().parent
+            if _pm_dir.is_dir():
+                for _pf in sorted(_pm_dir.rglob('*.py')):
+                    _rel = _pf.relative_to(_pm_dir)
+                    if 'tests' not in _rel.parts and '__pycache__' not in _rel.parts:
+                        copy_file(_pf, d / 'vendor/pymysql' / _rel)
+    except Exception:
+        pass
     if (ROOT / 'datasets/es_sync_samples').is_dir():
         copy_tree_clean(ROOT / 'datasets/es_sync_samples', d / 'datasets/es_sync_samples')
 
@@ -419,8 +438,8 @@ else
 fi
 export PYTHONPATH="$BASE"
 
-RUN_DIR="$BASE/run"
-LOG_DIR="$BASE/logs"
+RUN_DIR="${MSG_RECEIVER_RUN_DIR:-$BASE/run}"
+LOG_DIR="${MSG_RECEIVER_LOG_DIR:-$BASE/logs}"
 PID_FILE="$RUN_DIR/msg_receiver.pid"
 ENV_FILE="${MSG_RECEIVER_ENV_FILE:-$BASE/msg_receiver.env}"
 mkdir -p "$RUN_DIR" "$LOG_DIR"
@@ -474,8 +493,10 @@ probe_host = '127.0.0.1' if host in ('', '0.0.0.0', '::') else host
 if ':' in probe_host and not probe_host.startswith('['):
     probe_host = f'[{probe_host}]'
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-with opener.open(f'http://{probe_host}:{port}/healthz', timeout=1.0) as resp:
-    sys.exit(0 if resp.status == 200 else 1)
+# 公开模式下 GET /healthz 返回 404；就绪探针改用两种模式下都稳定返回 204 的 OPTIONS /v1/messages
+req = urllib.request.Request(f'http://{probe_host}:{port}/v1/messages', method='OPTIONS')
+with opener.open(req, timeout=1.0) as resp:
+    sys.exit(0 if resp.status in (200, 204) else 1)
 PYEOF
 }
 
@@ -510,7 +531,7 @@ case "${1:-status}" in
                 kill "$(cat "$PID_FILE")" 2>/dev/null || true
             fi
             rm -f "$PID_FILE"
-            echo "msg_receiver failed healthz readiness within 15s; inspect $LOG_DIR/supervisor.out" >&2
+            echo "msg_receiver failed readiness probe (OPTIONS /v1/messages) within 15s; inspect $LOG_DIR/supervisor.out" >&2
             exit 1
         fi
         ;;
@@ -616,6 +637,28 @@ def build_module_02_tester_web(bundle_root: Path, portable_py: Path) -> dict:
             write_text_file(d / rel, '')
 
     copy_file(ROOT / 'msg_tester_web.env.example', d / 'msg_tester_web.env.example')
+    if (ROOT / 'frontend').is_dir():
+        copy_tree_clean(ROOT / 'frontend', d / 'frontend')
+    if (ROOT / 'deploy/nginx/huaxia-separated.conf').is_file():
+        copy_file(ROOT / 'deploy/nginx/huaxia-separated.conf', d / 'deploy/nginx/huaxia-separated.conf')
+    write_text_file(
+        d / 'serve-frontend-static.sh',
+        """#!/bin/sh
+# Pure-offline separated static frontend server (zero Python BFF state; frontend/ talks directly to msg_receiver /v1/*)
+set -eu
+BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -x "$BASE/python/bin/python3.12" ]; then
+    export LD_LIBRARY_PATH="$BASE/python/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    PY_BIN="$BASE/python/bin/python3.12"
+else
+    PY_BIN=$(command -v python3)
+fi
+HOST="${FRONTEND_HOST:-0.0.0.0}"
+PORT="${FRONTEND_PORT:-8080}"
+exec "$PY_BIN" -I -S -B -m http.server "$PORT" --bind "$HOST" --directory "$BASE/frontend"
+""",
+        executable=True,
+    )
     copy_file(ROOT / 'datasets/spot_bond/现券语料验证场景.xlsx', d / 'datasets/spot_bond/spot_bond_validation_cases.xlsx')
     if (ROOT / 'datasets/spot_bond/messages.jsonl').is_file():
         copy_file(ROOT / 'datasets/spot_bond/messages.jsonl', d / 'datasets/spot_bond/messages.jsonl')
@@ -651,8 +694,8 @@ else
 fi
 export PYTHONPATH="$BASE"
 
-RUN_DIR="$BASE/run"
-LOG_DIR="$BASE/logs"
+RUN_DIR="${MSG_TESTER_RUN_DIR:-$BASE/run}"
+LOG_DIR="${MSG_TESTER_LOG_DIR:-$BASE/logs}"
 PID_FILE="$RUN_DIR/msg_tester_web.pid"
 ENV_FILE="${MSG_TESTER_ENV_FILE:-$BASE/msg_tester_web.env}"
 mkdir -p "$RUN_DIR" "$LOG_DIR"
@@ -1022,6 +1065,10 @@ def build_module_05_dify_dsl(bundle_root: Path) -> Path:
         src = ROOT / 'examples/dify' / ex_name
         if src.is_file():
             copy_file(src, mod_dir / 'sandbox-no-llm' / ex_name)
+    if (ROOT / 'dify/flows/import').is_dir():
+        for flow_file in sorted((ROOT / 'dify/flows/import').iterdir()):
+            if flow_file.is_file() and flow_file.suffix in {'.yml', '.json', '.md'}:
+                copy_file(flow_file, mod_dir / 'dify-test-0.15-direct-flows' / flow_file.name)
 
     readme = """# 华夏理财｜现券与资金 Dify 1.18 工作流 DSL 离线导入与发布说明
 
@@ -1112,14 +1159,11 @@ vi msg_receiver.env   # 配置端口、DIFY_SPOT_BOND_*、DIFY_MONEY_* 及 DOWNS
 ./logs.sh
 ```
 
-核心接口一览：
-- `GET /healthz`：健康检查与当前生效 Dify 驱动、ES 索引文档规模及自动抓取计划状态巡检；
-- `POST /v1/messages/parse`：单条现券 (`spot_bond`) 或资金 (`money_market`) 语料实时解析与三路推送；
-- `POST /v1/qidian/batches`：QTrade 采集器批量幂等投递接口（`huaxia.qidian.v1`，回写 `X-Huaxia-Batch-ID`）；
-- `POST /v1/entities/es-sync`：从配置目录 `ES_SYNC_DIR` 或上传报文触发 ES 四文件同步；
-- `POST /v1/entities/es-config`：在线热修改 `sync_dir`、`sync_schedule`、`require_ok_file` 及 ES 连接参数并可持久化回写 `.env`；
-- `POST /v1/entities/fuzzy-match`：对外分词与模糊匹配接口（自动返回实体类别及全称、简称、代码）；
-- `GET|POST /v1/workflows/config`：查询或零停机热更新现券/资金 Dify 工作流配置。
+核心接口一览（默认公开模式 `MSG_RECEIVER_PUBLIC_ONLY=1` 只对外部 IM 采集端开放下面两个 POST，其余路径返回 404；测试环境设为 `0` 才恢复测试台/管理/查询等内部路由）：
+- `POST /v1/messages`：一次一条聊天消息事件（go-cqhttp / OneBot v11 风格：`post_type`、`message_type` 私聊/群聊、`self_id`、`message_id`、`user_id`、`time`、`message_seq`、`message` 消息段）。按“本账号+对方/群”划分会话，入库后按会话、按发送时间串行消费，多会话并行；响应只是收下回执。没有批量、没有批次、没有心跳；
+- `POST /v1/files`：转存对话里的图片/语音/视频/文件（原始字节或 multipart），返回 `file_id`（sha256），供消息段引用；
+- `OPTIONS /v1/messages`：跨域预检（204），`service-ctl.sh` 就绪探针也使用它；
+- 非公开模式下另有 `GET /healthz`、`POST /v1/messages/parse`、`POST /v1/qidian/batches`、`POST /v1/entities/fuzzy-match`、`GET|POST /v1/workflows/config` 等内部接口。
 
 ---
 

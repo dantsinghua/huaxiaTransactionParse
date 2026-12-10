@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "huaxia/msg_parser/flows/fb_speech_act",
+  "title": "F-B 言语行为判定 huaxia-spot-speech-act",
+  "description": "只输出标签和布尔标志，不输出任何价量。承接动作由规则状态机按 label 执行。",
+  "input": {
+    "type": "object",
+    "required": ["segment_id", "speaker", "text", "last_proposer", "pending_proposal"],
+    "additionalProperties": false,
+    "properties": {
+      "segment_id": {"type": "string"},
+      "speaker": {"enum": ["our", "counter"]},
+      "text": {"type": "string", "maxLength": 500},
+      "last_proposer": {"enum": ["our", "counter", null]},
+      "pending_proposal": {
+        "type": ["object", "null"],
+        "properties": {
+          "by": {"enum": ["our", "counter"]},
+          "bond_name": {"type": ["string", "null"]},
+          "yield_pct": {"type": ["number", "null"]},
+          "volume_wan": {"type": ["number", "null"]}
+        }
+      },
+      "recent": {"type": "array", "maxItems": 3, "items": {"type": "object", "properties": {"speaker": {"enum": ["our", "counter"]}, "text": {"type": "string"}}}}
+    }
+  },
+  "output": {
+    "type": "object",
+    "required": ["segment_id", "label", "evidence", "negated", "question", "conditional", "carries_params", "confidence"],
+    "additionalProperties": false,
+    "properties": {
+      "segment_id": {"type": "string"},
+      "label": {"enum": ["PURE_CONFIRM", "PARTIAL_CONFIRM", "QUOTE_PROPOSE", "QUESTION", "HOLD_CHAT", "STAND_FIRM", "CANCEL_INTENT", "OTHER"]},
+      "evidence": {"type": "string"},
+      "negated": {"type": "boolean"},
+      "question": {"type": "boolean"},
+      "conditional": {"type": "boolean"},
+      "carries_params": {"type": "boolean"},
+      "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+    }
+  }
+}

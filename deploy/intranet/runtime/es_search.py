@@ -16,6 +16,16 @@ import urllib.parse
 import urllib.request
 
 from huaxia.entity_resolution import normalize_entity_code, normalize_entity_name, _critical_tokens
+from huaxia.es_sync_fuzzy import (
+    ATTACHED_SERIAL_IN_TEXT_RE,
+    HARD_PUNCT_BOUNDARY_RE,
+    HORIZONTAL_SPACE_RE,
+    PURE_TENOR_TOKEN_RE,
+    _compatible_entity_tokens,
+    align_span_to_field,
+    extract_financial_features,
+    is_generic_boilerplate_span,
+)
 from runtime.feed import ContractError, api_token, endpoint, fetch_json, integer
 from runtime.obs_log import log_debug, log_error, log_info, log_warn, preview_text, redact_url
 
@@ -305,6 +315,7 @@ def candidate_spans(text):
     located = {}
     truncated = False
     monetary_ranges = [(m.start(), m.end()) for m in MONETARY_TOKEN_RE.finditer(text)]
+    attached_serial_ranges = [(m.start(), m.end()) for m in ATTACHED_SERIAL_IN_TEXT_RE.finditer(text)]
 
     def push(start, end, code_tok=False, is_ngram=False):
         nonlocal truncated
@@ -320,6 +331,8 @@ def candidate_spans(text):
             if start > 0 and text[start - 1].isascii() and text[start - 1].isalnum() and text[start].isascii() and text[start].isalnum():
                 return True
             if end < len(text) and text[end - 1].isascii() and text[end - 1].isalnum() and text[end].isascii() and text[end].isalnum():
+                return True
+            if any(start < ser_s and max(start + 2, ser_s - 3) <= end < ser_e for ser_s, ser_e in attached_serial_ranges):
                 return True
         key = (start, end)
         if key in located:
@@ -353,6 +366,52 @@ def candidate_spans(text):
             continue
         if not push(s, e, code_tok=True):
             return spans, True
+
+    # Priority 1.5: bundle human space-tokenized financial entity phrases (e.g. "中粮 福临 广盈 7号")
+    hard_clauses = []
+    h_last = 0
+    for h_mark in HARD_PUNCT_BOUNDARY_RE.finditer(text):
+        if h_mark.start() > h_last:
+            hard_clauses.append((h_last, h_mark.start()))
+        h_last = h_mark.end()
+    if h_last < len(text):
+        hard_clauses.append((h_last, len(text)))
+
+    for hc_s, hc_e in hard_clauses:
+        hc_str = text[hc_s:hc_e]
+        if not HORIZONTAL_SPACE_RE.search(hc_str):
+            continue
+        space_toks = []
+        t_last = 0
+        for sp_m in HORIZONTAL_SPACE_RE.finditer(hc_str):
+            if sp_m.start() > t_last:
+                space_toks.append((hc_s + t_last, hc_s + sp_m.start()))
+            t_last = sp_m.end()
+        if t_last < len(hc_str):
+            space_toks.append((hc_s + t_last, hc_e))
+        if len(space_toks) < 2:
+            continue
+        space_verb_stop = {'借', '出', '发', '押', '收', '买', '卖', '询', '报', '给'}
+        valid_flags = [
+            bool(text[ts:te].strip())
+            and (te - ts) <= 20
+            and text[ts:te].strip() not in space_verb_stop
+            and not re.match(r'^(?:借|出|押|收)\d', text[ts:te].strip())
+            and not any(cs <= ts and te <= ce for cs, ce in comp_ranges)
+            and not any(ms < te and ts < me for ms, me in monetary_ranges)
+            and not PURE_TENOR_TOKEN_RE.match(text[ts:te].strip())
+            and not CONNECTOR_RE.search(text[ts:te])
+            for ts, te in space_toks
+        ]
+        n_toks = len(space_toks)
+        for cnt in range(min(6, n_toks), 1, -1):
+            for i_s in range(0, n_toks - cnt + 1):
+                i_e = i_s + cnt
+                if all(valid_flags[i_s:i_e]):
+                    cs_p, ce_p = space_toks[i_s][0], space_toks[i_e - 1][1]
+                    if ce_p - cs_p <= 40 and re.search(r'[\u4e00-\u9fff]', text[cs_p:ce_p]):
+                        if not push(cs_p, ce_p):
+                            return spans, True
 
     # Priority 2: extract parenthesized entity phrases, all punctuation clauses, and CONNECTOR_RE sub-phrases
     def _push_paren_segment(seg_s, seg_e):
@@ -566,12 +625,14 @@ def _ocr_wildcards(text):
 
 
 def _fuzzy_query(text, entity_type, kinds, size):
-    if text.strip() in GENERIC_STOP_SPANS or normalize_entity_name(text) in GENERIC_STOP_SPANS:
+    if text.strip() in GENERIC_STOP_SPANS or normalize_entity_name(text) in GENERIC_STOP_SPANS or is_generic_boilerplate_span(text):
         return None
     fields = []
     should = []
     patterns = []
-    for cand in dict.fromkeys([text, unicodedata.normalize('NFKC', text)]):
+    nfkc = unicodedata.normalize('NFKC', text)
+    comp = re.sub(r'\s+', '', nfkc)
+    for cand in dict.fromkeys([text, nfkc, comp]):
         if 2 <= len(cand) <= 32:
             sub_pat = '*' + _wildcard_literal(cand) + '*'
             if sub_pat not in patterns:
@@ -579,6 +640,14 @@ def _fuzzy_query(text, entity_type, kinds, size):
         for ocr_pat in _ocr_wildcards(cand):
             if ocr_pat not in patterns:
                 patterns.append(ocr_pat)
+    qf = extract_financial_features(text, entity_type)
+    cjk = [ch for ch in re.findall(r'[\u4e00-\u9fff]', qf['cleaned']) if ch not in {'号', '期', '款', '类', '天', '年', '月'}]
+    if len(cjk) >= 2 and qf['serials']:
+        ser = qf['serials'][0]
+        head2 = _wildcard_literal(''.join(cjk[:2]))
+        for sk_pat in (f'{head2}*{_wildcard_literal(ser)}*', f'*{head2}*{_wildcard_literal(ser)}*'):
+            if sk_pat not in patterns:
+                patterns.append(sk_pat)
     if 'name' in kinds:
         fields.append('name^3')
         should.extend({'wildcard': {'name.keyword': {'value': pattern, 'case_insensitive': True}}} for pattern in patterns)
@@ -744,27 +813,7 @@ def _align(span, label, kind, entity_type):
         if left == right:
             return 1.0
         return round(len(left) / len(right), 6)
-    if not _compatible(span, label, entity_type):
-        return None
-    left, right = normalize_entity_name(span), normalize_entity_name(label)
-    if not left or not right:
-        return None
-    if left == right:
-        return 1.0
-    if not re.search(r'[A-Za-z\u4e00-\u9fff]', left) or MONETARY_TOKEN_RE.search(span):
-        return None
-    if span.strip() in GENERIC_STOP_SPANS or left in GENERIC_STOP_SPANS:
-        return None
-    if min(len(left), len(right)) >= 2 and (left in right or right in left):
-        if len(left) == 2 and len(right) > 10:
-            return None
-        return round(min(0.9, 0.65 + 0.25 * min(len(left), len(right)) / max(len(left), len(right))), 6)
-    distance = _typo_distance(left, right)
-    if distance is None:
-        return None
-    if distance == 0:
-        return round(min(0.9, 0.65 + 0.25 * len(left) / max(len(left), len(right))), 6)
-    return round(1 - distance / len(left), 6)
+    return align_span_to_field(span, label, kind, entity_type)
 
 
 def _typo_distance(left, right):
@@ -814,13 +863,7 @@ def _edit_within(left, right, limit):
 
 
 def _compatible(span, label, entity_type):
-    query_numbers, query_classes = _critical_tokens(span)
-    numbers, classes = _critical_tokens(label)
-    if query_numbers and numbers and query_numbers != numbers:
-        return False
-    if entity_type in ('account', 'plan', 'product') and query_classes and classes and query_classes != classes:
-        return False
-    return True
+    return _compatible_entity_tokens(span, label, entity_type)
 
 
 def _overlap(left, right):
@@ -828,8 +871,14 @@ def _overlap(left, right):
 
 
 def _better(new, old):
-    return (new['score'], new['end'] - new['start'], -new['start']) > (
-        old['score'], old['end'] - old['start'], -old['start'])
+    new_len = new['end'] - new['start']
+    old_len = old['end'] - old['start']
+    if new['start'] <= old['start'] and old['end'] <= new['end'] and new_len > old_len and new['score'] >= 0.84 and old['score'] < 1.0:
+        return True
+    if old['start'] <= new['start'] and new['end'] <= old['end'] and old_len > new_len and old['score'] >= 0.84 and new['score'] < 1.0:
+        return False
+    return (new['score'], new_len, -new['start']) > (
+        old['score'], old_len, -old['start'])
 
 
 def _collapse(found, requested):
@@ -847,5 +896,29 @@ def _collapse(found, requested):
             kept[overlapping_idxs[0]] = item
             for idx in reversed(overlapping_idxs[1:]):
                 del kept[idx]
-    kept.sort(key=lambda row: (row['start'], order[row['entity_type']], row['entity_id']))
-    return kept
+    strong_covers = [item for item in kept if item['score'] >= 0.80]
+    cleaned = []
+    for item in kept:
+        item_len = item['end'] - item['start']
+        is_code_hit = item.get('matched_on') == 'code'
+        suppressed = False
+        if not is_code_hit:
+            for cov in strong_covers:
+                if cov is item:
+                    continue
+                cov_len = cov['end'] - cov['start']
+                if cov['start'] <= item['start'] and item['end'] <= cov['end'] and cov_len > item_len:
+                    if item['score'] < 1.0:
+                        suppressed = True
+                        break
+                    if cov['score'] >= 0.93 or (
+                        cov['entity_type'] in ('plan', 'product', 'bond')
+                        and item['entity_type'] == 'institution'
+                        and cov['score'] >= 0.80
+                    ):
+                        suppressed = True
+                        break
+        if not suppressed:
+            cleaned.append(item)
+    cleaned.sort(key=lambda row: (row['start'], order[row['entity_type']], row['entity_id']))
+    return cleaned

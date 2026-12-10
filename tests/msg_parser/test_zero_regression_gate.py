@@ -1,0 +1,105 @@
+"""零恶化门禁（GATE-*，PRD §4 / 草案 §9）：用 eval-harness 的 evaluate/compare 逐条、逐轮比对。
+
+- 规则层门禁：msg_parser(policy=off) 相对离线基线 engine 不恶化；136 条 doc 口径 >= 92%；格式化行情门禁；
+- 大模型门禁（离线）：assist + 故意出错的模拟模型（chaos）相对 rules-only 恶化 0 条，231 轮逐轮业务结果一致，且无任何补丁被采用。
+真模型版本见 test_live_dify.py（HUAXIA_LIVE_DIFY_TEST=1）。
+"""
+from __future__ import annotations
+
+import unittest
+
+from . import _support as S
+
+
+class _EvalMixin:
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ev = S.eval_api()
+        cls.rules_pipe = S.build_pipeline('off')
+        cls._reports: dict = {}
+
+    @classmethod
+    def report(cls, name: str, driver, **kw) -> dict:
+        if name not in cls._reports:
+            cls._reports[name] = cls.ev.evaluate(driver, **kw)
+        return cls._reports[name]
+
+
+class RuleLayerGateTests(_EvalMixin, unittest.TestCase):
+
+    def test_GATE_01_rules_only_no_regression_vs_offline_engine(self) -> None:
+        """GATE-01 msg_parser(off) 相对离线 engine：136 条 doc/strict、231 轮 strict、S01–S20、B 组恶化 0。"""
+        base = self.report('engine', 'engine')
+        new = self.report('mp_off', S.pipeline_driver(self.rules_pipe))
+        cmp = self.ev.compare(base, new)
+        self.assertTrue(cmp['gate_passed'], f'恶化 {cmp["regression_count"]}：{ {k: v for k, v in cmp["regressions"].items() if v} }')
+
+    def test_GATE_02_doc_accuracy_at_least_92pct(self) -> None:
+        """GATE-02 136 条 doc 确认口径（K1–K9）准确率 >= 92%（P2 验收；四大专项错例清零）。"""
+        rep = self.report('mp_off', S.pipeline_driver(self.rules_pipe))
+        summary = rep['summary']
+        doc = summary.get('doc_confirmed') or summary['doc']
+        gate = summary.get('gate') or {}
+        self.assertGreaterEqual(doc['rate'], 0.92, f'doc_confirmed {doc["passed"]}/{doc["total"]}')
+        if 'doc_confirmed_ge_92' in gate:
+            self.assertTrue(gate['doc_confirmed_ge_92'], gate)
+        focus = {'简称前缀被当成收益率', '确认语没有按对手量更新我方量', '格式化行情误落成报价', '我方价与对手价写反或空字段被填上'}
+        by_sub = doc.get('by_subtype') or {}
+        for name in focus:
+            if name in by_sub:
+                st = by_sub[name]
+                self.assertEqual(st.get('passed'), st.get('total'), f'重点专项 {name} 未清零：{st}')
+
+    def test_GATE_03_formatted_quote_gates(self) -> None:
+        """GATE-03 格式化行情：我方纯行情 0 段误建询价、S15 估值冒充 0、S14 对峙提取、received/sent 切分全部正确、B 组 29/29。"""
+        rep = self.report('mp_off', S.pipeline_driver(self.rules_pipe))
+        g = rep['formatted']['gates']
+        self.assertEqual(g['sent_false_inquiry_samples'], 0, g)
+        self.assertEqual(g['s15_valuation_as_quote_roles'], 0, g)
+        self.assertTrue(g['s14_counter_extracted'], g)
+        self.assertEqual(g['received_quote_count_ok'], g['samples'], g)
+        self.assertEqual(g['sent_quote_count_ok'], g['samples'], g)
+        b = rep['batch']['gates']
+        self.assertEqual(b['all_ok'], b['corpus'], b)
+
+
+class LlmZeroRegressionGateTests(_EvalMixin, unittest.TestCase):
+
+    def test_GATE_04_chaos_llm_assist_no_regression(self) -> None:
+        """GATE-04 assist + chaos 模型 vs rules-only：compare.gate_passed=true（恶化 0）。"""
+        base = self.report('mp_off', S.pipeline_driver(self.rules_pipe))
+        chaos = S.build_pipeline('assist', fake=S.chaos_fake())
+        new = self.report('mp_chaos', S.pipeline_driver(chaos))
+        cmp = self.ev.compare(base, new)
+        self.assertTrue(cmp['gate_passed'], f'恶化 {cmp["regression_count"]}：{ {k: v for k, v in cmp["regressions"].items() if v} }')
+
+    def test_GATE_05_chaos_llm_turn_by_turn_identical(self) -> None:
+        """GATE-05 231 轮逐轮：assist + chaos 的业务结果与 rules-only 完全一致，且没有任何补丁被采用。"""
+        chaos_fake = S.chaos_fake()
+        chaos = S.build_pipeline('assist', fake=chaos_fake)
+        applied = []
+        for si in range(len(S.benchmark_segments())):
+            a, b = S.PipelineSession(chaos), S.PipelineSession(self.rules_pipe)
+            for m in S.segment_messages(si):
+                ra, rb = a.send(m), b.send(m)
+                applied += [(m['message_id'], d) for d in S.decisions_of(ra) if d.get('applied') or d.get('accepted')]
+                self.assertEqual(S.canonical(S.business_view(ra)), S.canonical(S.business_view(rb)),
+                                 f'{m["message_id"]}: {S.first_diff(S.business_view(ra), S.business_view(rb))}')
+        self.assertEqual(applied, [], f'chaos 模型的补丁通过了门：{applied[:5]}')
+        print(f'\n[GATE-05] chaos 模型调用 {chaos_fake.count()} 次（F-A {chaos_fake.count("F-A")} / F-B {chaos_fake.count("F-B")} / F-C {chaos_fake.count("F-C")}），采用 0')
+
+    def test_GATE_06_shadow_result_scoring_slot(self) -> None:
+        """GATE-06 shadow 档位 + use_shadow_result：评测插槽可用，且 chaos 下“采用后”结果同样不恶化。"""
+        base = self.report('mp_off_core', S.pipeline_driver(self.rules_pipe), formatted=False, batch=False)
+        shadow = S.build_pipeline({'residual_slots': 'shadow', 'speech_act': 'shadow', 'quote_residual': 'shadow'}, fake=S.chaos_fake())
+
+        def drv(message, state, history):
+            resp = S.call_pipeline(shadow, message, state, history, trace_level='full')
+            sr = (resp.get('parser_trace') or {}).get('shadow_result')
+            return (sr or resp['result']), S.resp_state(resp)
+        cmp = self.ev.compare(base, self.report('mp_shadow', drv, formatted=False, batch=False))
+        self.assertTrue(cmp['gate_passed'], f'恶化 {cmp["regression_count"]}')
+
+
+if __name__ == '__main__':
+    unittest.main()
