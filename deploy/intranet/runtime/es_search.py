@@ -18,18 +18,21 @@ import urllib.request
 from huaxia.entity_resolution import normalize_entity_code, normalize_entity_name, _critical_tokens
 from huaxia.es_sync_fuzzy import (
     ATTACHED_SERIAL_IN_TEXT_RE,
+    CONNECTOR_SPLIT_RE,
     DASH_CONNECTOR_RE,
     DECORATIVE_SYMBOL_RE,
     FOLLOWING_PRODUCT_MODIFIER_RE,
     HARD_PUNCT_BOUNDARY_RE,
     HORIZONTAL_SPACE_RE,
     INSTITUTION_GENEALOGY_ALIASES,
+    LEADING_CLAUSE_ADVERB_RE,
     PURE_CONNECTOR_TOKEN_RE,
     PURE_TENOR_TOKEN_RE,
     ZERO_WIDTH_RE,
     _compatible_entity_tokens,
     _extract_non_unit_brand_cjk,
     align_span_to_field,
+    apply_contextual_nlp_disambiguation,
     decompose_institution_name,
     extract_financial_features,
     is_generic_boilerplate_span,
@@ -82,13 +85,7 @@ BOUNDARY = re.compile(r'[\s,，。！？、；：;:!?\n\r\t（）()【】\[\]〔
 PAREN_SPAN_RE = re.compile(
     r'[A-Za-z0-9\u4e00-\u9fff_\-—–―−~～·•・]+(?:[（(【\[][A-Za-z0-9\u4e00-\u9fff_\-—–―~～·•・]{1,24}[)）】\]][A-Za-z0-9\u4e00-\u9fff_\-—–―−~～·•・]*)+'
 )
-CONNECTOR_RE = re.compile(
-    r'(?:请问一下|帮我看下|帮我查下|查一下|看一下|询一下|请问|以及|或者|能不能|可以买|可以做|'
-    r'买入|卖出|融出|融入|出给|借入|质押|押券|'
-    r'借(?=\s*(?:\d|O/N|T/N|S/N|隔夜))|出(?=\s*(?:\d|O/N|T/N|S/N|隔夜))|(?<![抵质])押(?=\s*[0-9A-Za-z\u4e00-\u9fff])|'
-    r'的|和|与|及|或|用|买|卖|吗|呢|吧)+',
-    re.IGNORECASE,
-)
+CONNECTOR_RE = CONNECTOR_SPLIT_RE
 COMPOSITE_CODE_TOKEN = re.compile(r'(?<![A-Za-z0-9._-])[A-Za-z0-9]{2,24}\.[A-Za-z]{2,6}(?![A-Za-z0-9])')
 CODE_TOKEN = re.compile(r'(?<![A-Za-z0-9.])[A-Za-z0-9_-]{4,32}(?![A-Za-z0-9.])')
 QUANTITY_UNIT_RE = re.compile(r'^\s*(?:(?:bp|BP|[kKwWeE])(?![A-Za-z0-9])|万|亿|元|块|%|天|日|个月|月|年|点|折|手|张)')
@@ -193,7 +190,8 @@ class EsCatalog:
         spans, truncated = candidate_spans(text)
         queries = [(span, entity_type) for span in spans for entity_type in requested]
         found = self._search(queries) if queries else []
-        collapsed = _collapse(found, requested)
+        disambiguated = apply_contextual_nlp_disambiguation(text, found, requested)
+        collapsed = _collapse(disambiguated, requested)
         response = {
             'protocol': 'huaxia.entity-fuzzy.v1',
             'enabled_types': list(self.types.keys()),
@@ -508,6 +506,17 @@ def candidate_spans(text):
     if last < len(text):
         pieces.append((last, len(text)))
 
+    def _push_with_trimmed_adverb(seg_s, seg_e):
+        if not push(seg_s, min(seg_e, seg_s + 40)):
+            return False
+        m_adv = LEADING_CLAUSE_ADVERB_RE.match(text[seg_s:seg_e])
+        if m_adv and seg_e - (seg_s + m_adv.end()) >= 2:
+            adv_s = seg_s + m_adv.end()
+            sub_segments.append((adv_s, seg_e))
+            if not push(adv_s, min(seg_e, adv_s + 40)):
+                return False
+        return True
+
     sub_segments = []
     for start, end in pieces:
         if not push(start, min(end, start + 40)):
@@ -520,16 +529,22 @@ def candidate_spans(text):
             if conn.start() > c_last:
                 seg_s, seg_e = start + c_last, start + conn.start()
                 sub_segments.append((seg_s, seg_e))
-                if not push(seg_s, min(seg_e, seg_s + 40)):
+                if not _push_with_trimmed_adverb(seg_s, seg_e):
                     return spans, True
             c_last = conn.end()
         if has_conn and c_last < len(clause):
             seg_s, seg_e = start + c_last, end
             sub_segments.append((seg_s, seg_e))
-            if not push(seg_s, min(seg_e, seg_s + 40)):
+            if not _push_with_trimmed_adverb(seg_s, seg_e):
                 return spans, True
         elif not has_conn:
             sub_segments.append((start, end))
+            m_adv0 = LEADING_CLAUSE_ADVERB_RE.match(clause)
+            if m_adv0 and end - (start + m_adv0.end()) >= 2:
+                adv_s0 = start + m_adv0.end()
+                sub_segments.append((adv_s0, end))
+                if not push(adv_s0, min(end, adv_s0 + 40)):
+                    return spans, True
 
     # Priority 3: supplement n-gram sliding windows across sub-segments (longest windows first across clauses)
     for seg_s, seg_e in sub_segments:
@@ -767,6 +782,10 @@ def _fuzzy_query(text, entity_type, kinds, size):
             for bh in b_heads:
                 for tn in list(dict.fromkeys(t_toks))[:4]:
                     _add_pat(f'*{bh}*{_wildcard_literal(tn)}*')
+        if 3 <= len(cjk) <= 6:
+            c_lits = [_wildcard_literal(ch) for ch in cjk]
+            for idx_c in range(len(c_lits)):
+                _add_pat('*' + ''.join(c_lits[:idx_c]) + '?' + ''.join(c_lits[idx_c + 1:]) + '*')
     if 'name' in kinds:
         fields.append('name^3')
         should.extend({'wildcard': {'name.keyword': {'value': pattern, 'case_insensitive': True}}} for pattern in patterns)
