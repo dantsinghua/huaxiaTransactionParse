@@ -115,6 +115,12 @@ def trace_ast_closure(entry_files: list[Path]) -> tuple[list[str], list[str]]:
                         if cand.is_file():
                             huaxia_files.add(f'huaxia/{parts[1]}.py')
                             queue.append(cand)
+                        pkg_dir = ROOT / 'huaxia' / parts[1]
+                        if pkg_dir.is_dir() and (pkg_dir / '__init__.py').is_file():
+                            for sub_py in sorted(pkg_dir.rglob('*.py')):
+                                rel_sub = sub_py.relative_to(ROOT).as_posix()
+                                huaxia_files.add(rel_sub)
+                                queue.append(sub_py)
                 elif top == 'scripts':
                     script_files.add('scripts/__init__.py')
                     parts = m.split('.')

@@ -50,6 +50,13 @@ from huaxia.corpus_io import (
     rows_to_batch_messages as _rows_to_batch_messages,
 )
 from huaxia.msg_receiver_service import load_env_file
+from huaxia.ws_hub import (
+    SimpleWebSocketClient,
+    compute_ws_accept,
+    ws_encode_frame,
+    ws_encode_text,
+    ws_read_frame,
+)
 
 UI_HTML_PATH = Path(__file__).with_name('tester_ui.html')
 
@@ -121,6 +128,12 @@ class ReceiverGatewayClient:
                 return he.code, json.loads(raw)
             except Exception:
                 return he.code, {'error': raw or f'HTTP_{he.code}'}
+
+
+    def ws_url(self, path_and_query: str) -> str:
+        parsed = urllib.parse.urlsplit(self.base_url)
+        ws_scheme = 'wss' if parsed.scheme == 'https' else 'ws'
+        return f'{ws_scheme}://{parsed.netloc}{path_and_query}'
 
 
 class TesterWebHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -259,6 +272,15 @@ def make_tester_handler(
                     'tester_config': ui_cfg,
                     'mock_downstream_counts': ds_snap['counts'],
                 })
+            if path == '/api/mq/ws':
+                return self._relay_mq_websocket(parsed.query)
+            if path == '/api/mq/messages':
+                q_suffix = f'?{parsed.query}' if parsed.query else ''
+                try:
+                    code, res = gateway.call('GET', f'/v1/mq/messages{q_suffix}')
+                except Exception as exc:
+                    code, res = 503, {'error': str(exc)}
+                return self._send_json(code, res)
             if path == '/api/mock-downstream/records':
                 return self._send_json(200, mock_ds.snapshot())
             if path == '/api/es/status':
@@ -323,9 +345,19 @@ def make_tester_handler(
                     code, res = gateway.call('POST', '/v1/workflows/probe', body)
                     return self._send_json(code, res)
 
-                if path == '/api/es/fuzzy-match':
+                if path in ('/api/es/fuzzy-match', '/api/entities/fuzzy-match'):
                     body = json.loads(raw.decode('utf-8'))
                     code, res = gateway.call('POST', '/v1/entities/fuzzy-match', body)
+                    return self._send_json(code, res)
+
+                if path == '/api/mq/drain':
+                    body = json.loads(raw.decode('utf-8')) if raw else {}
+                    code, res = gateway.call('POST', '/v1/mq/drain', body)
+                    return self._send_json(code, res)
+
+                if path.startswith('/api/mq/messages/') and path.endswith('/retry'):
+                    mq_id = urllib.parse.quote(path[len('/api/mq/messages/'):-len('/retry')].strip('/'), safe='')
+                    code, res = gateway.call('POST', f'/v1/mq/messages/{mq_id}/retry', {})
                     return self._send_json(code, res)
 
                 if path == '/api/es/sync':
@@ -404,6 +436,86 @@ def make_tester_handler(
                 return self._send_json(500, {'error': f'{type(exc).__name__}:{exc}'})
 
             return self._send_json(404, {'error': 'NOT_FOUND'})
+
+        def _relay_mq_websocket(self, raw_query: str) -> None:
+            """将浏览器 `/api/mq/ws` 升级为 RFC 6455 WebSocket 并实时双向桥接至独立后端 `msg_receiver` `/v1/mq/ws`。"""
+            sec_key = self.headers.get('Sec-WebSocket-Key')
+            upgrade_hdr = (self.headers.get('Upgrade') or '').lower()
+            if not sec_key or 'websocket' not in upgrade_hdr:
+                return self._send_json(426, {'error': 'WEBSOCKET_UPGRADE_REQUIRED'})
+
+            upstream_path = '/v1/mq/ws' + (f'?{raw_query}' if raw_query else '')
+            ws_headers = {'Authorization': f'Bearer {gateway.api_key}'} if gateway.api_key else {}
+            try:
+                upstream = SimpleWebSocketClient(gateway.ws_url(upstream_path), headers=ws_headers, timeout_s=8.0)
+            except Exception as exc:
+                return self._send_json(503, {'error': f'UPSTREAM_WS_UNAVAILABLE:{exc}'})
+
+            accept_val = compute_ws_accept(sec_key)
+            client_sock = self.connection
+            resp = (
+                'HTTP/1.1 101 Switching Protocols\r\n'
+                'Upgrade: websocket\r\n'
+                'Connection: Upgrade\r\n'
+                f'Sec-WebSocket-Accept: {accept_val}\r\n'
+                '\r\n'
+            )
+            client_sock.sendall(resp.encode('ascii'))
+            self.close_connection = True
+
+            done_evt = threading.Event()
+            write_lock = threading.Lock()
+
+            def _send_to_browser(frame: bytes) -> bool:
+                try:
+                    with write_lock:
+                        client_sock.sendall(frame)
+                    return True
+                except OSError:
+                    return False
+
+            def _browser_to_upstream() -> None:
+                try:
+                    client_sock.settimeout(60.0)
+                    while not done_evt.is_set():
+                        try:
+                            opcode, data = ws_read_frame(client_sock)
+                        except TimeoutError:
+                            if not _send_to_browser(ws_encode_frame(b'hb', opcode=0x9)):
+                                break
+                            continue
+                        if opcode == 0x8:
+                            _send_to_browser(ws_encode_frame(b'', opcode=0x8))
+                            break
+                        if opcode == 0x9:
+                            _send_to_browser(ws_encode_frame(data[:125], opcode=0xA))
+                            continue
+                        if opcode == 0x1 and data:
+                            try:
+                                upstream.send_json(json.loads(data.decode('utf-8')))
+                            except Exception:
+                                break
+                except (OSError, ConnectionError, ValueError):
+                    pass
+                finally:
+                    done_evt.set()
+                    upstream.close()
+
+            bt = threading.Thread(target=_browser_to_upstream, daemon=True)
+            bt.start()
+            try:
+                while not done_evt.is_set():
+                    try:
+                        msg_obj = upstream.recv_json(timeout_s=1.0)
+                    except TimeoutError:
+                        continue
+                    except (OSError, ConnectionError, ValueError):
+                        break
+                    if not _send_to_browser(ws_encode_text(json.dumps(msg_obj, ensure_ascii=False))):
+                        break
+            finally:
+                done_evt.set()
+                upstream.close()
 
     return Handler
 

@@ -1652,6 +1652,44 @@
       .chat-column { min-height: 580px; }
       .five-grid, .wf-grid, .es-sync-grid, .es-four-stats { grid-template-columns: 1fr 1fr; }
     }
+    .ws-pill { display:inline-flex; align-items:center; gap:7px; padding:5px 11px; border-radius:999px; background:rgba(59,130,246,0.12); border:1px solid rgba(96,165,250,0.34); font-size:11px; color:#93C5FD; font-family:var(--font-mono); white-space:nowrap; }
+    .ws-pill.connected { background:rgba(16,185,129,0.12); border-color:rgba(52,211,153,0.36); color:#6EE7B7; }
+    .ws-dot { width:7px; height:7px; border-radius:50%; background:#60A5FA; }
+    .ws-pill.connected .ws-dot { background:#10B981; box-shadow:0 0 8px rgba(16,185,129,0.72); }
+    .msg-row.bond-dim { opacity:0.36; filter:saturate(0.65); }
+    .msg-row.bond-focused .msg-bubble { box-shadow:0 0 0 2px rgba(96,165,250,0.72), 0 10px 24px -6px rgba(59,130,246,0.45); }
+    .ctx-bond-pill { display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; font-size:10.5px; font-weight:600; background:rgba(59,130,246,0.16); border:1px solid rgba(96,165,250,0.38); color:#BAE6FD; cursor:pointer; }
+    .ctx-bond-pill:hover, .ctx-bond-pill.active { background:rgba(37,99,235,0.42); border-color:#60A5FA; color:#FFF; }
+    .rb-filter-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:9px; }
+    .rb-reset-pill { padding:3px 10px; border-radius:999px; border:1px solid rgba(148,163,184,0.30); background:rgba(15,23,42,0.72); color:#CBD5E1; font-size:11px; font-weight:600; cursor:pointer; }
+    .rb-reset-pill.active, .rb-reset-pill:hover { background:rgba(59,130,246,0.26); border-color:rgba(96,165,250,0.50); color:#FFF; }
+    .rb-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(240px, 1fr)); gap:10px; }
+    .rb-card { padding:10px 12px; border-radius:12px; background:rgba(15,23,42,0.74); border:1px solid rgba(148,163,184,0.20); cursor:pointer; display:flex; flex-direction:column; gap:7px; }
+    .rb-card.focused { border-color:#60A5FA; background:linear-gradient(145deg, rgba(30,58,138,0.34), rgba(15,23,42,0.88)); }
+    .rb-top { display:flex; align-items:flex-start; justify-content:space-between; gap:6px; }
+    .rb-bond-title { font-size:13px; font-weight:700; color:#F8FAFC; }
+    .rb-bond-code { font-size:11px; color:#93C5FD; font-family:var(--font-mono); }
+    .rb-qgrid { display:grid; grid-template-columns:1fr 1fr; gap:5px 8px; font-size:11px; padding-top:4px; border-top:1px solid rgba(255,255,255,0.06); }
+    .quebee-flags-row { display:flex; flex-wrap:wrap; gap:4px; }
+    .quebee-chip { display:inline-flex; align-items:center; padding:1px 6px; border-radius:4px; font-size:10px; font-weight:600; font-family:var(--font-mono); border:1px solid rgba(148,163,184,0.26); background:rgba(30,41,59,0.75); color:#CBD5E1; }
+    .quebee-chip.star { background:rgba(245,158,11,0.18); border-color:rgba(251,191,36,0.45); color:#FDE68A; }
+    .quebee-chip.div { background:rgba(14,165,233,0.18); border-color:rgba(56,189,248,0.42); color:#BAE6FD; }
+    .quebee-chip.oco { background:rgba(168,85,247,0.18); border-color:rgba(192,132,252,0.44); color:#E9D5FF; }
+    .quebee-chip.dark { background:rgba(244,63,94,0.18); border-color:rgba(251,113,133,0.44); color:#FECDD3; }
+    .quebee-chip.exer { background:rgba(16,185,129,0.18); border-color:rgba(52,211,153,0.44); color:#A7F3D0; }
+    .spot-deals-stack, .repo-deals-stack { display:flex; flex-direction:column; gap:10px; margin-top:6px; }
+    .spot-deal-item, .repo-deal-card { padding:11px 13px; border-radius:12px; background:rgba(6,78,59,0.24); border:1px solid rgba(52,211,153,0.34); display:flex; flex-direction:column; gap:8px; }
+    .spot-deal-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+    .deal-core-grid { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:7px; }
+    .deal-core-cell { padding:6px 9px; border-radius:8px; background:rgba(15,23,42,0.62); border:1px solid rgba(255,255,255,0.07); }
+    .repo-party-banner { display:grid; grid-template-columns:repeat(auto-fit, minmax(205px, 1fr)); gap:8px; margin-bottom:9px; }
+    .repo-party-box { padding:8px 10px; border-radius:10px; background:rgba(15,23,42,0.68); border:1px solid rgba(52,211,153,0.25); display:flex; flex-direction:column; gap:3px; }
+    .repo-party-lbl { font-size:10.5px; color:#93C5FD; font-weight:600; }
+    .repo-party-main { font-size:12.5px; font-weight:700; color:#F8FAFC; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+    .repo-party-sub { font-size:11px; color:#A7F3D0; line-height:1.35; }
+    .mq-stream-list { display:flex; flex-direction:column; gap:6px; max-height:200px; overflow-y:auto; margin-bottom:8px; }
+    .mq-stream-row { padding:7px 10px; border-radius:9px; background:rgba(15,23,42,0.74); border:1px solid rgba(96,165,250,0.22); display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11.5px; cursor:pointer; }
+    .mq-stream-row.active, .mq-stream-row:hover { border-color:#60A5FA; background:rgba(30,58,138,0.30); }
   </style>
 </head>
 <body>
@@ -1675,6 +1713,10 @@
     </div>
 
     <div class="topbar-actions">
+      <div class="ws-pill" id="mq-ws-pill" title="WebSocket 实时消费 Kafka 消息队列，按 sendTime 升序保序">
+        <span class="ws-dot"></span>
+        <span id="mq-ws-status-text">Kafka WS 连接中...</span>
+      </div>
       <div class="status-pill" id="status-pill" title="页面所有解析均实时调用独立后台 msg_receiver 执行 Dify 工作流 / DSL">
         <span class="pulse-dot"></span>
         <span id="backend-status-text">msg_receiver 连接检查中...</span>
@@ -1771,6 +1813,13 @@
 
         <!-- ******************** A. 现券专属看板组 (spot_bond) ******************** -->
         <div id="spot-inspector-group" class="domain-inspector-group">
+          <div class="inspector-card glass-panel" id="spot-active-bonds-card" style="display:none;">
+            <div class="rb-filter-bar">
+              <div class="card-title"><span class="spark"></span><span>当前在询 / 在聊债券列表（点击切换聚焦）</span><span class="mini-badge mono" id="spot-active-bonds-count">0 只</span></div>
+              <button class="rb-reset-pill active" id="btn-focus-all-bonds" onclick="selectFocusedBond('')">全部在聊</button>
+            </div>
+            <div class="rb-grid" id="spot-active-bonds-grid"></div>
+          </div>
           <!-- A1. 现券核心解析与双边盘口目标高亮卡 -->
           <div class="inspector-card glass-panel">
             <div class="card-header">
@@ -1820,40 +1869,27 @@
               </div>
             </div>
             <div class="hl-banner" id="res-hl-banner" style="display:none;"></div>
+            <div class="quebee-flags-row" id="res-quebee-flags" style="margin-top:8px;"></div>
             <div style="margin-top:8px;font-size:11.5px;color:var(--text-secondary);" id="res-attr-reason"></div>
           </div>
 
-          <!-- A2. 现券成交专属面板（识别成交后自动展开额外五要素） -->
+          <!-- A2. 现券成交专属面板（支持多笔成交，展示债券/期限/本方方向/价格/行权/量/清算/交易对手） -->
           <div class="inspector-card glass-panel deal-glass-card" id="deal-detail-card" style="display:none;">
             <div class="card-header" style="margin-bottom:8px;">
               <div class="card-title">
                 <span class="spark"></span>
-                <span style="color:#6EE7B7;">✅ 成交要素识别结果（含成交额外五要素）</span>
+                <span style="color:#6EE7B7;">✅ 成交要素识别结果（支持多笔成交 · 债券/期限/方向/价格/行权/量/清算/对手）</span>
               </div>
               <span class="mono" style="font-size:11.5px;color:#A7F3D0;" id="deal-stage-label"></span>
             </div>
-            <div style="font-size:13px;font-weight:600;color:#ECFDF5;margin-bottom:4px;" id="deal-headline"></div>
-            <div class="five-grid">
-              <div class="five-box">
-                <div class="meta-box-label">1. 剩余期限</div>
-                <div class="meta-box-value" id="deal-tenor">—</div>
-              </div>
-              <div class="five-box">
-                <div class="meta-box-label">2. 是否行权</div>
-                <div class="meta-box-value" id="deal-exercise">—</div>
-              </div>
-              <div class="five-box">
-                <div class="meta-box-label">3. 我方交易方向</div>
-                <div class="meta-box-value" id="deal-dir">—</div>
-              </div>
-              <div class="five-box">
-                <div class="meta-box-label">4. 对手方</div>
-                <div class="meta-box-value" id="deal-cp">—</div>
-              </div>
-              <div class="five-box">
-                <div class="meta-box-label">5. 清算时间</div>
-                <div class="meta-box-value" id="deal-clearing">—</div>
-              </div>
+            <div class="spot-deals-stack" id="spot-deals-list"></div>
+            <div style="font-size:13px;font-weight:600;color:#ECFDF5;margin-bottom:4px;display:none;" id="deal-headline"></div>
+            <div class="five-grid" style="display:none;">
+              <div class="five-box"><div class="meta-box-label">1. 剩余期限</div><div class="meta-box-value" id="deal-tenor">—</div></div>
+              <div class="five-box"><div class="meta-box-label">2. 是否行权</div><div class="meta-box-value" id="deal-exercise">—</div></div>
+              <div class="five-box"><div class="meta-box-label">3. 我方交易方向</div><div class="meta-box-value" id="deal-dir">—</div></div>
+              <div class="five-box"><div class="meta-box-label">4. 对手方</div><div class="meta-box-value" id="deal-cp">—</div></div>
+              <div class="five-box"><div class="meta-box-label">5. 清算时间</div><div class="meta-box-value" id="deal-clearing">—</div></div>
             </div>
           </div>
 
@@ -1928,11 +1964,13 @@
             </div>
 
             <div class="route-tabs">
+              <button class="route-tab" id="rp-mq_ws" onclick="selectDeliveryTab('mq_ws')">⚡ Kafka WS (按 sendTime) <span class="count" id="cnt-mq_ws">0</span></button>
               <button class="route-tab active" id="rp-current" onclick="selectDeliveryTab('current')">本条触发 <span class="count" id="cnt-current">0</span></button>
               <button class="route-tab" id="rp-inquiry" onclick="selectDeliveryTab('inquiry')">① 询价接口 <span class="count" id="cnt-inquiry">0</span></button>
               <button class="route-tab" id="rp-deal" onclick="selectDeliveryTab('deal')">② 成交接口 <span class="count" id="cnt-deal">0</span></button>
               <button class="route-tab" id="rp-batch_quote" onclick="selectDeliveryTab('batch_quote')">③ 批量报价接口 <span class="count" id="cnt-batch_quote">0</span></button>
             </div>
+            <div class="mq-stream-list" id="spot-mq-stream-list" style="display:none;"></div>
 
             <div class="stream-subbar">
               <span id="delivery-summary">暂无推送记录</span>
@@ -2027,6 +2065,15 @@
             </div>
           </div>
 
+          <!-- B1.5 资金回购成交要素识别结果（含模糊匹配交易对手与产品户） -->
+          <div class="inspector-card glass-panel deal-glass-card" id="mm-repo-deals-card" style="display:none;">
+            <div class="card-header" style="margin-bottom:8px;">
+              <div class="card-title"><span class="spark"></span><span style="color:#6EE7B7;">✅ 成交要素识别结果（含模糊匹配交易对手 & 产品户）</span></div>
+              <span class="mono" style="font-size:11.5px;color:#A7F3D0;" id="mm-repo-deals-count"></span>
+            </div>
+            <div class="repo-deals-stack" id="mm-repo-deals-list"></div>
+          </div>
+
           <!-- B2. 资金要素修改追踪卡 -->
           <div class="inspector-card glass-panel" id="mm-amend-card" style="display:none;">
             <div class="card-header" style="margin-bottom:8px;">
@@ -2035,12 +2082,13 @@
             <div class="amend-list" id="mm-amend-body"></div>
           </div>
 
-          <!-- B3. 验券/对券与质押债券清单 -->
+          <!-- B3. 兑券验券与质押债券清单 -->
           <div class="inspector-card glass-panel" id="mm-collateral-card" style="display:none;">
             <div class="card-header" style="margin-bottom:8px;">
-              <div class="card-title"><span class="spark"></span><span>验券 / 对券与质押债券清单识别</span></div>
+              <div class="card-title"><span class="spark"></span><span>兑券验券与质押债券清单识别（含模糊匹配交易对手 & 产品户）</span></div>
               <span style="font-size:11.5px;color:var(--text-secondary);" id="mm-collateral-count"></span>
             </div>
+            <div class="repo-party-banner" id="mm-collateral-party-banner"></div>
             <div class="table-scroll">
               <table class="glass-tbl">
                 <thead>
@@ -2243,11 +2291,13 @@
       <div id="es-sync-toast" class="mono" style="padding:0 16px 4px;font-size:11px;color:#6EE7B7;min-height:16px;"></div>
 
       <!-- 3 个一键分词模糊匹配典型测试示例（无横向滚动条、右边界保留 10px、超长省略号 + title 全称） -->
-      <div class="preset-strip" id="es-preset-strip">
+      <div class="preset-strip" id="es-preset-strip" style="flex-wrap:wrap;row-gap:5px;">
         <span class="preset-label">测试示例：</span>
-        <button class="preset-pill" title="① 四类混合自动识别（机构+110066.IB+资管+产品）" onclick="runEsPreset(0)">① 四类混合自动识别（机构+110066.IB+资管+产品）</button>
-        <button class="preset-pill" title="② 资金语料理财产品+对手资管+无后缀券码识别" onclick="runEsPreset(1)">② 资金语料理财产品+对手资管+无后缀券码识别</button>
-        <button class="preset-pill" title="③ OCR错别字模糊容错与无简称机构全称识别" onclick="runEsPreset(2)">③ OCR错别字模糊容错与无简称机构全称识别</button>
+        <button class="preset-pill" title="① 四类混合自动识别" onclick="runEsPreset(0)">① 四类混合识别</button>
+        <button class="preset-pill" title="② 国泰海通的君德利A、" onclick="runEsPreset(1)">② 国泰海通的君德利A</button>
+        <button class="preset-pill" title="③ 刚招银谈得共建02优不给福临广盈了，出给海通证券的优得利短债" onclick="runEsPreset(2)">③ 单句五指向消歧</button>
+        <button class="preset-pill" title="④ 国泰海通/海通证券/国泰证券/国君 + 福临7/广盈-7" onclick="runEsPreset(3)">④ 谱系+无前缀产品</button>
+        <button class="preset-pill" title="⑤ 资金验券无后缀券码" onclick="runEsPreset(4)">⑤ 资金产品+无后缀券码</button>
       </div>
 
       <div style="flex:1;min-height:10px;"></div>
@@ -3193,6 +3243,8 @@
 
     function clearResultPane() {
       // 清空现券看板
+      document.getElementById('spot-active-bonds-card').style.display = 'none';
+      document.getElementById('spot-active-bonds-grid').innerHTML = '';
       document.getElementById('spot-turn-indicator').textContent = '';
       document.getElementById('res-inquiry-id').textContent = '—';
       document.getElementById('res-intent-cn').textContent = '等待输入';
@@ -3207,11 +3259,13 @@
       document.getElementById('flag-bid').innerHTML = '';
       document.getElementById('flag-ofr').innerHTML = '';
       document.getElementById('res-hl-banner').style.display = 'none';
+      document.getElementById('res-quebee-flags').innerHTML = '';
       document.getElementById('res-attr-reason').textContent = '';
       const spotBadge = document.getElementById('deal-status-badge');
       spotBadge.className = 'status-badge';
       spotBadge.textContent = '未成交 / 等待输入';
       document.getElementById('deal-detail-card').style.display = 'none';
+      document.getElementById('spot-deals-list').innerHTML = '';
       document.getElementById('shorthand-amend-card').style.display = 'none';
       document.getElementById('batch-quotes-card').style.display = 'none';
       document.getElementById('spot-es-entities-card').style.display = 'none';
@@ -3237,8 +3291,11 @@
       document.getElementById('mm-collateral-req').textContent = '—';
       document.getElementById('mm-missing-hint').textContent = '—';
       document.getElementById('mm-inquiries-wrap').style.display = 'none';
+      document.getElementById('mm-repo-deals-card').style.display = 'none';
+      document.getElementById('mm-repo-deals-list').innerHTML = '';
       document.getElementById('mm-amend-card').style.display = 'none';
       document.getElementById('mm-collateral-card').style.display = 'none';
+      document.getElementById('mm-collateral-party-banner').innerHTML = '';
       document.getElementById('mm-es-entities-card').style.display = 'none';
       document.getElementById('mm-quotes-card').style.display = 'none';
       document.getElementById('mm-raw-json').innerHTML = syntaxHighlight({});
@@ -3321,21 +3378,38 @@
 
       const badge = document.getElementById('deal-status-badge');
       const dealCard = document.getElementById('deal-detail-card');
-      if (v.is_deal && v.deal_info) {
+      const rawDeals = (v.deal_list && v.deal_list.length) ? v.deal_list : (v.deal_info ? [v.deal_info] : []);
+      if (v.is_deal && rawDeals.length) {
         badge.className = 'status-badge done';
-        badge.textContent = '✅ 已识别成交 DONE';
+        badge.textContent = rawDeals.length > 1 ? `✅ 已识别 ${rawDeals.length} 笔成交 DONE` : '✅ 已识别成交 DONE';
         dealCard.style.display = 'flex';
-        const d = v.deal_info;
+        const d = rawDeals[rawDeals.length - 1];
         document.getElementById('deal-stage-label').textContent = `${d.deal_id} · ${d.confirmation_stage_cn}`;
         document.getElementById('deal-headline').textContent =
-          `${d.bond_code ? d.bond_code + (d.market ? '.' + d.market : '') + ' ' : ''}${d.bond_name || ''} ｜ 成交利率: ${fmtNum(d.yield_pct, '%')} ｜ 成交量: ${fmtNum(d.volume_wan, ' 万元')}`;
+          `${d.bond_code ? d.bond_code + (d.market ? '.' + d.market : '') + ' ' : ''}${d.bond_name || ''} ｜ 成交价: ${d.price_display || fmtNum(d.yield_pct, '%')} ｜ 成交量: ${fmtNum(d.volume_wan, ' 万元')}`;
         document.getElementById('deal-tenor').textContent = d.remaining_tenor || '未注明';
-        document.getElementById('deal-exercise').textContent = d.exercise_flag || '未注明';
+        document.getElementById('deal-exercise').textContent = d.is_exercise_cn || d.exercise_flag || '未注明';
         document.getElementById('deal-dir').textContent = d.our_direction_cn || '—';
         document.getElementById('deal-cp').textContent = d.counterparty || '—';
-        document.getElementById('deal-clearing').textContent = d.delivery_date_cn
-          ? `${d.delivery_date_cn} (${[d.delivery_date, d.clearing_time].filter(Boolean).join(' / ')})`
-          : (d.clearing_time || '—');
+        document.getElementById('deal-clearing').textContent = d.clearing_time || '—';
+        document.getElementById('spot-deals-list').innerHTML = rawDeals.map((dl, di) => `
+          <div class="spot-deal-item">
+            <div class="spot-deal-head">
+              <strong style="font-size:13px;color:#ECFDF5;">第 ${di + 1} 笔成交 · ${escapeHtml(dl.bond_name || '')} <span class="mono" style="color:#93C5FD;">${escapeHtml(dl.security_id || dl.bond_code || '')}</span></strong>
+              <span class="mini-badge deal mono">${escapeHtml(dl.deal_id || '')} · ${escapeHtml(dl.confirmation_stage_cn || '')}</span>
+            </div>
+            <div class="deal-core-grid">
+              <div class="deal-core-cell"><div class="meta-box-label">1. 债券</div><div class="meta-box-value">${escapeHtml(dl.bond_name || '—')} <span class="mono" style="color:#93C5FD;font-size:11px;">${escapeHtml(dl.security_id || '')}</span></div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">2. 剩余期限</div><div class="meta-box-value mono">${escapeHtml(dl.remaining_tenor || '未注明')}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">3. 本方交易方向</div><div class="meta-box-value">${escapeHtml(dl.our_direction_cn || '—')}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">4. 收益率 / 净价 / 全价</div><div class="meta-box-value mono" style="color:#FDE68A;">${escapeHtml(dl.price_display || fmtNum(dl.yield_pct, '%'))}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">5. 是否行权</div><div class="meta-box-value">${escapeHtml(dl.is_exercise ? '行权 (EXERCISE)' : '到期 (MATURITY)')}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">6. 成交量</div><div class="meta-box-value mono" style="color:#6EE7B7;">${escapeHtml(fmtNum(dl.volume_wan, ' 万元'))}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">7. 清算速度</div><div class="meta-box-value mono">${escapeHtml(dl.clearing_time || '—')}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">8. 交易对手</div><div class="meta-box-value">${escapeHtml(dl.counterparty || '—')}</div></div>
+            </div>
+          </div>
+        `).join('');
       } else if (v.is_match_pending) {
         badge.className = 'status-badge pending';
         badge.textContent = '⏳ 意向拍板（待 Done/成交单）';
@@ -3386,17 +3460,22 @@
         bqCard.style.display = 'none';
       }
 
+      renderSpotActiveBondsInTester(turn);
       renderCorpusEsEntitiesCard(v.es_entities, 'spot-es-entities-card', 'spot-es-entities-meta', 'spot-es-entities-tbody');
 
       const dlvs = turn.downstream_deliveries || [];
       document.getElementById('cnt-current').textContent = dlvs.length;
-      if (deliveryTab !== 'current') {
-        deliveryTab = 'current';
-        ['current', 'inquiry', 'deal', 'batch_quote'].forEach(t => {
-          document.getElementById('rp-' + t).classList.toggle('active', t === 'current');
-        });
+      if (deliveryTab === 'mq_ws') {
+        renderTesterMqStream();
+      } else {
+        if (deliveryTab !== 'current') {
+          deliveryTab = 'current';
+          ['mq_ws', 'current', 'inquiry', 'deal', 'batch_quote'].forEach(t => {
+            document.getElementById('rp-' + t)?.classList.toggle('active', t === 'current');
+          });
+        }
+        renderCurrentDeliveries(dlvs);
       }
-      renderCurrentDeliveries(dlvs);
     }
 
     function renderMoneyTurnResult(turn) {
@@ -3517,6 +3596,8 @@
         amCard.style.display = 'none';
       }
 
+      renderTesterRepoDealsAndCollateralParty(v);
+
       // 验券/对券与押券清单卡片
       const colCard = document.getElementById('mm-collateral-card');
       const cols = v.money_collaterals || [];
@@ -3626,15 +3707,180 @@
 
     function selectDeliveryTab(tab) {
       deliveryTab = tab;
-      ['current', 'inquiry', 'deal', 'batch_quote'].forEach(t => {
-        document.getElementById('rp-' + t).classList.toggle('active', t === tab);
+      ['mq_ws', 'current', 'inquiry', 'deal', 'batch_quote'].forEach(t => {
+        document.getElementById('rp-' + t)?.classList.toggle('active', t === tab);
       });
-      if (tab === 'current') {
+      if (tab === 'mq_ws') {
+        renderTesterMqStream();
+      } else if (tab === 'current') {
+        document.getElementById('spot-mq-stream-list').style.display = 'none';
         const turn = selectedTurnIdx >= 0 ? sessionTurns[selectedTurnIdx] : null;
         renderCurrentDeliveries(turn ? (turn.downstream_deliveries || []) : []);
       } else {
+        document.getElementById('spot-mq-stream-list').style.display = 'none';
         refreshDeliveries(true);
       }
+    }
+
+    let focusedBondKey = '';
+    const testerMqOrdered = [];
+    const testerMqSeen = new Set();
+
+    function selectFocusedBond(bKey, evt) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      const next = String(bKey || '').trim();
+      focusedBondKey = (next && focusedBondKey === next) ? '' : next;
+      const box = document.getElementById('chat-list');
+      if (box) {
+        box.querySelectorAll('.msg-row').forEach((row, idx) => {
+          const t = sessionTurns[idx];
+          const ctxs = (t && t.ui_view && t.ui_view.message_bond_contexts) || [];
+          const keys = ctxs.map(c => c.bond_key);
+          if (!focusedBondKey || currentDomain !== 'spot_bond') {
+            row.classList.remove('bond-dim', 'bond-focused');
+          } else if (keys.includes(focusedBondKey)) {
+            row.classList.add('bond-focused');
+            row.classList.remove('bond-dim');
+          } else {
+            row.classList.add('bond-dim');
+            row.classList.remove('bond-focused');
+          }
+        });
+      }
+      if (selectedTurnIdx >= 0 && sessionTurns[selectedTurnIdx]) {
+        renderTurnResult(sessionTurns[selectedTurnIdx]);
+      }
+    }
+
+    function renderSpotActiveBondsInTester(turn) {
+      const v = turn.ui_view || {};
+      const inqs = v.active_inquiries || [];
+      const card = document.getElementById('spot-active-bonds-card');
+      const grid = document.getElementById('spot-active-bonds-grid');
+      if (!card || !grid) return;
+      if (!inqs.length) {
+        card.style.display = 'none';
+        return;
+      }
+      card.style.display = 'flex';
+      document.getElementById('spot-active-bonds-count').textContent = `${inqs.length} 只`;
+      document.getElementById('btn-focus-all-bonds').classList.toggle('active', !focusedBondKey);
+      grid.innerHTML = inqs.map(b => {
+        const bKey = b.security_id || (b.bond_code ? b.bond_code + (b.market ? '.' + b.market : '') : b.bond_name);
+        const isFoc = focusedBondKey === bKey;
+        return `
+          <div class="rb-card${isFoc ? ' focused' : ''}" onclick="selectFocusedBond('${escapeHtml(bKey)}', event)">
+            <div class="rb-top">
+              <div><div class="rb-bond-title">${escapeHtml(b.bond_name || bKey)}</div><div class="rb-bond-code">${escapeHtml(b.security_id || b.bond_code || '')}</div></div>
+              <span class="mini-badge ${b.status === 'filled' ? 'deal' : 'quote'}">${escapeHtml(b.status || '询价中')}</span>
+            </div>
+            <div class="rb-qgrid">
+              <div>Bid: <strong class="mono" style="color:#6EE7B7;">${b.bid_yield_pct != null ? escapeHtml(b.bid_yield_pct) + '%' : '--'}/${b.bid_volume_wan != null ? escapeHtml(b.bid_volume_wan) : '--'}</strong></div>
+              <div>Ofr: <strong class="mono" style="color:#FDA4AF;">${b.ofr_yield_pct != null ? escapeHtml(b.ofr_yield_pct) + '%' : '--'}/${b.ofr_volume_wan != null ? escapeHtml(b.ofr_volume_wan) : '--'}</strong></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function _renderTesterFuzzyParty(title, rawVal, ent) {
+      const disp = rawVal || (ent && (ent.short_name || ent.full_name)) || '未提及';
+      const bdg = ent ? `<span class="ent-badge ${escapeHtml(ent.entity_type)}">${escapeHtml(ent.entity_type_label || ent.entity_type)} · ${escapeHtml(ent.code)}</span>` : '';
+      const sub = ent ? `<div class="repo-party-sub">全称：${escapeHtml(ent.full_name)}</div>` : '';
+      return `<div class="repo-party-box"><div class="repo-party-lbl">${escapeHtml(title)}</div><div class="repo-party-main"><span>${escapeHtml(disp)}</span>${bdg}</div>${sub}</div>`;
+    }
+
+    function renderTesterRepoDealsAndCollateralParty(v) {
+      const rdCard = document.getElementById('mm-repo-deals-card');
+      const rDeals = v.repo_deals || [];
+      if (rdCard) {
+        if (rDeals.length) {
+          rdCard.style.display = 'flex';
+          document.getElementById('mm-repo-deals-count').textContent = `共 ${rDeals.length} 笔`;
+          document.getElementById('mm-repo-deals-list').innerHTML = rDeals.map((rd, idx) => `
+            <div class="repo-deal-card">
+              <div class="spot-deal-head">
+                <strong style="color:#ECFDF5;">#${idx + 1} ${escapeHtml(rd.huaxia_repo_direction || rd.funding_direction || '')} · ${escapeHtml(rd.tenor || '')} · ${rd.rate_pct != null ? escapeHtml(rd.rate_pct) + '%' : '—'} · ${rd.amount_wan != null ? escapeHtml(rd.amount_wan) + '万' : '—'}</strong>
+                <span class="mini-badge deal mono">${escapeHtml(rd.deal_id || '')}</span>
+              </div>
+              <div class="repo-party-banner" style="margin-bottom:0;">
+                ${_renderTesterFuzzyParty('交易对手（模糊匹配）', rd.counterparty_institution_raw, rd.counterparty_institution_entity)}
+                ${_renderTesterFuzzyParty('本方产品户（模糊匹配）', rd.our_account_raw, rd.our_account_entity)}
+                ${_renderTesterFuzzyParty('对手产品户（模糊匹配）', rd.counterparty_account_raw, rd.counterparty_account_entity)}
+              </div>
+            </div>
+          `).join('');
+        } else {
+          rdCard.style.display = 'none';
+        }
+      }
+      const cols = v.money_collaterals || [];
+      const bannerEl = document.getElementById('mm-collateral-party-banner');
+      if (bannerEl && cols.length) {
+        const c0 = cols[0];
+        bannerEl.innerHTML = [
+          _renderTesterFuzzyParty('交易对手（模糊匹配）', c0.counterparty_institution_raw || v.counterparty_institution_raw, c0.counterparty_institution_entity || v.counterparty_institution_entity),
+          _renderTesterFuzzyParty('本方产品户（模糊匹配）', c0.our_account_raw || v.our_account_raw, c0.our_account_entity || v.our_account_entity),
+          _renderTesterFuzzyParty('对手产品户（模糊匹配）', c0.counterparty_account_raw || v.counterparty_account_raw, c0.counterparty_account_entity || v.counterparty_account_entity),
+        ].join('');
+      }
+    }
+
+    function _insertTesterMqSorted(ev) {
+      if (!ev || !ev.mq_message_id || testerMqSeen.has(ev.mq_message_id)) return;
+      testerMqSeen.add(ev.mq_message_id);
+      testerMqOrdered.push(ev);
+      testerMqOrdered.sort((a, b) => (Number(a.sendTime || 0) - Number(b.sendTime || 0)) || (Number(a.seq || 0) - Number(b.seq || 0)));
+    }
+
+    function renderTesterMqStream() {
+      const listEl = document.getElementById('spot-mq-stream-list');
+      const spotEvs = testerMqOrdered.filter(e => e.domain === 'spot_bond');
+      document.getElementById('cnt-mq_ws').textContent = spotEvs.length;
+      if (deliveryTab !== 'mq_ws' || !listEl) return;
+      if (!spotEvs.length) {
+        listEl.style.display = 'none';
+        document.getElementById('delivery-summary').textContent = '等待 WebSocket 实时消费 Kafka 消息（按 sendTime 升序）';
+        document.getElementById('delivery-json').innerHTML = syntaxHighlight([]);
+        return;
+      }
+      listEl.style.display = 'flex';
+      const lastEv = spotEvs[spotEvs.length - 1];
+      listEl.innerHTML = spotEvs.slice(-40).map((ev, i) => `
+        <div class="mq-stream-row${ev.mq_message_id === lastEv.mq_message_id ? ' active' : ''}">
+          <span><strong class="mono" style="color:#93C5FD;">#${i + 1} ${escapeHtml(ev.topic)}</strong></span>
+          <span class="mono" style="font-size:11px;color:var(--text-muted);">sendTime=${escapeHtml(ev.sendTime)}</span>
+        </div>
+      `).join('');
+      document.getElementById('delivery-summary').textContent = `Kafka WS 已按 sendTime 升序消费 ${spotEvs.length} 条现券报文`;
+      document.getElementById('delivery-json').innerHTML = syntaxHighlight(lastEv.payload || {});
+    }
+
+    function startTesterMqWebSocket() {
+      if (typeof WebSocket === 'undefined') return;
+      const wsProto = window.location.protocol.indexOf('s') > 0 ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${wsProto}//${window.location.host}/api/mq/ws`);
+      ws.onopen = () => {
+        document.getElementById('mq-ws-pill')?.classList.add('connected');
+        document.getElementById('mq-ws-status-text').textContent = `Kafka WS 在线 · 按 sendTime 保序 (${testerMqOrdered.length}条)`;
+      };
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.type === 'mq_snapshot') {
+            (msg.events || []).forEach(_insertTesterMqSorted);
+          } else if (msg.type === 'mq_event' && msg.event) {
+            _insertTesterMqSorted(msg.event);
+          }
+          document.getElementById('mq-ws-status-text').textContent = `Kafka WS 在线 · 按 sendTime 保序 (${testerMqOrdered.length}条)`;
+          document.getElementById('cnt-mq_ws').textContent = testerMqOrdered.filter(e => e.domain === 'spot_bond').length;
+          if (deliveryTab === 'mq_ws') renderTesterMqStream();
+        } catch (_e) {}
+      };
+      ws.onclose = () => {
+        document.getElementById('mq-ws-pill')?.classList.remove('connected');
+        setTimeout(startTesterMqWebSocket, 2500);
+      };
     }
 
     function copyPreJson(preId, btnId) {
@@ -3874,8 +4120,10 @@
 
     const ES_QUERY_PRESETS = [
       '请问中信证券的华泰鸿利3号用华夏纯债30天A买110066.IB能做2000万吗',
+      '国泰海通的君德利A、',
+      '刚招银谈得共建02优不给福临广盈了，出给海通证券的优得利短债',
+      '国泰海通、海通证券、国泰证券、国君；中信-福临广盈7、福临7、广盈-7、福临广盈7',
       '汇盈2号借7天1.5亿发海岳信托锦程8号，押券1105001、1680102.IB、24首旅MTN011B',
-      '中讯证券股份有限公司与日照经济技术开发区书法家协会申购金能转责和7082.IB',
     ];
     const ES_TYPE_NAMES_CN = { institution: '机构', bond: '债券', plan: '资管计划', product: '产品' };
     let esSelectedTypes = []; // 空数组代表全部自动识别 (institution, bond, plan, product)
@@ -4246,6 +4494,7 @@
         applyDomainUI(defDom);
       }
       await loadPresets();
+      startTesterMqWebSocket();
       await loadSessionHistory();
       refreshDeliveries(false);
       loadEsStatus();

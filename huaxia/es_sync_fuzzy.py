@@ -21,6 +21,7 @@ from collections import Counter, defaultdict
 import base64
 import csv
 from datetime import datetime, timedelta, timezone
+import functools
 import hashlib
 import io
 import json
@@ -345,6 +346,22 @@ _FINANCIAL_HOMOPHONE_CHAR_MAP: dict[str, str] = {
     ch: grp[0] for grp in _FINANCIAL_HOMOPHONE_GROUPS for ch in grp
 }
 
+# 高频中文金融 OCR / 同音近形混淆字组（仅用于 Tier 6 同编辑距离下的近音近形平局优胜，封顶 <=0.83 不突破层级）
+_OCR_PHONETIC_CONFUSION_GROUPS: tuple[str, ...] = (
+    *_FINANCIAL_HOMOPHONE_GROUPS,
+    '信讯迅',
+    '债责',
+    '券卷',
+    '账帐',
+)
+_OCR_PHONETIC_CHAR_MAP: dict[str, str] = {
+    ch: grp[0] for grp in _OCR_PHONETIC_CONFUSION_GROUPS for ch in grp
+}
+
+
+def _ocr_phonetic_key(text: str) -> str:
+    return ''.join(_OCR_PHONETIC_CHAR_MAP.get(ch, ch) for ch in text)
+
 
 def _phonetic_brand_key(text: str) -> str:
     return ''.join(_FINANCIAL_HOMOPHONE_CHAR_MAP.get(ch, ch) for ch in text)
@@ -665,6 +682,7 @@ def _cn_numeral_to_int_str(raw: str) -> str:
     return str(total + num)
 
 
+@functools.lru_cache(maxsize=32768)
 def strip_financial_noise_tags(raw_text: str, entity_type: str = '') -> str:
     """剥离金融主数据末尾渠道/交易标签（如【仅直销】【T1】【次日转投】、(债券通)/(BC) 及产品营销后缀括号），同时无损解包【11】号等括号期号。"""
     s = ZERO_WIDTH_RE.sub('', unicodedata.normalize('NFKC', raw_text or '')).strip()
@@ -790,6 +808,7 @@ def normalize_tenors_in_core_text(text: str) -> str:
     return s
 
 
+@functools.lru_cache(maxsize=32768)
 def extract_financial_features(raw_text: str, entity_type: str = '') -> dict:
     """提取四类金融实体的结构化身份锚点：发行年份(year_2d)、主编号/期次(serials)、持有期限(tenors)、份额/品种类别(classes)。"""
     cleaned = strip_financial_noise_tags(raw_text, entity_type)
@@ -948,6 +967,7 @@ def extract_financial_features(raw_text: str, entity_type: str = '') -> dict:
     }
 
 
+@functools.lru_cache(maxsize=32768)
 def decompose_institution_name(raw_text: str) -> dict[str, str]:
     """将金融机构全称/简称/查询词拆解为 `(stem, license, compact, is_genealogy)`：
     - 严格区分母公司牌照（`证券`/`银行`/`信托`/`期货`/`保险`）与专业子公司牌照（`资管`/`基金`/`理财`）；
@@ -1164,6 +1184,7 @@ def _strip_known_manager_prefix_for_brand(slim_core: str) -> str:
     return ''
 
 
+@functools.lru_cache(maxsize=32768)
 def extract_canonical_cores(raw_text: str, entity_type: str = '') -> dict[str, str]:
     """将金融实体名称拆解为标准化核心层：
     - `clean`: 去渠道标签/特殊装饰符 + 中文编号与期限转标准阿拉伯形式 + 去全形态破折号/横线/空格/括号
@@ -1357,6 +1378,7 @@ BARE_SERIAL_OR_VARIETY_ONLY_RE = re.compile(
 )
 
 
+@functools.lru_cache(maxsize=32768)
 def is_generic_boilerplate_span(text: str) -> bool:
     norm = normalize_entity_name(text)
     if not norm:
@@ -1835,6 +1857,7 @@ def _score_institution_match(span_text: str, field_value: str) -> float | None:
     return None
 
 
+@functools.lru_cache(maxsize=65536)
 def align_span_to_field(span_text: str, field_value: str, field_kind: str, entity_type: str) -> float | None:
     """计算分词片段与实体单个字段（全称/简称/代码）的 6 层结构化匹配得分：
     - Tier 1 (1.00): 归一化全称/简称/代码精确一致
@@ -2096,7 +2119,10 @@ def align_span_to_field(span_text: str, field_value: str, field_kind: str, entit
         return None
     if dist == 0:
         return round(min(0.84, 0.68 + 0.16 * len(left) / max(len(left), len(right))), 6)
-    return round(min(0.83, 1.0 - dist / max(len(left), 1)), 6)
+    base_typo_sc = 1.0 - dist / max(len(left), 1)
+    if _ocr_phonetic_key(left) == _ocr_phonetic_key(right) or (q_core and d_core and _ocr_phonetic_key(q_core) == _ocr_phonetic_key(d_core)):
+        base_typo_sc += 0.025
+    return round(min(0.83, base_typo_sc), 6)
 
 
 def normalize_requested_types(raw_types, enabled: tuple[str, ...] = ENABLED_ENTITY_TYPES) -> list[str]:
@@ -3664,7 +3690,14 @@ class EsFuzzyService:
             'score': best['score'],
         }
 
-    def resolve_corpus_entities(self, domain: str, message: dict, engine_out: dict) -> dict:
+    def resolve_corpus_entities(
+        self,
+        domain: str,
+        message: dict,
+        engine_out: dict,
+        *,
+        precomputed_fuzzy: dict | None = None,
+    ) -> dict:
         """在语料解析（特别是资金语料与现券语料）完成后，自动联动 ES 识别对应的【产品（理财产品）、资管计划、债券、机构】及全称/简称/代码。"""
         t0 = time.perf_counter()
         recognitions: list[dict] = []
@@ -3829,7 +3862,7 @@ class EsFuzzyService:
         # 3. 对当前消息原文补充一次四类全自动分词扫描（捕捉尚未落槽位的资管产品/理财产品/债券/机构提及）
         if raw_text and len(raw_text) <= 600:
             try:
-                raw_scan = self.fuzzy_match({'text': raw_text})
+                raw_scan = precomputed_fuzzy if isinstance(precomputed_fuzzy, dict) else self.fuzzy_match({'text': raw_text})
                 scan_matches = raw_scan.get('matches') or []
                 already_ids = {r['entity_id'] for r in recognitions}
                 for m in scan_matches:

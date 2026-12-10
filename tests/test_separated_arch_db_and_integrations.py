@@ -147,6 +147,7 @@ class _MySQLCompatCursor:
                 'hx_collector_sources': 'source_id',
                 'hx_downstream_outbox': 'delivery_id',
                 'hx_runtime_configs': 'config_key',
+                'hx_mq_outbox': 'mq_message_id',
             }
             s = f'INSERT INTO {tbl} ({cols}) VALUES ({vals}) ON CONFLICT({pk_map[tbl]}) DO UPDATE SET {upd_sq}'
 

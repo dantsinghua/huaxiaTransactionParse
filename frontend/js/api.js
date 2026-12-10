@@ -40,6 +40,26 @@ export class BackendApiClient {
     return `${base}${sep}api_key=${encodeURIComponent(this.apiKey)}`;
   }
 
+  buildWsUrl(path = '/v1/mq/ws', params = {}) {
+    let base = this.baseUrl;
+    if (!base && typeof window !== 'undefined' && window.location) {
+      base = `${window.location.protocol}//${window.location.host}`;
+    }
+    const wsBase = String(base || 'http://127.0.0.1:18181')
+      .replace(/^https:\/\//i, 'wss://')
+      .replace(/^http:\/\//i, 'ws://')
+      .replace(/\/+$/, '');
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    });
+    if (this.apiKey) {
+      qs.set('api_key', this.apiKey);
+    }
+    const qStr = qs.toString();
+    return `${wsBase}${path}${qStr ? '?' + qStr : ''}`;
+  }
+
   _headers(extra = {}) {
     const h = { Accept: 'application/json', ...extra };
     if (this.apiKey) {
@@ -202,5 +222,23 @@ export class BackendApiClient {
 
   fuzzyMatch(payload) {
     return this.requestJson('POST', '/v1/entities/fuzzy-match', payload);
+  }
+
+  // Kafka MQ 队列消息按 sendTime 查询与手工重推
+  listMqMessages({ domain = '', sessionId = '', topic = '', status = '', limit = 200 } = {}) {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (domain) params.set('domain', domain);
+    if (sessionId) params.set('session_id', sessionId);
+    if (topic) params.set('topic', topic);
+    if (status) params.set('status', status);
+    return this.requestJson('GET', `/v1/mq/messages?${params.toString()}`);
+  }
+
+  drainMq(limit = 100) {
+    return this.requestJson('POST', '/v1/mq/drain', { limit });
+  }
+
+  retryMqMessage(mqMessageId) {
+    return this.requestJson('POST', `/v1/mq/messages/${encodeURIComponent(mqMessageId)}/retry`, {});
   }
 }

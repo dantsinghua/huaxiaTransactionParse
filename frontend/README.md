@@ -7,9 +7,10 @@
 - `index.html`：应用入口（涵盖现券解析、资金解析、ES 主数据检索、数据库台账与上下游接入监控四大工作区）。
 - `config.js`：运行时环境配置（`apiBaseUrl`、`apiKey`、`defaultDomain`、`demoStepDelayMs`）。Nginx 同源反代部署时可将 `apiBaseUrl` 设为 `""`。
 - `css/aurora.css`：独立拆分的 Aurora Glass 样式表。
-- `js/api.js`：纯后端 `/v1/*` REST API 客户端（支持 `Bearer` Token、跨域连接热切换、模板与示例下载 URL 构建）。
-- `js/utils.js`：XSS 安全转义、JSON 语法高亮与业务字段中文映射。
-- `js/app.js`：ES Module 主控制器（会话管理、逐条实时解析回放、数据库结构化询价/修订轨迹检索、事务级 Outbox 死信一键重推、上游采集席位业务域路由配置）。
+- `js/api.js`：纯后端 `/v1/*` REST API 与 `/v1/mq/ws` WebSocket URL 构建客户端（支持 `Bearer` Token、跨域连接热切换、模板与示例下载）。
+- `js/mq_ws.js`：纯静态前端直连 `/v1/mq/ws` 的 Kafka MQ 实时 WebSocket 保序消费客户端（严格按消息发送时间 `sendTime` 升序二分归并插入与自动重连）。
+- `js/utils.js`：XSS 安全转义、JSON 语法高亮、毫秒级 `sendTime` 格式化与业务字段中文映射。
+- `js/app.js`：ES Module 主控制器（现券多券报价/在询在聊债券点击聚焦切换/多笔成交八要素卡片、资金兑券验券与成交要素对手方及产品户模糊匹配、WebSocket 实时消费 MQ 流、数据库台账与 Outbox 重推）。
 - `serve_static.py`：本地开发用纯静态文件托管脚本（无任何业务逻辑）。
 
 ## 启动方式

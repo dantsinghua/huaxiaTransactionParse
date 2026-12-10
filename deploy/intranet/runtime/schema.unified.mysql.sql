@@ -1,12 +1,16 @@
 -- =============================================================================
--- 华夏理财交易语料解析系统：统一双业务域（现券 spot_bond + 资金 money_market）MySQL 8 InnoDB 建表脚本
--- 覆盖：会话状态与跨日分桶、消息解析明细、结构化询价/成交单、要素修订轨迹、企点批次幂等账本与异步队列、
---       采集席位心跳/域路由、多路由事务级 Outbox 重试/死信队列、运行时配置持久化。
+-- 华夏理财交易语料解析系统：统一双业务域（现券 spot_bond + 资金 money_market）全版本兼容 MySQL InnoDB 建表脚本
+-- 兼容范围：保守兼容银行存量低版本 MySQL 5.6 / 5.7、MariaDB 10.x、OceanBase MySQL 3.x/4.x、TiDB，同时零告警兼容新版 MySQL 8.0 / 8.4+
+-- 兼容约束：
+--   1. 所有单列及联合主键/索引字节总长严格 <= 767 Bytes（utf8mb4 按 4B/字符、ascii 按 1B/字符精算），
+--      即使低版本 MySQL 5.6 / 5.7 关闭 innodb_large_prefix 或使用 Antelope/COMPACT 格式亦可零报错建表；
+--   2. 统一采用 MySQL 5.5~8.4 全版本通用的 utf8mb4 / utf8mb4_bin 字符集与校对规则（严禁使用 8.0 专属 utf8mb4_0900_*）；
+--   3. 禁用 INT(n)/TINYINT(n) 显示宽度（避免 MySQL 8.0.17+ 1681 废弃告警）及 JSON 列/表达式默认值（避免 MySQL 5.6/5.7 语法报错）。
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS hx_sessions (
     domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    session_id VARCHAR(255) NOT NULL,
+    session_id VARCHAR(180) NOT NULL,
     scope_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     our_party VARCHAR(255) NOT NULL,
     counterparty VARCHAR(255) NOT NULL,
@@ -29,10 +33,10 @@ CREATE TABLE IF NOT EXISTS hx_sessions (
 CREATE TABLE IF NOT EXISTS hx_messages (
     message_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    session_id VARCHAR(255) NOT NULL,
+    session_id VARCHAR(180) NOT NULL,
     session_epoch VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
     turn_no BIGINT UNSIGNED NOT NULL,
-    message_id VARCHAR(255) NOT NULL,
+    message_id VARCHAR(191) NOT NULL,
     conversation_id VARCHAR(255) NOT NULL,
     conversation_type VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'single',
     source_account_id VARCHAR(255) NOT NULL,
@@ -53,15 +57,15 @@ CREATE TABLE IF NOT EXISTS hx_messages (
     engine_result_json LONGTEXT NOT NULL,
     created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (message_key),
-    KEY ix_hx_messages_session_turn (domain, session_id, session_epoch, turn_no),
+    KEY ix_hx_messages_session_turn (domain, session_id(120), session_epoch, turn_no),
     KEY ix_hx_messages_status_time (domain, processing_status, created_at),
-    KEY ix_hx_messages_msgid (message_id)
+    KEY ix_hx_messages_msgid (message_id(180))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS hx_inquiries (
     domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    session_id VARCHAR(255) NOT NULL,
-    inquiry_id VARCHAR(128) NOT NULL,
+    session_id VARCHAR(110) NOT NULL,
+    inquiry_id VARCHAR(64) NOT NULL,
     session_epoch VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
     inquiry_status VARCHAR(64) NOT NULL DEFAULT '',
     direction VARCHAR(64) NOT NULL DEFAULT '',
@@ -76,7 +80,7 @@ CREATE TABLE IF NOT EXISTS hx_inquiries (
     counterparty_institution VARCHAR(255) NOT NULL DEFAULT '',
     is_deal TINYINT UNSIGNED NOT NULL DEFAULT 0,
     version BIGINT UNSIGNED NOT NULL DEFAULT 1,
-    last_message_id VARCHAR(255) NOT NULL DEFAULT '',
+    last_message_id VARCHAR(191) NOT NULL DEFAULT '',
     payload_json LONGTEXT NOT NULL,
     created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -88,21 +92,21 @@ CREATE TABLE IF NOT EXISTS hx_inquiries (
 CREATE TABLE IF NOT EXISTS hx_inquiry_revisions (
     revision_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    session_id VARCHAR(255) NOT NULL,
+    session_id VARCHAR(180) NOT NULL,
     inquiry_id VARCHAR(128) NOT NULL,
     session_epoch VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
     version BIGINT UNSIGNED NOT NULL DEFAULT 1,
     turn_no BIGINT UNSIGNED NOT NULL DEFAULT 1,
-    message_id VARCHAR(255) NOT NULL,
+    message_id VARCHAR(191) NOT NULL,
     summary TEXT NOT NULL,
     operations_json LONGTEXT NOT NULL,
     created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (revision_key),
-    KEY ix_hx_revisions_lookup (domain, session_id, inquiry_id, turn_no)
+    KEY ix_hx_revisions_lookup (domain, session_id(110), inquiry_id(64), turn_no)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS hx_qidian_batches (
-    source_id VARCHAR(255) NOT NULL,
+    source_id VARCHAR(150) NOT NULL,
     batch_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     payload_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     ingest_mode VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'sync',
@@ -116,11 +120,11 @@ CREATE TABLE IF NOT EXISTS hx_qidian_batches (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS hx_qidian_messages (
-    message_id VARCHAR(255) NOT NULL,
-    source_id VARCHAR(255) NOT NULL,
+    message_id VARCHAR(191) NOT NULL,
+    source_id VARCHAR(150) NOT NULL,
     batch_id VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    session_id VARCHAR(255) NOT NULL,
+    session_id VARCHAR(180) NOT NULL,
     immutable_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     occurred_at_ms BIGINT NOT NULL DEFAULT 0,
     source_sequence BIGINT NOT NULL DEFAULT 0,
@@ -134,11 +138,11 @@ CREATE TABLE IF NOT EXISTS hx_qidian_messages (
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (message_id),
     KEY ix_hx_qidian_msg_queue (status, available_at_ms, occurred_at_ms, source_sequence),
-    KEY ix_hx_qidian_msg_session (domain, session_id, status, occurred_at_ms, source_sequence)
+    KEY ix_hx_qidian_msg_session (domain, session_id(120), status, occurred_at_ms, source_sequence)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS hx_collector_sources (
-    source_id VARCHAR(255) NOT NULL,
+    source_id VARCHAR(191) NOT NULL,
     default_domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NULL,
     account_id VARCHAR(255) NULL,
     client_running TINYINT NULL,
@@ -156,10 +160,10 @@ CREATE TABLE IF NOT EXISTS hx_downstream_outbox (
     route VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     route_cn VARCHAR(64) NOT NULL DEFAULT '',
     domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
-    session_id VARCHAR(255) NOT NULL,
+    session_id VARCHAR(180) NOT NULL,
     session_epoch VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
     turn_no BIGINT UNSIGNED NOT NULL DEFAULT 0,
-    message_id VARCHAR(255) NOT NULL,
+    message_id VARCHAR(191) NOT NULL,
     target_url TEXT NOT NULL,
     payload_json LONGTEXT NOT NULL,
     status VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'pending',
@@ -177,8 +181,8 @@ CREATE TABLE IF NOT EXISTS hx_downstream_outbox (
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (delivery_id),
     KEY ix_hx_outbox_due (status, next_retry_at_ms, turn_no),
-    KEY ix_hx_outbox_session (domain, session_id, status, turn_no),
-    KEY ix_hx_outbox_msg (domain, session_id, session_epoch, message_id)
+    KEY ix_hx_outbox_session (domain, session_id(120), status, turn_no),
+    KEY ix_hx_outbox_msg (domain, session_id(80), session_epoch, message_id(80))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS hx_runtime_configs (
@@ -186,4 +190,35 @@ CREATE TABLE IF NOT EXISTS hx_runtime_configs (
     config_json LONGTEXT NOT NULL,
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (config_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS hx_mq_outbox (
+    mq_message_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    topic VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    route VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    parser_service VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    domain VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    session_id VARCHAR(180) NOT NULL,
+    session_epoch VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '',
+    turn_no BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    message_id VARCHAR(191) NOT NULL,
+    partition_key VARCHAR(191) NOT NULL,
+    send_time_ms BIGINT NOT NULL DEFAULT 0,
+    kafka_partition INT NULL,
+    kafka_offset BIGINT NULL,
+    payload_json LONGTEXT NOT NULL,
+    payload_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    status VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'staged',
+    attempts INT UNSIGNED NOT NULL DEFAULT 0,
+    max_attempts INT UNSIGNED NOT NULL DEFAULT 8,
+    next_retry_at_ms BIGINT NOT NULL DEFAULT 0,
+    last_error VARCHAR(255) NULL,
+    created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    published_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    PRIMARY KEY (mq_message_id),
+    KEY ix_hx_mq_outbox_due (status, next_retry_at_ms, send_time_ms),
+    KEY ix_hx_mq_outbox_topic (topic, status, send_time_ms),
+    KEY ix_hx_mq_outbox_session (domain, session_id(120), send_time_ms),
+    KEY ix_hx_mq_outbox_sendtime (send_time_ms, turn_no)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
