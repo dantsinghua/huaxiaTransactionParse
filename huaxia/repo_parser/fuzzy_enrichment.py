@@ -24,7 +24,9 @@ _RECEIVER_PREFIX_RE = re.compile(
 )
 _OUR_EXPLICIT_PREFIX_RE = re.compile(r'(?:本方户|我方户|本方账户|我方账户|借入户|借出户|账户)\s*[:：]?\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{1,16}的)?\s*$')
 _ACTION_FOLLOW_RE = re.compile(r'^\s*[，,]?\s*(?:借|出|融入|融出|正回购|逆回购|押|质押)')
-_COLLATERAL_PREFIX_RE = re.compile(r'(?:押券|质押券|押|质押|担保券|对券|验券)\s*[:：]?\s*[^，,。；;\n]{0,24}$')
+_COLLATERAL_PREFIX_RE = re.compile(r'(?:押券|质押券|券清单|债券清单|押|质押|担保券|对券|验券)\s*[:：]?\s*[^，,。；;\n]{0,24}$')
+_COLLATERAL_DOC_HEADER_RE = re.compile(r'(?:押券|质押券|券清单|债券清单|对券|验券|质押|担保券)')
+_COLLATERAL_SUFFIX_RE = re.compile(r'^\s*(?:可押|不可押|可以押|不能押|可质押|不可质押|通过|不通过|合格|不合格|待核验|待查|\d{2}(?:\.\d+)?\s*折)')
 
 
 def _classify_repo_entity_role(raw_text: str, match: dict[str, Any], *, message_direction: str) -> str:
@@ -38,7 +40,11 @@ def _classify_repo_entity_role(raw_text: str, match: dict[str, Any], *, message_
         return 'excluded_target'
 
     if etype == 'bond':
-        if _COLLATERAL_PREFIX_RE.search(before_clause):
+        if (
+            _COLLATERAL_PREFIX_RE.search(before_clause)
+            or _COLLATERAL_SUFFIX_RE.search(after_slice)
+            or _COLLATERAL_DOC_HEADER_RE.search(raw_text[:start])
+        ):
             return 'collateral_bond'
         return 'mentioned_bond'
 
@@ -177,14 +183,16 @@ def enrich_repo_result_with_fuzzy_entities(
         if not touched:
             return False
         inf = inq.setdefault('fields', {})
-        if not inf.get('our_account_raw') and our_acc_cand is not None:
+        explicit_our_acct_change = bool(re.search(r'本方户|我方户|本方账户|换户|改户', raw_text))
+        explicit_cp_acct_change = bool(re.search(r'发(?:给)?|对手户|对方户', raw_text) and re.search(r'这笔|上面|刚才', raw_text))
+        if (not inf.get('our_account_raw') or explicit_our_acct_change) and our_acc_cand is not None:
             val = _display_entity_name(our_acc_cand)
-            if val:
+            if val and inf.get('our_account_raw') != val:
                 inf['our_account_raw'] = val
                 changed = True
-        if not inf.get('counterparty_account_raw') and cp_acc_cand is not None:
+        if (not inf.get('counterparty_account_raw') or explicit_cp_acct_change) and cp_acc_cand is not None:
             val = _display_entity_name(cp_acc_cand)
-            if val:
+            if val and inf.get('counterparty_account_raw') != val:
                 inf['counterparty_account_raw'] = val
                 changed = True
         if not inf.get('counterparty_institution_raw') and cp_inst_cand is not None:
@@ -203,23 +211,76 @@ def enrich_repo_result_with_fuzzy_entities(
         if isinstance(inq, dict) and _backfill_inquiry(inq):
             slot_backfilled = True
 
-    # 若文本明确带“押/质押”且识别到标准债券但 collateral_results 为空，补充结构化押券识别项
-    col_bonds = [b for b in bonds if b.get('repo_role') == 'collateral_bond']
-    if col_bonds and not res.get('collateral_results'):
+    # 若文本识别到质押券（含无市场后缀的纯数字券码列表或逐券验券回复），而规则层未提取到具体 bond_items，补充结构化押券识别项
+    # 严格遵循《Kafka与数据同步改造说明及计划》第 263 行：每只券按其所属子句独立提取结论，未给出可押结论时绝不伪造 eligibility
+    col_bonds = sorted(
+        [b for b in bonds if b.get('repo_role') == 'collateral_bond'],
+        key=lambda x: (int(x.get('start') or 0), int(x.get('end') or 0)),
+    )
+    existing_cols = [c for c in (res.get('collateral_results') or []) if isinstance(c, dict)]
+    touched_cols = [
+        c for c in existing_cols
+        if str(c.get('source_message_id') or '') == mid or mid in (c.get('source_message_ids') or [])
+    ]
+    has_populated_touched_col = any(bool(c.get('bond_items')) for c in touched_cols)
+
+    if col_bonds and not has_populated_touched_col:
+        clauses_with_spans: list[tuple[int, int, str]] = []
+        pos_cursor = 0
+        for part in re.split(r'([，,。；;\n]+)', raw_text):
+            plen = len(part)
+            if part and not re.fullmatch(r'[，,。；;\n]+', part):
+                clauses_with_spans.append((pos_cursor, pos_cursor + plen, part))
+            pos_cursor += plen
+
         bond_items = []
+        any_conclusion = False
         for cb in col_bonds:
+            b_start = int(cb.get('start') or 0)
+            b_end = int(cb.get('end') or 0)
+            local_clause = raw_text
+            for cs, ce_pos, ctxt in clauses_with_spans:
+                if cs <= b_start and b_end <= ce_pos:
+                    local_clause = ctxt
+                    break
+
+            b_elig: str | None = None
+            if not re.search(r'[?？]|可以吗|能押吗|可押吗|行吗|待核验|待查', local_clause):
+                if re.search(r'不可押|不能押|押不了|不通过|不合格', local_clause):
+                    b_elig = '不通过'
+                elif re.search(r'(?<!不)可押|(?<!不)可以押|(?<!不)可质押|验券通过|(?<!不)通过', local_clause):
+                    b_elig = '通过'
+            disc_m = re.search(r'(?<!\d)(\d{2}(?:\.\d+)?)\s*折', local_clause)
+            disc_raw = disc_m.group(1) if disc_m else None
+
             c_clean, mkt = split_code_market(str(cb.get('code') or ''))
-            bond_items.append({
+            b_item: dict[str, Any] = {
                 'bond_code': c_clean or str(cb.get('code') or ''),
                 'market': mkt or '',
                 'bond_name_raw': str(cb.get('short_name') or cb.get('full_name') or cb.get('text') or ''),
-                'eligibility': '可押',
+            }
+            if b_elig is not None:
+                b_item['eligibility'] = b_elig
+                any_conclusion = True
+            if disc_raw is not None:
+                b_item['discount_raw'] = disc_raw
+                any_conclusion = True
+            bond_items.append(b_item)
+
+        inferred_kind = 'COLLATERAL_RESULT' if any_conclusion else 'COLLATERAL_REQUEST'
+        if touched_cols:
+            target_col = touched_cols[-1]
+            target_col['bond_items'] = bond_items
+            if any_conclusion:
+                target_col['kind'] = 'COLLATERAL_RESULT'
+        else:
+            existing_cols.append({
+                'kind': inferred_kind,
+                'source_message_id': mid,
+                'source_message_ids': [mid],
+                'bond_items': bond_items,
             })
-        res['collateral_results'] = [{
-            'kind': 'COLLATERAL_FUZZY_RECOGNIZED',
-            'source_message_id': mid,
-            'bond_items': bond_items,
-        }]
+            res['collateral_results'] = existing_cols
 
     if slot_backfilled:
         res['current_results'] = copy.deepcopy(state.get('inquiries') or [])

@@ -78,6 +78,11 @@ def _extract_send_time_ms(payload_json: str, explicit_ms: int | None = None) -> 
             st = doc.get('sendTime')
             if isinstance(st, (int, float)) and not isinstance(st, bool) and st > 0:
                 return int(st)
+            if isinstance(st, str) and st.strip():
+                if st.strip().isdigit():
+                    return int(st.strip())
+                dt = datetime.fromisoformat(st.strip().replace('Z', '+00:00'))
+                return int(dt.timestamp() * 1000)
             data = doc.get('data')
             if isinstance(data, dict):
                 fq = data.get('fqUpdateTime')
@@ -463,7 +468,11 @@ class MqQueuePublisher:
             'spot_inquiry': os.environ.get('MQ_TOPIC_BOND_INQUIRY', 'quebee.inquiry'),
             'spot_quote': os.environ.get('MQ_TOPIC_BOND_QUOTE', 'quebee.quote_new'),
             'spot_deal': os.environ.get('MQ_TOPIC_BOND_DEAL', 'quebee.deal_details'),
-            'repo_parse': os.environ.get('MQ_TOPIC_REPO', 'huaxia.repo.parse'),
+            'repo_deal': os.environ.get('MQ_TOPIC_REPO_DEAL') or os.environ.get('MQ_TOPIC_REPO') or 'huaxia.repo.deal',
+            'repo_quote': os.environ.get('MQ_TOPIC_REPO_QUOTE', 'huaxia.repo.quote'),
+            'repo_collateral_match': os.environ.get('MQ_TOPIC_REPO_COLLATERAL_MATCH', 'huaxia.repo.collateral.match'),
+            'repo_collateral_verify': os.environ.get('MQ_TOPIC_REPO_COLLATERAL_VERIFY', 'huaxia.repo.collateral.verify'),
+            'repo_message': os.environ.get('MQ_TOPIC_REPO_MESSAGE', 'huaxia.repo.message'),
         }
         ws_snap = self.ws_hub.status_snapshot() if (self.ws_hub is not None and hasattr(self.ws_hub, 'status_snapshot')) else None
         if self.db_store is not None and hasattr(self.db_store, 'mq_outbox_counts_snapshot'):

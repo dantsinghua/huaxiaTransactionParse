@@ -290,6 +290,13 @@ def make_tester_handler(
                 except Exception as exc:
                     code, res = 503, {'error': str(exc)}
                 return self._send_json(code, res)
+            if path == '/api/entities/by-pk':
+                q_suffix = f'?{parsed.query}' if parsed.query else ''
+                try:
+                    code, res = gateway.call('GET', f'/v1/entities/by-pk{q_suffix}')
+                except Exception as exc:
+                    code, res = 503, {'error': str(exc)}
+                return self._send_json(code, res)
             if path.startswith('/api/es/sample/'):
                 kind = path[len('/api/es/sample/'):].strip().lower()
                 if kind in ('bond', 'org', 'plan', 'prod'):
@@ -363,6 +370,11 @@ def make_tester_handler(
                 if path == '/api/es/sync':
                     body = json.loads(raw.decode('utf-8')) if raw else {}
                     code, res = gateway.call('POST', '/v1/entities/es-sync', body)
+                    return self._send_json(code, res)
+
+                if path in ('/api/es/db-probe', '/api/entities/db-probe'):
+                    body = json.loads(raw.decode('utf-8')) if raw else {}
+                    code, res = gateway.call('POST', '/v1/entities/db-probe', body)
                     return self._send_json(code, res)
 
                 if path == '/api/es/sync-upload':

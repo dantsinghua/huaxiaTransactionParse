@@ -296,6 +296,7 @@ class RepoPipeline:
 
             prev_deals = copy.deepcopy((req.state or {}).get('deals') or [])
             prev_deal_seq = int((req.state or {}).get('deal_seq') or 0)
+            prev_mq_ledger = copy.deepcopy((req.state or {}).get('_repo_mq_ledger'))
 
             t_rule0 = time.perf_counter()
             decisions: list[dict[str, Any]] = []
@@ -417,7 +418,9 @@ class RepoPipeline:
                 es_resolved=es_resolved,
             )
 
-            # 核心强制步骤 2：在 repo_parser 解析动作内一次性构造并锁定资金回购 MQ 报文（严禁进入现券森浦三队列）
+            # 核心强制步骤 2：在 repo_parser 解析动作内一次性构造并锁定资金四路业务 Kafka 报文（严禁进入现券森浦三队列）
+            if prev_mq_ledger and isinstance(enriched_res.get('state'), dict) and '_repo_mq_ledger' not in enriched_res['state']:
+                enriched_res['state']['_repo_mq_ledger'] = prev_mq_ledger
             session_id = str(req.options.session_id or req.message.get('conversation_id') or '')
             session_epoch = str(req.options.session_epoch or '')
             mq_messages = build_repo_mq_messages(
@@ -426,8 +429,10 @@ class RepoPipeline:
                 session_id=session_id,
                 session_epoch=session_epoch,
                 es_resolved=es_resolved,
+                fuzzy_service=eff_fuzzy,
                 business_rows=b_rows,
             )
+            final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
             enriched_res['repo_mq_messages'] = [copy.deepcopy(m['payload']) for m in mq_messages]
             trace['mq_message_count'] = len(mq_messages)
             trace['mq_topics'] = [m['topic'] for m in mq_messages]

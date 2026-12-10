@@ -124,13 +124,17 @@ def _unpack_kbytes(buf: bytes, pos: int) -> tuple[bytes | None, int]:
 
 
 def _extract_payload_send_time_ms(raw_bytes: bytes) -> int:
-    """当超旧版 Kafka (magic=0, 0.8/0.9) 无外层 Record 时间戳时，只读解析 JSON 内置 `sendTime` 以确保消费端严格按发送时间排序。"""
+    """当超旧版 Kafka (magic=0, 0.8/0.9) 无外层 Record 时间戳时，只读解析 JSON 内置 `sendTime`（支持毫秒整数与 ISO-8601 字符串）以确保消费端严格按发送时间排序。"""
     try:
         doc = json.loads(raw_bytes.decode('utf-8'))
         if isinstance(doc, dict):
             st = doc.get('sendTime')
             if isinstance(st, (int, float)) and not isinstance(st, bool) and st > 0:
                 return int(st)
+            if isinstance(st, str) and st.strip():
+                from datetime import datetime
+                dt = datetime.fromisoformat(st.strip().replace('Z', '+00:00'))
+                return int(dt.timestamp() * 1000)
             data = doc.get('data')
             if isinstance(data, dict):
                 fq = data.get('fqUpdateTime')

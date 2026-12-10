@@ -38,6 +38,7 @@ import urllib.request
 import zipfile
 
 from huaxia.entity_resolution import _critical_tokens, normalize_entity_code, normalize_entity_name
+from huaxia.master_db_source import MasterDataDbSource, normalize_source_mode
 
 # 四类启用实体类型及其中文标准标签
 ENABLED_ENTITY_TYPES: tuple[str, ...] = ('institution', 'bond', 'plan', 'product')
@@ -2523,6 +2524,8 @@ class EsFuzzyService:
         storage_path: Path | None = None,
         ca_file: str | None = None,
         index_schema_path: Path | None = None,
+        source_mode: str | None = None,
+        db_source: MasterDataDbSource | None = None,
     ) -> None:
         self._lock = threading.RLock()
         clean_es_url = validate_outbound_http_url(es_base_url, allow_empty=True).rstrip('/')
@@ -2537,6 +2540,9 @@ class EsFuzzyService:
         self.storage_path = storage_path
         self.ca_file = (ca_file or '').strip() or None
         self.index_schema_path = index_schema_path
+        self.source_mode = normalize_source_mode(source_mode or 'file_schedule')
+        self.db_source = db_source if db_source is not None else MasterDataDbSource.from_env()
+        self._last_db_direct_refresh_ts: float = 0.0
         self._local_tls = threading.local()
 
         # 本地内存索引：entity_type -> {entity_id: doc} + O(1)/倒排加速结构；远端超大文件流式同步时仅保留远端计数与抽样预览（内存 < 100MB）
@@ -2559,6 +2565,12 @@ class EsFuzzyService:
         if self.storage_path and self.storage_path.is_file():
             self._load_local_snapshot()
         total_known = sum(len(v) for v in self._docs.values()) + sum(self._remote_counts.values())
+        if total_known == 0 and self.source_mode in ('db_schedule', 'db_direct') and self.db_source.is_configured():
+            try:
+                self.sync_from_database(push_remote=bool(self.es_base_url), force_refresh=True)
+                total_known = sum(len(v) for v in self._docs.values())
+            except Exception:
+                pass
         if total_known == 0 and self.sync_dir and self.sync_dir.is_dir():
             try:
                 discovered_init = discover_sync_txt_files(self.sync_dir, require_ok_file=self.require_ok_file)
@@ -2891,12 +2903,35 @@ class EsFuzzyService:
         now_dt: datetime | None = None,
         reason: str = 'scheduled',
     ) -> dict:
-        """执行单次计划文件抓取检查：仅当目录就绪且存在新文件或文件变更（或 force=True）时增量同步入库。"""
+        """执行单次计划主数据同步：根据 `source_mode` 自动执行【数据库定时抽取 (MySQL/Oracle)】或【目录文件抓取】。"""
         now_str = (now_dt or datetime.now()).strftime('%Y-%m-%d %H:%M:%S')
         with self._lock:
+            cur_mode = self.source_mode
             target_dir = self.sync_dir
             req_ok = self.require_ok_file
             push_rem = bool(self.es_base_url)
+
+        if cur_mode in ('db_schedule', 'db_direct'):
+            if not self.db_source.is_configured():
+                with self._lock:
+                    self._last_auto_sync_at = now_str
+                    self._last_auto_sync_status = 'waiting_for_db_config'
+                    self._last_auto_sync_detail = f'业务数据库尚未配置完成 ({self.db_source.dialect})'
+                return {'triggered': False, 'status': 'waiting_for_db_config', 'source_mode': cur_mode}
+            try:
+                res_db = self.sync_from_database(push_remote=push_rem, force_refresh=True)
+                with self._lock:
+                    self._last_auto_sync_at = now_str
+                    self._last_auto_sync_status = 'synced'
+                    self._last_auto_sync_detail = f"[{reason}|DB:{self.db_source.dialect}] 抽取四类主数据共 {res_db['total_indexed']} 条"
+                return {'triggered': True, 'status': 'synced', 'source_mode': cur_mode, 'result': res_db}
+            except Exception as exc:
+                with self._lock:
+                    self._last_auto_sync_at = now_str
+                    self._last_auto_sync_status = 'error'
+                    self._last_auto_sync_detail = f'{type(exc).__name__}:{exc}'
+                return {'triggered': False, 'status': 'error', 'source_mode': cur_mode, 'error': str(exc)}
+
         if target_dir is None or not target_dir.is_dir():
             with self._lock:
                 self._last_auto_sync_at = now_str
@@ -3013,8 +3048,11 @@ class EsFuzzyService:
         sync_dir: str | Path | None = None,
         sync_schedule: str | None = None,
         require_ok_file: bool | None = None,
+        source_mode: str | None = None,
+        master_db: dict | None = None,
     ) -> dict:
         new_sched = parse_sync_schedule(sync_schedule) if sync_schedule is not None else None
+        new_src_mode = normalize_source_mode(source_mode) if source_mode is not None else None
         validated_es_url = (
             validate_outbound_http_url(es_base_url, allow_empty=True).rstrip('/')
             if es_base_url is not None
@@ -3057,6 +3095,12 @@ class EsFuzzyService:
                 self._last_dir_fingerprint = {}
             if require_ok_file is not None:
                 self.require_ok_file = bool(require_ok_file)
+            if new_src_mode is not None:
+                self.source_mode = new_src_mode
+                self._last_db_direct_refresh_ts = 0.0
+            if isinstance(master_db, dict):
+                self.db_source.update_settings(master_db)
+                self._last_db_direct_refresh_ts = 0.0
             if new_sched is not None:
                 self._schedule_cfg = new_sched
                 self._last_daily_slot = None
@@ -3363,6 +3407,108 @@ class EsFuzzyService:
             self._last_dir_fingerprint = self._compute_dir_fingerprint(target_dir, require_ok_file=require_ok_file)
         return res
 
+    def sync_from_database(
+        self,
+        *,
+        push_remote: bool = True,
+        force_refresh: bool = True,
+    ) -> dict:
+        """从行方配置的业务数据库（MySQL / Oracle / SQLite）抽取四类主数据并构建模糊匹配与业务主键索引。"""
+        t0 = time.perf_counter()
+        docs_by_type = self.db_source.fetch_all_documents(force_refresh=force_refresh)
+        all_new_docs: list[dict] = []
+        delete_ids: list[str] = []
+        now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        sync_date = datetime.now().strftime('%Y%m%d')
+
+        with self._lock:
+            for etype in ENABLED_ENTITY_TYPES:
+                new_map = docs_by_type.get(etype) or {}
+                old_ids = set(self._docs[etype].keys()) - set(new_map.keys())
+                delete_ids.extend(sorted(old_ids))
+                all_new_docs.extend(new_map.values())
+
+            remote_result = {'mode': 'local_index_only'}
+            if push_remote and self.es_base_url:
+                remote_result = {'mode': 'es_http_bulk', **self._push_docs_to_remote_es(all_new_docs, delete_ids)}
+
+            for etype in ENABLED_ENTITY_TYPES:
+                new_map = docs_by_type.get(etype) or {}
+                self._docs[etype] = new_map
+                self._remote_counts[etype] = len(new_map)
+                self._remote_previews[etype] = list(new_map.values())[:16]
+                self._rebuild_inverted_index(etype)
+                self._sync_history[etype] = {
+                    'entity_type': etype,
+                    'entity_type_label': ENTITY_TYPE_LABELS[etype],
+                    'filename': f"db://{self.db_source.dialect}/{self.db_source.table_mappings[etype]['table']}",
+                    'sync_date': sync_date,
+                    'indexed_count': len(new_map),
+                    'synced_at': now_iso,
+                }
+            self._last_remote_sync_status = remote_result
+            self._last_db_direct_refresh_ts = time.monotonic()
+            self._save_local_snapshot()
+
+        counts = self.counts_by_type()
+        return {
+            'ok': True,
+            'source_mode': self.source_mode,
+            'dialect': self.db_source.dialect,
+            'driver': 'es-http' if self.es_base_url else f'db-{self.db_source.dialect}',
+            'es_index': self.es_index,
+            'files_synced': len(ENABLED_ENTITY_TYPES),
+            'total_indexed': sum(counts.values()),
+            'counts_by_type': counts,
+            'remote_sync': remote_result,
+            'elapsed_ms': round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    def lookup_by_primary_key(self, entity_type: str, primary_key: str) -> dict | None:
+        """按行方业务库主键查询主数据实体（`db_direct` 模式下直查业务库，其余模式查已同步本地主数据索引）。"""
+        et = ENTITY_TYPE_ALIASES.get(str(entity_type or '').strip(), str(entity_type or '').strip().lower())
+        pk = str(primary_key or '').strip()
+        if et not in ENABLED_ENTITY_TYPES or not pk:
+            return None
+        if self.source_mode == 'db_direct' and self.db_source.is_configured():
+            doc = self.db_source.lookup_by_primary_key(et, pk)
+            if doc is not None:
+                full_n, short_n, code_v = extract_entity_triplet(doc, et)
+                return {
+                    'entity_id': doc['entity_id'],
+                    'primary_key': doc.get('primary_key') or pk,
+                    'entity_type': et,
+                    'entity_type_label': ENTITY_TYPE_LABELS[et],
+                    'full_name': full_n,
+                    'short_name': short_n,
+                    'code': code_v,
+                    'active': bool(doc.get('active', True)),
+                    'source_mode': 'db_direct',
+                }
+        with self._lock:
+            dmap = self._docs.get(et) or {}
+            cand = dmap.get(f'{et}:{pk}') or dmap.get(pk)
+            if cand is None:
+                for d in dmap.values():
+                    dpk = str(d.get('primary_key') or (d.get('metadata') or {}).get('primary_key') or d.get('code') or '')
+                    if dpk == pk:
+                        cand = d
+                        break
+            if cand is None:
+                return None
+            full_n, short_n, code_v = extract_entity_triplet(cand, et)
+            return {
+                'entity_id': cand['entity_id'],
+                'primary_key': str(cand.get('primary_key') or (cand.get('metadata') or {}).get('primary_key') or code_v or cand['entity_id']),
+                'entity_type': et,
+                'entity_type_label': ENTITY_TYPE_LABELS[et],
+                'full_name': full_n,
+                'short_name': short_n,
+                'code': code_v,
+                'active': bool(cand.get('active', True)),
+                'source_mode': self.source_mode,
+            }
+
     def counts_by_type(self) -> dict[str, int]:
         with self._lock:
             out: dict[str, int] = {}
@@ -3381,6 +3527,7 @@ class EsFuzzyService:
                 previews[t] = [
                     {
                         'entity_id': d['entity_id'],
+                        'primary_key': str(d.get('primary_key') or (d.get('metadata') or {}).get('primary_key') or d.get('code') or d['entity_id']),
                         'entity_type': t,
                         'entity_type_label': ENTITY_TYPE_LABELS[t],
                         'full_name': d['name'],
@@ -3392,7 +3539,9 @@ class EsFuzzyService:
                     for d in items
                 ]
             return {
-                'driver': 'es-http' if self.es_base_url else 'es-local-index',
+                'driver': 'es-http' if self.es_base_url else (f'db-direct-{self.db_source.dialect}' if self.source_mode == 'db_direct' and self.db_source.is_configured() else 'es-local-index'),
+                'source_mode': self.source_mode,
+                'master_db': self.db_source.public_config_snapshot(),
                 'es_base_url': self.es_base_url,
                 'es_index': self.es_index,
                 'es_api_key_configured': bool(self.es_api_key),
@@ -3453,12 +3602,19 @@ class EsFuzzyService:
             top_k = 50
         spans, truncated = segment_query_spans(text)
 
+        # 若配置为【数据库直查 db_direct】且业务库已就绪，按 TTL（TTL=0 时每次直查）实时从 MySQL/Oracle 刷新主数据与业务主键
+        if self.source_mode == 'db_direct' and self.db_source.is_configured():
+            ttl = self.db_source.cache_ttl_seconds
+            need_refresh = (ttl == 0) or (sum(len(v) for v in self._docs.values()) == 0) or ((time.monotonic() - self._last_db_direct_refresh_ts) >= ttl)
+            if need_refresh:
+                self.sync_from_database(push_remote=bool(self.es_base_url), force_refresh=(ttl == 0))
+
         if self.es_base_url:
             found = self._search_remote_es(spans, requested_types, size=min(max(top_k, 5), 20), full_text=text)
             driver_used = 'es-http'
         else:
             found = self._search_local_index(spans, requested_types)
-            driver_used = 'es-local-index'
+            driver_used = f'db-direct-{self.db_source.dialect}' if (self.source_mode == 'db_direct' and self.db_source.is_configured()) else 'es-local-index'
 
         disambiguated = apply_contextual_nlp_disambiguation(text, found, requested_types)
         collapsed = collapse_fuzzy_hits(disambiguated, requested_types)[:top_k]
@@ -3481,6 +3637,7 @@ class EsFuzzyService:
         return {
             'protocol': 'huaxia.entity-fuzzy.v1',
             'driver': driver_used,
+            'source_mode': self.source_mode,
             'es_index': self.es_index,
             'enabled_types': list(ENABLED_ENTITY_TYPES),
             'enabled_type_labels': [ENTITY_TYPE_LABELS[t] for t in ENABLED_ENTITY_TYPES],
@@ -3502,6 +3659,14 @@ class EsFuzzyService:
 
     def _build_hit_item(self, span: dict, entity_type: str, doc: dict, matched_on: str, matched_val: str, stage: str, score: float, es_score: float | None = None) -> dict:
         full_name, short_name, code = extract_entity_triplet(doc, entity_type)
+        meta = doc.get('metadata') if isinstance(doc.get('metadata'), dict) else {}
+        primary_key = str(
+            doc.get('primary_key')
+            or meta.get('primary_key')
+            or meta.get('business_id')
+            or code
+            or doc['entity_id']
+        ).strip()
         item = {
             'entity_type': entity_type,
             'entity_type_label': ENTITY_TYPE_LABELS[entity_type],
@@ -3517,6 +3682,7 @@ class EsFuzzyService:
             'full_name': full_name,
             'short_name': short_name,
             'code': code,
+            'primary_key': primary_key,
             'standard_name': full_name,
             'aliases': doc.get('aliases') or ([short_name] if short_name else []),
             'codes': doc.get('codes') or ([code] if code else []),
@@ -3675,6 +3841,7 @@ class EsFuzzyService:
         return {
             'raw_mention': mention,
             'entity_id': best['entity_id'],
+            'primary_key': best.get('primary_key', best.get('code') or best['entity_id']),
             'entity_type': best['entity_type'],
             'entity_type_label': best['entity_type_label'],
             'matched_on': best['matched_on'],
@@ -3889,6 +4056,7 @@ class EsFuzzyService:
                         {
                             'raw_mention': m['text'],
                             'entity_id': m['entity_id'],
+                            'primary_key': m.get('primary_key', m.get('code') or m['entity_id']),
                             'entity_type': m['entity_type'],
                             'entity_type_label': m['entity_type_label'],
                             'matched_on': m['matched_on'],

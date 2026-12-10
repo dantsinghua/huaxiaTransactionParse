@@ -326,15 +326,23 @@
 
           <div class="inspector-card glass-panel stream-card" id="mm-mq-stream-card">
             <div class="card-header" style="margin-bottom:8px;">
-              <div class="card-title"><span class="spark"></span><span>⚡ Kafka 回购 MQ WebSocket 实时保序消费流 (`huaxia.repo.parse` · 按 sendTime)</span></div>
+              <div class="card-title"><span class="spark"></span><span>⚡ Kafka 资金五路 MQ WebSocket 实时保序消费流 (`huaxia.repo.*` · 按 sendTime 升序)</span></div>
               <div style="display:flex;align-items:center;gap:6px;">
                 <span class="mini-badge mono" id="cnt-mm-mq_ws">0 条</span>
                 <button class="ghost-btn" id="btn-copy-mm-json" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.copyPreJson('mm-raw-json', 'btn-copy-mm-json')">复制 JSON</button>
               </div>
             </div>
+            <div class="route-tabs" id="mm-route-tabs">
+              <button class="route-tab active" id="mm-tp-ALL" onclick="window.hxApp.selectMoneyMqTopicTab('ALL')">全部五路 <span class="count" id="cnt-mm-tp-ALL">0</span></button>
+              <button class="route-tab" id="mm-tp-deal" onclick="window.hxApp.selectMoneyMqTopicTab('deal')">① 询价&成交 (`repo.deal`) <span class="count" id="cnt-mm-tp-deal">0</span></button>
+              <button class="route-tab" id="mm-tp-quote" onclick="window.hxApp.selectMoneyMqTopicTab('quote')">② 资金行情 (`repo.quote`) <span class="count" id="cnt-mm-tp-quote">0</span></button>
+              <button class="route-tab" id="mm-tp-match" onclick="window.hxApp.selectMoneyMqTopicTab('match')">③ 对券 (`collateral.match`) <span class="count" id="cnt-mm-tp-match">0</span></button>
+              <button class="route-tab" id="mm-tp-verify" onclick="window.hxApp.selectMoneyMqTopicTab('verify')">④ 验券 (`collateral.verify`) <span class="count" id="cnt-mm-tp-verify">0</span></button>
+              <button class="route-tab" id="mm-tp-message" onclick="window.hxApp.selectMoneyMqTopicTab('message')">⑤ 原始消息 (`repo.message`) <span class="count" id="cnt-mm-tp-message">0</span></button>
+            </div>
             <div class="mq-stream-list" id="mm-mq-stream-list" style="display:none;"></div>
             <div class="stream-subbar">
-              <span id="mm-mq-summary">实时消费 `huaxia.repo.parse` 消息（零篡改 · 按 sendTime 升序）</span>
+              <span id="mm-mq-summary">实时消费五路 `huaxia.repo.*` Kafka 消息（零篡改 · 按 sendTime 升序 · `dealId` 非空即成交）</span>
               <span class="mono" style="color:#6EE7B7;" id="mm-engine-tag">Dify 1.18 Ready</span>
             </div>
             <pre class="json-viewer" id="mm-raw-json">{}</pre>
@@ -349,35 +357,120 @@
     <section class="chat-column glass-panel">
       <div class="session-bar">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <strong style="font-size:13px;color:#F8FAFC;">ES 四类文件同步与索引库</strong>
+          <strong style="font-size:13px;color:#F8FAFC;">主数据模糊匹配源与索引库</strong>
+          <span class="mini-badge deal mono" id="es-source-mode-badge">模式: 文件定时同步</span>
           <span class="mini-badge mono" id="es-driver-badge">es-local-index</span>
           <span class="mono" style="font-size:11px;color:var(--text-secondary);" id="es-index-label">huaxia_entity_master</span>
           <span class="mini-badge mono" id="es-schedule-badge">抓取: 手动</span>
         </div>
-        <div style="display:flex;gap:6px;">
-          <button class="ghost-btn" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.toggleEsConfigPanel()">⚙️ 同步与ES配置</button>
-          <button class="ghost-btn" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.syncFromConfiguredDir()">↻ 立即抓取目录</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="ghost-btn" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.toggleEsConfigPanel()">⚙️ 主数据源与ES配置</button>
+          <button class="ghost-btn" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.syncFromConfiguredDir()">↻ 抓取目录文件</button>
+          <button class="ghost-btn" id="btn-es-sync-db" style="padding:4px 9px;font-size:11.5px;" onclick="window.hxApp.syncFromMasterDb()">🗄️ 立即抽取业务库</button>
         </div>
       </div>
 
-      <div class="es-cfg-collapse" id="es-cfg-panel">
-        <div style="display:grid;grid-template-columns:1.2fr 1fr;gap:8px;">
-          <div class="wf-field"><span>同步文件目录 (ES_SYNC_DIR)</span><input type="text" id="es-cfg-dir" class="dark-input mono" /></div>
-          <div class="wf-field"><span>文件抓取时间 (ES_SYNC_SCHEDULE)</span><input type="text" id="es-cfg-schedule" class="dark-input mono" /></div>
+      <div class="es-cfg-collapse" id="es-cfg-panel" style="max-height:360px;overflow-y:auto;">
+        <div style="display:grid;grid-template-columns:1.25fr 0.95fr;gap:8px;">
+          <div class="wf-field">
+            <span>主数据模糊匹配接入模式 (`MASTER_DATA_SOURCE_MODE`)</span>
+            <select id="es-cfg-source-mode" class="dark-select" onchange="window.hxApp.onEsSourceModeChange()">
+              <option value="file_schedule">file_schedule · 目录文件定时/轮询同步（四类 .txt）</option>
+              <option value="db_schedule">db_schedule · 业务数据库每交易日定时抽取（MySQL / Oracle）</option>
+              <option value="db_direct">db_direct · 业务数据库实时直连查询（对齐标准代码与业务主键）</option>
+            </select>
+          </div>
+          <div class="wf-field"><span>定时同步时间 (`ES_SYNC_SCHEDULE`，如 06:30,18:00 或 15m)</span><input type="text" id="es-cfg-schedule" class="dark-input mono" /></div>
+        </div>
+        <div id="es-file-cfg-box" style="display:grid;grid-template-columns:1.3fr 0.9fr;gap:8px;align-items:end;">
+          <div class="wf-field"><span>同步文件目录 (`ES_SYNC_DIR`)</span><input type="text" id="es-cfg-dir" class="dark-input mono" /></div>
+          <label style="font-size:11.5px;color:var(--text-secondary);cursor:pointer;padding-bottom:7px;">
+            <input type="checkbox" id="es-cfg-require-ok" /> 仅抓取含同名 <code>.ok</code> 就绪标志的文件
+          </label>
+        </div>
+        <div id="es-db-cfg-box" style="display:none;flex-direction:column;gap:8px;padding:9px 10px;border-radius:10px;background:rgba(15,23,42,0.72);border:1px solid rgba(96,165,250,0.28);">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+            <strong style="font-size:12px;color:#93C5FD;">🗄️ 行方业务数据库直连 / 定时抽取配置（保守兼容 MySQL 5.6~8.4 & Oracle 11g~21c）</strong>
+            <button type="button" class="ghost-btn" style="padding:3px 9px;font-size:11px;" onclick="window.hxApp.probeMasterDbConnection()">🔌 探测业务库连接</button>
+          </div>
+          <div style="display:grid;grid-template-columns:0.85fr 1.15fr 0.65fr 1fr;gap:7px;">
+            <div class="wf-field">
+              <span>数据库类型 (`MASTER_DB_DIALECT`)</span>
+              <select id="es-db-dialect" class="dark-select" onchange="window.hxApp.onMasterDbDialectChange()">
+                <option value="mysql">MySQL / OceanBase</option>
+                <option value="oracle">Oracle (11g ~ 21c)</option>
+                <option value="sqlite">SQLite (本地联调库)</option>
+              </select>
+            </div>
+            <div class="wf-field"><span>主机地址 (`MASTER_DB_HOST`)</span><input type="text" id="es-db-host" class="dark-input mono" placeholder="127.0.0.1" /></div>
+            <div class="wf-field"><span>端口 (`PORT`)</span><input type="number" id="es-db-port" class="dark-input mono" value="3306" /></div>
+            <div class="wf-field"><span>库名 / SQLite路径 (`DATABASE`)</span><input type="text" id="es-db-name" class="dark-input mono" placeholder="huaxia_mdm" /></div>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 0.9fr 0.9fr 0.75fr;gap:7px;">
+            <div class="wf-field"><span>Oracle ServiceName</span><input type="text" id="es-db-service" class="dark-input mono" placeholder="ORCLPDB1 (选填)" /></div>
+            <div class="wf-field"><span>Oracle SID (旧版11g)</span><input type="text" id="es-db-sid" class="dark-input mono" placeholder="ORCL (选填)" /></div>
+            <div class="wf-field"><span>用户名 (`USER`)</span><input type="text" id="es-db-user" class="dark-input mono" placeholder="mdm_reader" /></div>
+            <div class="wf-field"><span>密码 (`PASSWORD`)</span><input type="password" id="es-db-pass" class="dark-input mono" placeholder="留空保持不变" /></div>
+            <div class="wf-field"><span>直查缓存秒数(0实时)</span><input type="number" id="es-db-ttl" class="dark-input mono" value="30" min="0" /></div>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+            <label style="font-size:11.5px;color:#CBD5E1;cursor:pointer;">
+              <input type="checkbox" id="es-db-include-inactive" /> 包含已停用/注销主数据（`MASTER_DB_INCLUDE_INACTIVE`，默认仅启用数据参与模糊匹配）
+            </label>
+            <span id="es-db-probe-msg" class="mono" style="font-size:11px;color:#93C5FD;"></span>
+          </div>
+          <div class="table-scroll" style="max-height:175px;">
+            <table class="glass-tbl" style="font-size:11px;">
+              <thead><tr><th>实体类别</th><th>库表名 (`table`)</th><th>业务主键列 (`pk`)</th><th>标准全称列 (`name`)</th><th>简称列 (`short`)</th><th>标准代码列 (`code`)</th><th>状态列 (`status`)</th></tr></thead>
+              <tbody id="es-db-mappings-tbody">
+                <tr>
+                  <td><span class="ent-badge bond">债券</span></td>
+                  <td><input type="text" id="es-db-map-bond-table" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="mdm_bond" /></td>
+                  <td><input type="text" id="es-db-map-bond-pk" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="bond_id" /></td>
+                  <td><input type="text" id="es-db-map-bond-name" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="full_name" /></td>
+                  <td><input type="text" id="es-db-map-bond-short" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="short_name" /></td>
+                  <td><input type="text" id="es-db-map-bond-code" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="bond_code" /></td>
+                  <td><input type="text" id="es-db-map-bond-status" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="status" /></td>
+                </tr>
+                <tr>
+                  <td><span class="ent-badge institution">机构</span></td>
+                  <td><input type="text" id="es-db-map-institution-table" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="mdm_institution" /></td>
+                  <td><input type="text" id="es-db-map-institution-pk" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="institution_id" /></td>
+                  <td><input type="text" id="es-db-map-institution-name" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="full_name" /></td>
+                  <td><input type="text" id="es-db-map-institution-short" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="short_name" /></td>
+                  <td><input type="text" id="es-db-map-institution-code" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="institution_code" /></td>
+                  <td><input type="text" id="es-db-map-institution-status" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="status" /></td>
+                </tr>
+                <tr>
+                  <td><span class="ent-badge plan">资管计划</span></td>
+                  <td><input type="text" id="es-db-map-plan-table" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="mdm_plan" /></td>
+                  <td><input type="text" id="es-db-map-plan-pk" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="plan_id" /></td>
+                  <td><input type="text" id="es-db-map-plan-name" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="full_name" /></td>
+                  <td><input type="text" id="es-db-map-plan-short" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="short_name" /></td>
+                  <td><input type="text" id="es-db-map-plan-code" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="plan_code" /></td>
+                  <td><input type="text" id="es-db-map-plan-status" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="status" /></td>
+                </tr>
+                <tr>
+                  <td><span class="ent-badge product">产品</span></td>
+                  <td><input type="text" id="es-db-map-product-table" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="mdm_product" /></td>
+                  <td><input type="text" id="es-db-map-product-pk" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="product_id" /></td>
+                  <td><input type="text" id="es-db-map-product-name" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="full_name" /></td>
+                  <td><input type="text" id="es-db-map-product-short" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="short_name" /></td>
+                  <td><input type="text" id="es-db-map-product-code" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="product_code" /></td>
+                  <td><input type="text" id="es-db-map-product-status" class="dark-input mono" style="padding:3px 6px;font-size:11px;" value="status" /></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
         <div style="display:grid;grid-template-columns:1.1fr 0.9fr 0.9fr;gap:8px;">
-          <div class="wf-field"><span>ES 集群地址 (ES_BASE_URL)</span><input type="text" id="es-cfg-url" class="dark-input mono" /></div>
+          <div class="wf-field"><span>ES 集群地址 (ES_BASE_URL，留空用内置倒排/直查)</span><input type="text" id="es-cfg-url" class="dark-input mono" /></div>
           <div class="wf-field"><span>ES 索引名称 (ES_INDEX)</span><input type="text" id="es-cfg-index" class="dark-input mono" value="huaxia_entity_master" /></div>
           <div class="wf-field"><span>ES 鉴权密钥 (ES_API_KEY)</span><input type="password" id="es-cfg-key" class="dark-input mono" /></div>
         </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-          <label style="font-size:11.5px;color:var(--text-secondary);cursor:pointer;">
-            <input type="checkbox" id="es-cfg-require-ok" /> 仅抓取含同名 <code>.ok</code> 就绪标志的文件
-          </label>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <span id="es-cfg-msg" class="mono" style="font-size:11px;color:#6EE7B7;"></span>
-            <button class="btn-primary-send" style="padding:6px 13px;font-size:12px;" onclick="window.hxApp.saveEsConnectionConfig()">保存配置</button>
-          </div>
+        <div style="display:flex;justify-content:flex-end;align-items:center;flex-wrap:wrap;gap:8px;">
+          <span id="es-cfg-msg" class="mono" style="font-size:11px;color:#6EE7B7;"></span>
+          <button class="btn-primary-send" style="padding:6px 13px;font-size:12px;" onclick="window.hxApp.saveEsConnectionConfig()">保存主数据与模糊匹配配置</button>
         </div>
       </div>
 
@@ -463,7 +556,7 @@
           </div>
           <div class="table-scroll" style="max-height:360px;">
             <table class="glass-tbl">
-              <thead><tr><th>词片</th><th>类别</th><th>命中字段</th><th>全称</th><th>简称</th><th>代码</th><th>得分</th></tr></thead>
+              <thead><tr><th>词片</th><th>类别</th><th>命中字段</th><th>全称</th><th>简称</th><th>标准代码 / 业务主键 (`primary_key`)</th><th>得分</th></tr></thead>
               <tbody id="es-matches-tbody"></tbody>
             </table>
           </div>
@@ -479,7 +572,7 @@
           <pre class="json-viewer" id="es-raw-json">{}</pre>
           <div class="table-scroll" id="es-catalog-preview-wrap" style="display:none;max-height:240px;">
             <table class="glass-tbl">
-              <thead><tr><th>类别</th><th>标准全称</th><th>标准简称</th><th>标准代码</th><th>同步来源</th></tr></thead>
+              <thead><tr><th>类别</th><th>标准全称</th><th>标准简称</th><th>标准代码 / 业务主键</th><th>同步来源</th></tr></thead>
               <tbody id="es-catalog-preview-tbody"></tbody>
             </table>
           </div>

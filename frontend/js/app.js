@@ -34,6 +34,7 @@ let selectedTurnIdx = -1;
 let focusedBondKey = '';
 let selectedMqEventId = '';
 let deliveryTab = 'mq_ws';
+let moneyMqTopicTab = 'ALL';
 let cachedOutboxByRoute = { inquiry: [], deal: [], batch_quote: [], money_result: [] };
 let presetCatalog = [];
 let loadedSessionKey = '';
@@ -794,6 +795,9 @@ function renderCorpusEsEntitiesCard(esObj, cardId, metaId, tbodyId) {
     const isAliasHit = it.matched_on === 'alias';
     const isCodeHit = it.matched_on === 'code';
     const stageShort = String(it.match_stage_label || '').replace(/匹配|容错|代码/g, '').trim() || it.match_stage || '';
+    const pkSub = it.primary_key && it.primary_key !== it.code
+      ? `<br><span style="font-size:10px;color:#93C5FD;">PK: ${escapeHtml(it.primary_key)}</span>`
+      : '';
     return `
       <tr>
         <td><span style="color:#E2E8F0;font-weight:600;">${escapeHtml(it.role_label || '实体')}</span><br><span class="mono" style="font-size:10.5px;color:var(--text-muted);">原文: ${escapeHtml(it.raw_mention || '')}</span></td>
@@ -801,7 +805,7 @@ function renderCorpusEsEntitiesCard(esObj, cardId, metaId, tbodyId) {
         <td style="white-space:nowrap;"><span class="mini-badge">${escapeHtml(it.matched_field_label)}${stageShort ? ' · ' + escapeHtml(stageShort) : ''}</span></td>
         <td><span class="${isNameHit ? 'matched-val-hl' : ''}">${escapeHtml(it.full_name || '—')}</span></td>
         <td><span class="${isAliasHit ? 'matched-val-hl' : ''}">${escapeHtml(it.short_name || '—')}</span></td>
-        <td class="mono" style="white-space:nowrap;"><span class="${isCodeHit ? 'matched-val-hl' : ''}">${escapeHtml(it.code || '—')}</span></td>
+        <td class="mono" style="white-space:nowrap;"><span class="${isCodeHit ? 'matched-val-hl' : ''}">${escapeHtml(it.code || '—')}</span>${pkSub}</td>
       </tr>
     `;
   }).join('');
@@ -1284,8 +1288,9 @@ function renderFuzzyPartyBoxHtml(roleTitle, rawText, entObj, emptyFallback = '�
   const badgeHtml = entObj
     ? `<span class="ent-badge ${escapeHtml(entObj.entity_type)}">${escapeHtml(entObj.entity_type_label || ES_TYPE_NAMES_CN[entObj.entity_type] || entObj.entity_type)} · ${escapeHtml(entObj.code)}</span>`
     : `<span class="mini-badge">原文提取</span>`;
+  const pkNote = entObj && entObj.primary_key ? ` ｜ 主键: ${escapeHtml(entObj.primary_key)}` : '';
   const subHtml = entObj
-    ? `<div class="repo-party-sub">标准全称：<strong>${escapeHtml(entObj.full_name)}</strong>${entObj.short_name ? ' ｜ 简称：' + escapeHtml(entObj.short_name) : ''}${entObj.match_stage_label ? ' (' + escapeHtml(entObj.match_stage_label) + ')' : ''}</div>`
+    ? `<div class="repo-party-sub">标准全称：<strong>${escapeHtml(entObj.full_name)}</strong>${entObj.short_name ? ' ｜ 简称：' + escapeHtml(entObj.short_name) : ''}${pkNote}${entObj.match_stage_label ? ' (' + escapeHtml(entObj.match_stage_label) + ')' : ''}</div>`
     : '';
   return `
     <div class="repo-party-box">
@@ -1634,6 +1639,55 @@ function renderSpotMqStreamPanel() {
   jsonEl.innerHTML = syntaxHighlight(activeEv.payload || {});
 }
 
+function classifyRepoTopicBucket(ev) {
+  const tp = String((ev && ev.topic) || '').toLowerCase();
+  const et = String((ev && ev.payload && ev.payload.eventType) || '').toLowerCase();
+  if (tp.includes('collateral.verify') || et.startsWith('collateral.verify')) return 'verify';
+  if (tp.includes('collateral.match') || et.startsWith('collateral.match')) return 'match';
+  if (tp.includes('.quote') || et.startsWith('quote.')) return 'quote';
+  if (tp.includes('.message') || et === 'message.created' || et === 'raw.message' || (ev && ev.payload && ev.payload.data && ev.payload.data.post_type)) return 'message';
+  return 'deal';
+}
+
+function selectMoneyMqTopicTab(tab) {
+  moneyMqTopicTab = tab || 'ALL';
+  ['ALL', 'deal', 'quote', 'match', 'verify', 'message'].forEach((k) => {
+    document.getElementById(`mm-tp-${k}`)?.classList.toggle('active', k === moneyMqTopicTab);
+  });
+  const curTurn = selectedTurnIdx >= 0 ? sessionTurns[selectedTurnIdx] : null;
+  renderMoneyMqStreamPanel(curTurn);
+}
+
+function summarizeRepoMqEvent(ev) {
+  const p = (ev && ev.payload) || {};
+  const d = (p && p.data) || {};
+  const evType = p.eventType || '';
+  const bucket = classifyRepoTopicBucket(ev);
+  const rateVal = d.ratePct ?? d.rate;
+  if (bucket === 'deal') {
+    const ids = [d.dealId ? `dealId=${d.dealId}` : '', d.inquiryId ? `inq=${d.inquiryId}` : '', d.sourceQuoteId ? `srcQt=${d.sourceQuoteId}` : ''].filter(Boolean).join(' · ');
+    const terms = [d.direction || '', d.tenor || '', d.amountWan != null ? `${d.amountWan}万` : '', rateVal != null ? `${rateVal}%` : ''].filter(Boolean).join(' ');
+    return `${ids}${terms ? ' ｜ ' + terms : ''}`;
+  }
+  if (bucket === 'quote') {
+    const terms = [d.quoteId || '', d.direction || '', d.tenor || '', rateVal != null ? `${rateVal}%` : ''].filter(Boolean).join(' · ');
+    return terms;
+  }
+  if (bucket === 'match') {
+    const bCnt = Array.isArray(d.bonds) ? d.bonds.length : 0;
+    return [d.matchId || '', d.inquiryId ? `关联 ${d.inquiryId}` : '', `${bCnt}只质押券`].filter(Boolean).join(' · ');
+  }
+  if (bucket === 'verify') {
+    const bCnt = Array.isArray(d.bonds) ? d.bonds.length : 0;
+    return [d.verifyId || '', d.matchId ? `对券 ${d.matchId}` : '', `${bCnt}只核验`].filter(Boolean).join(' · ');
+  }
+  if (bucket === 'message') {
+    const replyNote = p.replyToMessageId ? ` ↩引用:${p.replyToMessageId}` : '';
+    return `msg=${p.messageId || d.message_id || ''}${replyNote}`;
+  }
+  return evType || ev.sub_msg_id || ev.message_id || '';
+}
+
 function renderMoneyMqStreamPanel(turn) {
   const listEl = document.getElementById('mm-mq-stream-list');
   const sumEl = document.getElementById('mm-mq-summary');
@@ -1641,16 +1695,33 @@ function renderMoneyMqStreamPanel(turn) {
   if (!listEl || !sumEl || !jsonEl) return;
 
   const curSid = document.getElementById('session-id')?.value?.trim() || '';
-  let events = mqConsumer.getEvents({ domain: 'money_market', sessionId: curSid, limit: 60 });
-  if (!events.length) {
-    events = mqConsumer.getEvents({ domain: 'money_market', limit: 60 });
+  const allDomainEvents = mqConsumer.getEvents({ domain: 'money_market', limit: 400 });
+  let baseEvents = mqConsumer.getEvents({ domain: 'money_market', sessionId: curSid, limit: 120 });
+  if (!baseEvents.length) {
+    baseEvents = allDomainEvents.slice(-120);
   }
   const cntEl = document.getElementById('cnt-mm-mq_ws');
-  if (cntEl) cntEl.textContent = `${mqConsumer.getEvents({ domain: 'money_market', limit: 400 }).length} 条`;
+  if (cntEl) cntEl.textContent = `${allDomainEvents.length} 条`;
+
+  const bucketCounts = { ALL: baseEvents.length, deal: 0, quote: 0, match: 0, verify: 0, message: 0 };
+  baseEvents.forEach((ev) => {
+    const b = classifyRepoTopicBucket(ev);
+    if (bucketCounts[b] !== undefined) bucketCounts[b] += 1;
+  });
+  Object.entries(bucketCounts).forEach(([k, v]) => {
+    const el = document.getElementById(`cnt-mm-tp-${k}`);
+    if (el) el.textContent = String(v);
+  });
+
+  const events = moneyMqTopicTab === 'ALL'
+    ? baseEvents
+    : baseEvents.filter((ev) => classifyRepoTopicBucket(ev) === moneyMqTopicTab);
 
   if (!events.length) {
     listEl.style.display = 'none';
-    sumEl.textContent = '等待消费 `huaxia.repo.parse` Kafka 消息（按 sendTime 升序 · 与现券 Quebee 严格隔离）';
+    sumEl.textContent = moneyMqTopicTab === 'ALL'
+      ? '等待消费五路 `huaxia.repo.*` Kafka 消息（按 sendTime 升序 · 与现券 Quebee 严格隔离）'
+      : `当前筛选 [${moneyMqTopicTab}] 暂无消息（切换「全部五路」查看其他资金 Topic 报文）`;
     jsonEl.innerHTML = syntaxHighlight((turn && turn.engine_result) || {});
     return;
   }
@@ -1659,18 +1730,25 @@ function renderMoneyMqStreamPanel(turn) {
   const activeEv = events.find((e) => e.mq_message_id === selectedMqEventId) || events[events.length - 1];
   listEl.innerHTML = events.map((ev, i) => {
     const isAct = ev.mq_message_id === activeEv.mq_message_id;
+    const p = ev.payload || {};
+    const evType = p.eventType || '';
+    const isDealEvt = evType.startsWith('deal.') || Boolean(p.data && p.data.dealId);
+    const evBadgeCls = isDealEvt ? 'deal' : (evType.endsWith('.cancelled') ? 'cancel' : 'quote');
+    const summaryTxt = summarizeRepoMqEvent(ev);
+    const sendTimeRaw = p.sendTime || ev.sendTime;
     return `
       <div class="mq-stream-row${isAct ? ' active' : ''}" onclick="window.hxApp.selectMqStreamEvent('${escapeHtml(ev.mq_message_id)}', 'money_market')">
         <div>
           <span class="mini-badge deal mono">#${i + 1} · ${escapeHtml(formatSendTimeMs(ev.sendTime))}</span>
           <strong class="mono" style="color:#6EE7B7;margin-left:5px;">${escapeHtml(ev.topic)}</strong>
-          <span style="margin-left:6px;color:#E2E8F0;">${escapeHtml(ev.sub_msg_id || ev.message_id || '')}</span>
+          ${evType ? `<span class="mini-badge ${evBadgeCls} mono" style="margin-left:5px;">${escapeHtml(evType)}</span>` : ''}
+          <span style="margin-left:6px;color:#E2E8F0;">${escapeHtml(summaryTxt)}</span>
         </div>
-        <span class="mono" style="font-size:10.5px;color:var(--text-muted);">sendTime=${escapeHtml(ev.sendTime)} · SHA:${escapeHtml(String(ev.payload_sha256 || '').slice(0, 8))}</span>
+        <span class="mono" style="font-size:10.5px;color:var(--text-muted);">sendTime=${escapeHtml(sendTimeRaw)} · SHA:${escapeHtml(String(ev.payload_sha256 || '').slice(0, 8))}</span>
       </div>
     `;
   }).join('');
-  sumEl.textContent = `已按 sendTime 升序消费 ${events.length} 条回购 MQ 报文（零篡改 SHA256=${String(activeEv.payload_sha256 || '').slice(0, 12)}）`;
+  sumEl.textContent = `已按 sendTime 升序消费 ${events.length} 条资金五路 Kafka 报文（零篡改 SHA256=${String(activeEv.payload_sha256 || '').slice(0, 12)}）`;
   jsonEl.innerHTML = syntaxHighlight(activeEv.payload || (turn && turn.engine_result) || {});
 }
 
@@ -1941,9 +2019,113 @@ async function submitPastedBatch() {
   });
 }
 
-/* ==================== ES 四类主数据工作台 ==================== */
+/* ==================== ES 四类主数据工作台（支持目录文件定时同步 / 业务库定时抽取 / 业务库实时直查） ==================== */
+const SOURCE_MODE_LABELS_CN = {
+  file_schedule: '模式: 文件定时同步',
+  db_schedule: '模式: 数据库定时抽取',
+  db_direct: '模式: 数据库实时直查',
+};
+
 function toggleEsConfigPanel() {
   document.getElementById('es-cfg-panel').classList.toggle('open');
+}
+
+function onEsSourceModeChange() {
+  const mode = document.getElementById('es-cfg-source-mode')?.value || 'file_schedule';
+  const fileBox = document.getElementById('es-file-cfg-box');
+  const dbBox = document.getElementById('es-db-cfg-box');
+  if (fileBox) fileBox.style.display = mode === 'file_schedule' ? 'grid' : 'none';
+  if (dbBox) dbBox.style.display = (mode === 'db_schedule' || mode === 'db_direct') ? 'flex' : 'none';
+}
+
+function onMasterDbDialectChange() {
+  const dialect = document.getElementById('es-db-dialect')?.value || 'mysql';
+  const portEl = document.getElementById('es-db-port');
+  if (portEl) {
+    if (dialect === 'oracle' && (portEl.value === '3306' || !portEl.value)) portEl.value = '1521';
+    else if (dialect === 'mysql' && (portEl.value === '1521' || !portEl.value)) portEl.value = '3306';
+  }
+}
+
+function populateMasterDbForm(mdb) {
+  if (!mdb || typeof mdb !== 'object') return;
+  const setVal = (id, v) => {
+    const el = document.getElementById(id);
+    if (el && v !== undefined && v !== null) el.value = String(v);
+  };
+  setVal('es-db-dialect', mdb.dialect || 'mysql');
+  setVal('es-db-host', mdb.host || '');
+  setVal('es-db-port', mdb.port || (mdb.dialect === 'oracle' ? 1521 : 3306));
+  setVal('es-db-name', mdb.dialect === 'sqlite' ? (mdb.sqlite_path || mdb.database || '') : (mdb.database || ''));
+  setVal('es-db-service', mdb.service_name || '');
+  setVal('es-db-sid', mdb.sid || '');
+  setVal('es-db-user', mdb.user || '');
+  setVal('es-db-ttl', mdb.cache_ttl_seconds ?? 30);
+  const passEl = document.getElementById('es-db-pass');
+  if (passEl) {
+    passEl.value = '';
+    passEl.placeholder = mdb.password_configured ? `已配置(${mdb.password_masked || '***'})` : '数据库密码';
+  }
+  const inactEl = document.getElementById('es-db-include-inactive');
+  if (inactEl) inactEl.checked = Boolean(mdb.include_inactive);
+
+  const tm = mdb.table_mappings || {};
+  ['bond', 'institution', 'plan', 'product'].forEach((et) => {
+    const m = tm[et] || {};
+    setVal(`es-db-map-${et}-table`, m.table);
+    setVal(`es-db-map-${et}-pk`, m.pk_column);
+    setVal(`es-db-map-${et}-name`, m.name_column);
+    setVal(`es-db-map-${et}-short`, m.short_name_column);
+    setVal(`es-db-map-${et}-code`, m.code_column);
+    setVal(`es-db-map-${et}-status`, m.status_column);
+  });
+}
+
+function collectMasterDbFormPayload() {
+  const dialect = document.getElementById('es-db-dialect')?.value || 'mysql';
+  const dbNameOrPath = (document.getElementById('es-db-name')?.value || '').trim();
+  const tableMappings = {};
+  ['bond', 'institution', 'plan', 'product'].forEach((et) => {
+    tableMappings[et] = {
+      table: (document.getElementById(`es-db-map-${et}-table`)?.value || '').trim(),
+      pk_column: (document.getElementById(`es-db-map-${et}-pk`)?.value || '').trim(),
+      name_column: (document.getElementById(`es-db-map-${et}-name`)?.value || '').trim(),
+      short_name_column: (document.getElementById(`es-db-map-${et}-short`)?.value || '').trim(),
+      code_column: (document.getElementById(`es-db-map-${et}-code`)?.value || '').trim(),
+      status_column: (document.getElementById(`es-db-map-${et}-status`)?.value || '').trim(),
+    };
+  });
+  const out = {
+    dialect,
+    host: (document.getElementById('es-db-host')?.value || '').trim(),
+    port: Number(document.getElementById('es-db-port')?.value || (dialect === 'oracle' ? 1521 : 3306)),
+    database: dialect === 'sqlite' ? '' : dbNameOrPath,
+    sqlite_path: dialect === 'sqlite' ? dbNameOrPath : '',
+    service_name: (document.getElementById('es-db-service')?.value || '').trim(),
+    sid: (document.getElementById('es-db-sid')?.value || '').trim(),
+    user: (document.getElementById('es-db-user')?.value || '').trim(),
+    include_inactive: Boolean(document.getElementById('es-db-include-inactive')?.checked),
+    cache_ttl_seconds: Math.max(0, Number(document.getElementById('es-db-ttl')?.value || 0)),
+    table_mappings: tableMappings,
+  };
+  const passVal = document.getElementById('es-db-pass')?.value || '';
+  if (passVal) out.password = passVal;
+  return out;
+}
+
+async function probeMasterDbConnection() {
+  const msgEl = document.getElementById('es-db-probe-msg');
+  if (msgEl) msgEl.textContent = '⏳ 正在探测业务数据库连接与四类表...';
+  const masterDb = collectMasterDbFormPayload();
+  const { ok, status, data } = await api.probeMasterDb(masterDb);
+  if (!ok || !data || !data.ok) {
+    if (msgEl) msgEl.textContent = `❌ 连接失败: ${(data && (data.error || data.detail)) || status}`;
+    return;
+  }
+  const tblSummary = Object.entries(data.tables || {})
+    .map(([k, v]) => `${ES_TYPE_NAMES_CN[k] || k}:${v.ok ? '✓' : '✗'}`)
+    .join(' ');
+  if (msgEl) msgEl.textContent = `✅ ${String(data.dialect || '').toUpperCase()} 连通 (${data.elapsed_ms || 0}ms) ${tblSummary}`;
 }
 
 async function loadEsStatus() {
@@ -1951,6 +2133,14 @@ async function loadEsStatus() {
     const { ok, data } = await api.getEsStatus(20);
     if (!ok) return;
     esStatusCache = data;
+    const srcMode = data.source_mode || 'file_schedule';
+    const modeBadge = document.getElementById('es-source-mode-badge');
+    if (modeBadge) modeBadge.textContent = SOURCE_MODE_LABELS_CN[srcMode] || `模式: ${srcMode}`;
+    const modeSel = document.getElementById('es-cfg-source-mode');
+    if (modeSel) modeSel.value = srcMode;
+    populateMasterDbForm(data.master_db);
+    onEsSourceModeChange();
+
     document.getElementById('es-driver-badge').textContent = data.driver || 'es-local-index';
     document.getElementById('es-index-label').textContent = `${data.es_index || 'huaxia_entity_master'} (${data.total_documents || 0}条)`;
     document.getElementById('es-cfg-url').value = data.es_base_url || '';
@@ -1961,7 +2151,12 @@ async function loadEsStatus() {
     document.getElementById('es-cfg-require-ok').checked = Boolean(sched.require_ok_file);
     const schedBadge = document.getElementById('es-schedule-badge');
     if (schedBadge) {
-      schedBadge.textContent = sched.enabled ? `抓取: ${sched.schedule_label || sched.schedule_raw}` : '抓取: 手动';
+      if (srcMode === 'db_direct') {
+        const ttl = data.master_db && data.master_db.cache_ttl_seconds;
+        schedBadge.textContent = ttl === 0 ? '直查: 实时0缓存' : `直查: TTL ${ttl ?? 30}s`;
+      } else {
+        schedBadge.textContent = sched.enabled ? `同步: ${sched.schedule_label || sched.schedule_raw}` : '同步: 手动';
+      }
     }
     const counts = data.counts_by_type || {};
     const hist = data.sync_history || {};
@@ -1983,7 +2178,10 @@ async function loadEsStatus() {
 async function saveEsConnectionConfig() {
   const msgEl = document.getElementById('es-cfg-msg');
   msgEl.textContent = '正在保存配置...';
+  const srcMode = document.getElementById('es-cfg-source-mode')?.value || 'file_schedule';
   const payload = {
+    source_mode: srcMode,
+    master_db: collectMasterDbFormPayload(),
     es_base_url: document.getElementById('es-cfg-url').value.trim(),
     es_index: document.getElementById('es-cfg-index').value.trim(),
     sync_dir: document.getElementById('es-cfg-dir').value.trim(),
@@ -1998,8 +2196,21 @@ async function saveEsConnectionConfig() {
     msgEl.textContent = '❌ ' + (data.error || status);
     return;
   }
-  msgEl.textContent = `✅ 已生效 (${data.driver})`;
+  msgEl.textContent = `✅ 已生效 (${SOURCE_MODE_LABELS_CN[data.source_mode] || data.source_mode} · ${data.driver})`;
   await loadEsStatus();
+}
+
+async function syncFromMasterDb() {
+  const toast = document.getElementById('es-sync-toast');
+  toast.textContent = '⏳ 正在从行方业务数据库抽取四类主数据与业务主键...';
+  const { ok, status, data } = await api.syncEs({ mode: 'database' });
+  if (!ok) {
+    toast.textContent = '❌ 业务库抽取失败: ' + ((data && data.error) || status);
+    return;
+  }
+  toast.textContent = `✅ 业务库 (${String(data.dialect || '').toUpperCase()}) 同步完成：共入库 ${data.total_indexed ?? 0} 条主数据 (${data.elapsed_ms ?? 0}ms)`;
+  await loadEsStatus();
+  await runEsFuzzyQuery();
 }
 
 async function syncFromConfiguredDir() {
@@ -2073,7 +2284,7 @@ function renderEsCatalogPreviewTable(etype) {
       <td><span class="ent-badge ${escapeHtml(r.entity_type)}">${escapeHtml(r.entity_type_label)}</span></td>
       <td>${escapeHtml(r.full_name)}</td>
       <td>${r.short_name ? escapeHtml(r.short_name) : '<span style="color:var(--text-muted);">(简称留空)</span>'}</td>
-      <td class="mono" style="color:#6EE7B7;">${escapeHtml(r.code)}</td>
+      <td class="mono" style="color:#6EE7B7;">${escapeHtml(r.code)}${r.primary_key ? `<br><span style="font-size:10.5px;color:#93C5FD;">PK: ${escapeHtml(r.primary_key)}</span>` : ''}</td>
       <td class="mono" style="font-size:11px;color:var(--text-secondary);">${escapeHtml(r.sync_date || '')} · ${escapeHtml(r.source_file || '')}</td>
     </tr>
   `).join('');
@@ -2170,6 +2381,7 @@ async function runEsFuzzyQuery() {
         const hitCode = m.matched_on === 'code';
         const stageCls = m.match_stage === 'exact' ? 'deal' : (m.match_stage === 'contains' ? 'quote' : '');
         const stageShort = String(m.match_stage_label || '').replace(/匹配|容错|代码/g, '').trim() || m.match_stage || '';
+        const pkDisp = m.primary_key ? `<br><span style="font-size:10.5px;color:#93C5FD;">PK: ${escapeHtml(m.primary_key)}</span>` : '';
         return `
           <tr>
             <td style="white-space:nowrap;"><strong class="mono">${escapeHtml(m.text)}</strong><br><span class="mono" style="font-size:10.5px;color:var(--text-muted);">[${m.start}, ${m.end})</span></td>
@@ -2177,7 +2389,7 @@ async function runEsFuzzyQuery() {
             <td style="white-space:nowrap;"><span class="mini-badge ${stageCls}">${escapeHtml(m.matched_field_label)}${stageShort ? ' · ' + escapeHtml(stageShort) : ''}</span></td>
             <td><span class="${hitName ? 'matched-val-hl' : ''}">${escapeHtml(m.full_name || '—')}</span></td>
             <td><span class="${hitAlias ? 'matched-val-hl' : ''}">${m.short_name ? escapeHtml(m.short_name) : '—'}</span></td>
-            <td class="mono" style="white-space:nowrap;"><span class="${hitCode ? 'matched-val-hl' : ''}">${escapeHtml(m.code || '—')}</span></td>
+            <td class="mono" style="white-space:nowrap;"><span class="${hitCode ? 'matched-val-hl' : ''}">${escapeHtml(m.code || '—')}</span>${pkDisp}</td>
             <td class="mono" style="white-space:nowrap;">${Number(m.score || 0).toFixed(3)}</td>
           </tr>
         `;
@@ -2394,6 +2606,7 @@ function bindKeyboardAndGlobals() {
     simulateQuickRound,
     selectFocusedBond,
     selectMqStreamEvent,
+    selectMoneyMqTopicTab,
     onStepDelayChange,
     togglePlaybackPause,
     stopPlayback,
@@ -2412,8 +2625,12 @@ function bindKeyboardAndGlobals() {
     uploadTemplateFile,
     submitPastedBatch,
     toggleEsConfigPanel,
+    onEsSourceModeChange,
+    onMasterDbDialectChange,
+    probeMasterDbConnection,
     saveEsConnectionConfig,
     syncFromConfiguredDir,
+    syncFromMasterDb,
     uploadEsSyncFiles,
     previewEsCatalogType,
     switchEsBottomTab,

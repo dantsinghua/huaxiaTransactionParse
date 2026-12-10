@@ -7,13 +7,16 @@
    - 行权严格识别 (`yieldType`: 仅该券文本显式含 `'行权'` 且排除 `'估值(行权/到期)'` 模板词时为 `'EXERCISE'`，否则收益率报价为 `'MATURITY'`，净价/全价/利差为 `''`)；
    - 价格类型 (`priceType` 1净价/2全价/3收益率/4利差)、我方方向 (`side` 1/2/3/4)、六家经纪商 (`onBehalfOfCompID` 1..6)、清算速度与交割日 (`settlType`/`settlDate`/`tradeDate`)、三态附加交易条件 (`-1`/`1`/`""`)；
    - 多券报价与单条多笔成交拆分 (`msgId = "{msgID}{10+n}"`) 及前端 `deal_list` 八核心要素、`active_inquiries` 在聊债券列表、`message_bond_contexts`。
-2. `repo_parser` 强制调用加固后模糊匹配能力（`EsFuzzyService`）识别产品户、资管计划、机构、质押债券：
+2. `repo_parser` 强制调用加固后模糊匹配能力（`EsFuzzyService`）识别产品户、资管计划、机构、质押债券，并输出五路独立资金 Kafka Topic：
    - 覆盖 `<机构>的<同音/省略产品>`（`国泰海通的君德利A`）、单句多指向否定转向（`不给福临广盈了，出给海通证券的优得利短债`）、缺失机构前缀产品（`福临7`）与无后缀券码（`1105001`）；
-   - 验证资金识别 `ui_view` 的 `repo_deals`（成交要素）与 `money_collaterals`（兑券验券）均携带模糊匹配的交易对手与产品户实体；
-   - 验证资金回购消息仅进入独立 `huaxia.repo.parse` Topic，100% 隔离于现券森浦三套队列。
-3. 解析完成至 MQ 发送全程零篡改（`payload_sha256` 端到端一致性 + 篡改主动拦截 `ImmutablePayloadViolationError`）。
-4. `sendTime` 严格等于消息真实发送时间，且乱序到达消息经真实 Kafka + WebSocket (`/v1/mq/ws` 前后端分离直连) 消费时严格按 `sendTime` 升序排列。
-5. 严格前后端分离静态前端 (`frontend/`) 零 `/api/` BFF 依赖与新监控组件完整性校验。
+   - 验证资金识别 `ui_view` 的 `repo_deals`（成交要素）与 `money_collaterals`（兑券验券）均携带模糊匹配的交易对手、产品户实体与业务库主键 `primary_key`；
+   - 验证资金五路独立 Topic：`huaxia.repo.deal`（询价与成交合一，满足成交条件前无 `dealId`，满足后新增 `dealId` 且改产品名/撤单编号终身不变）、
+     `huaxia.repo.quote`（行情及 `sourceQuoteId` 联动）、`huaxia.repo.collateral.match`（对券 `CM-`）、`huaxia.repo.collateral.verify`（验券 `CV-`，未给结论时 `eligible` 为 `null`）、
+     `huaxia.repo.message`（采集端 `POST /v1/messages` 即收即写、心跳过滤、附件剥离字节仅留 `file_id`、`reply` 引用映射、同会话同 `message_id` 幂等去重），100% 隔离于现券森浦三套队列。
+3. 主数据模糊匹配双模式配置化接入（`file_schedule` 文件定时同步 / `db_schedule` 业务库定时抽取 / `db_direct` 业务库实时直查），保守兼容 MySQL (5.5~8.4) 与 Oracle (11g~21c `ROWNUM <= :lim`)，支持表名/主键列/停用开关热配置与业务库主键对齐。
+4. 解析完成至 MQ 发送全程零篡改（`payload_sha256` 端到端一致性 + 篡改主动拦截 `ImmutablePayloadViolationError`）。
+5. `sendTime` 严格等于消息真实发送时间，且乱序到达消息经真实 Kafka + WebSocket (`/v1/mq/ws` 前后端分离直连) 消费时严格按 `sendTime` 升序排列。
+6. 严格前后端分离静态前端 (`frontend/`) 零 `/api/` BFF 依赖与新监控组件完整性校验。
 """
 from __future__ import annotations
 
@@ -49,6 +52,7 @@ from huaxia.bond_parser import (  # noqa: E402
     extract_settlement_quebee,
     extract_trade_conditions,
     extract_yield_type,
+    format_epoch_ms,
 )
 from huaxia.es_sync_fuzzy import EsFuzzyService  # noqa: E402
 from huaxia.kafka_wire import (  # noqa: E402
@@ -58,6 +62,10 @@ from huaxia.kafka_wire import (  # noqa: E402
     build_record_batch_v2,
     decode_record_batches,
     select_conservative_api_plan,
+)
+from huaxia.master_db_source import (  # noqa: E402
+    MasterDataDbSource,
+    build_select_sql,
 )
 from huaxia.mq_publisher import ImmutablePayloadViolationError, MqQueuePublisher  # noqa: E402
 from huaxia.msg_receiver_service import (  # noqa: E402
@@ -71,7 +79,15 @@ from huaxia.persistence import (  # noqa: E402
     parse_mysql_server_version,
     supports_mysql_odku_row_alias,
 )
-from huaxia.repo_parser import RepoPipeline  # noqa: E402
+from huaxia.repo_parser import (  # noqa: E402
+    ALL_REPO_KAFKA_TOPICS_DEFAULT,
+    REPO_TOPIC_COLLATERAL_MATCH_DEFAULT,
+    REPO_TOPIC_COLLATERAL_VERIFY_DEFAULT,
+    REPO_TOPIC_DEAL_DEFAULT,
+    REPO_TOPIC_MESSAGE_DEFAULT,
+    REPO_TOPIC_QUOTE_DEFAULT,
+    RepoPipeline,
+)
 from huaxia.ws_hub import SimpleWebSocketClient  # noqa: E402
 
 
@@ -296,12 +312,12 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
         self.assertEqual(d1['data']['counterPartyName'], '海通证券')
 
     # =========================================================================
-    # 2. repo_parser 强制模糊匹配识别产品户/机构/债券/资管计划 + 严禁进入现券 Quebee 队列
+    # 2. repo_parser 强制模糊匹配 + 资金业务五路 Kafka Topic 全生命周期（询价->成交->后补产品->撤单 / 行情关联 / 对券验券）
     # =========================================================================
     def test_2_repo_parser_mandatory_fuzzy_matching_and_strict_mq_isolation(self) -> None:
         rp = RepoPipeline(fuzzy_service=self.fuzzy_srv, money_mode='dsl')
 
-        # 2.1 `<机构>的<同音/省略产品>` + 无后缀质押券码验券询价
+        # 2.1 `<机构>的<同音/省略产品>` + 无后缀质押券码对券询价，且 100% 写入 huaxia.repo.* 绝不污染现券 quebee.*
         m1 = {
             'message_id': 'REPO_MSG_01',
             'conversation_id': '华夏资金-国泰海通',
@@ -315,17 +331,19 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
         }
         out1 = rp.parse({'message': m1, 'state': {}, 'history': []})
         r1, mq1 = out1.result, out1.mq_messages
-        self.assertTrue(all(item['topic'] == 'huaxia.repo.parse' for item in mq1))
+        self.assertGreaterEqual(len(mq1), 1)
+        self.assertTrue(all(item['topic'] in ALL_REPO_KAFKA_TOPICS_DEFAULT for item in mq1))
         self.assertFalse(any(item['topic'].startswith('quebee.') for item in mq1))
 
         fz1 = r1.get('fuzzy_entity_recognitions') or {}
         by_code1 = {it['code']: it for it in (fz1.get('matches') or [])}
-        self.assertIn('601211.SH', by_code1)  # 国泰海通证券股份有限公司 (机构)
-        self.assertIn('952001', by_code1)     # 国泰海通君得利短债A (资管计划)
-        self.assertIn('PROD800000', by_code1) # 汇盈2号 (产品)
-        self.assertIn('1105001.IB', by_code1) # 11工行01 (债券)
+        self.assertIn('601211.SH', by_code1)   # 国泰海通证券股份有限公司 (机构)
+        self.assertIn('952001', by_code1)      # 国泰海通君得利短债A (资管计划)
+        self.assertIn('PROD800000', by_code1)  # 汇盈2号 (产品)
+        self.assertIn('1105001.IB', by_code1)  # 11工行01 (债券)
+        self.assertTrue(by_code1['PROD800000'].get('primary_key'))
 
-        # 2.2 单句多指向与否定转向（“不给福临广盈了，出给海通证券的优得利短债”）+ 成交确认
+        # 2.2 单句多指向与否定转向（“不给福临广盈了，出给海通证券的优得利短债”）
         m2 = {
             'message_id': 'REPO_MSG_02',
             'conversation_id': '华夏资金-招银理财',
@@ -338,35 +356,244 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
             'raw_text': '刚招银谈得共建02优不给福临广盈了，青禾稳健19号出7D 8000万 1.56% 发海通证券的优得利短债，押共建02优',
         }
         out2 = rp.parse({'message': m2, 'state': {}, 'history': []})
-        r2, mq2 = out2.result, out2.mq_messages
-        fz2 = r2.get('fuzzy_entity_recognitions') or {}
-        items2 = fz2.get('matches') or []
-        by_code2 = {it['code']: it for it in items2}
+        r2 = out2.result
+        by_code2 = {it['code']: it for it in ((r2.get('fuzzy_entity_recognitions') or {}).get('matches') or [])}
         self.assertIn('ORG100008', by_code2)   # 招银理财有限责任公司
         self.assertIn('183902.SH', by_code2)   # 共建02优
         self.assertIn('ZXFL_MAIN', by_code2)   # 中信证券-福临广盈集合资产计划
         self.assertIn('600837.SH', by_code2)   # 海通证券股份有限公司
         self.assertIn('HT_YDL_A', by_code2)    # 海通证券-优得利短债A
         self.assertIn('PROD800019', by_code2)  # 青禾稳健19号
-        # 验证“不给福临广盈”被标记为 excluded_target，绝不误回填为当前成交对手账户
         self.assertEqual(by_code2['ZXFL_MAIN']['repo_role'], 'excluded_target')
 
-        # 确认成交并检查 deal_results 生成与 MQ 报文零篡改封装
-        m3 = {
-            'message_id': 'REPO_MSG_03',
-            'conversation_id': '华夏资金-招银理财',
-            'message_time': '2026-12-10T09:36:00+08:00',
-            'send_time_ms': 1765330560000,
-            'message_direction': 'received',
-            'our_trader_name': '华夏资金交易员',
-            'counterparty_name': '海通证券',
-            'sender_name': '海通证券',
-            'raw_text': '好的，成交',
-        }
-        out3 = rp.parse({'message': m3, 'state': out2.state, 'history': [m2]})
-        r3, mq3 = out3.result, out3.mq_messages
-        self.assertGreaterEqual(len(r3.get('deal_results') or []), 1)
-        self.assertEqual(mq3[0]['payload']['sendTime'], 1765330560000)
+        # 2.3 严格检验《说明及计划》五路业务生命周期：
+        #     (A) 对手先发资金行情 -> huaxia.repo.quote (QT-...) -> 改价复用同一 QT- -> 我方据此发起询价自动填入 sourceQuoteId
+        #     (B) 询价渐进补齐 -> 满足成交条件前绝不出现 dealId，未知金额/利率为 null -> 成交确认出现 dealId (DL-...) ->
+        #         成交后补/修改我方与对手产品户名 (deal.updated，inquiryId 与 dealId 终身不变，产品主键对齐) ->
+        #         对券 (CM-...) 与验券 (CV-...，未给结论券 eligible=null) -> 撤销成交 (deal.cancelled，仍用原 dealId)
+        old_rule = os.environ.get('REPO_DEAL_CONDITION_RULE')
+        os.environ['REPO_DEAL_CONDITION_RULE'] = 'oral_required'
+        try:
+            sid_lc = '华夏资金交易员-海通证券'
+            hist_lc: list[dict] = []
+
+            # Step 1: 对手报出资金市场行情 -> huaxia.repo.quote (quote.created)，随后改价复用同一 quoteId (quote.updated)
+            qt_m1 = {
+                'message_id': 'LC_M01_QT',
+                'conversation_id': sid_lc,
+                'message_time': '2026-12-10T09:10:00+08:00',
+                'message_direction': 'received',
+                'our_trader_name': '华夏资金交易员',
+                'counterparty_name': '海通证券',
+                'sender_name': '海通证券',
+                'raw_text': '出7D 1.58% 单笔5000万起 押利率债',
+            }
+            s_qt1 = rp.parse({'message': qt_m1, 'state': {}, 'history': hist_lc})
+            hist_lc.append(qt_m1)
+            qt_ev1 = [m for m in s_qt1.mq_messages if m['topic'] == REPO_TOPIC_QUOTE_DEFAULT]
+            self.assertEqual(len(qt_ev1), 1)
+            p_qt1 = qt_ev1[0]['payload']
+            self.assertEqual(p_qt1['eventType'], 'quote.created')
+            self.assertEqual(p_qt1['sendTime'], '2026-12-10T09:10:00+08:00')
+            self.assertEqual(p_qt1['messageId'], 'LC_M01_QT')
+            self.assertTrue(p_qt1['data']['quoteId'].startswith('QT-20261210-'))
+            quote_id_01 = p_qt1['data']['quoteId']
+            self.assertEqual(p_qt1['data']['institutionId'], '600837.SH')
+
+            qt_m1b = {
+                'message_id': 'LC_M01B_QT_UPD',
+                'conversation_id': sid_lc,
+                'message_time': '2026-12-10T09:11:00+08:00',
+                'message_direction': 'received',
+                'our_trader_name': '华夏资金交易员',
+                'counterparty_name': '海通证券',
+                'sender_name': '海通证券',
+                'raw_text': '出7D 1.56% 单笔5000万起 押利率债',
+            }
+            s_qt1 = rp.parse({'message': qt_m1b, 'state': s_qt1.state, 'history': hist_lc})
+            hist_lc.append(qt_m1b)
+            qt_ev1b = [m for m in s_qt1.mq_messages if m['topic'] == REPO_TOPIC_QUOTE_DEFAULT]
+            self.assertEqual(len(qt_ev1b), 1)
+            self.assertEqual(qt_ev1b[0]['payload']['eventType'], 'quote.updated')
+            self.assertEqual(qt_ev1b[0]['payload']['data']['quoteId'], quote_id_01)
+            self.assertEqual(qt_ev1b[0]['payload']['data']['ratePct'], 1.56)
+
+            # Step 2: 我方引用该行情发起缺省金额/利率的新询价 -> huaxia.repo.deal (inquiry.created)
+            #         验证：只有 inquiryId，绝无 dealId / tradeDate，未知金额与利率为 None (JSON null)，sourceQuoteId == quote_id_01
+            inq_m1 = {
+                'message_id': 'LC_M02_INQ_OPEN',
+                'conversation_id': sid_lc,
+                'message_time': '2026-12-10T09:12:00+08:00',
+                'reply_to_message_id': 'LC_M01_QT',
+                'message_direction': 'sent',
+                'our_trader_name': '华夏资金交易员',
+                'counterparty_name': '海通证券',
+                'sender_name': '华夏资金交易员',
+                'raw_text': '我方借7D',
+            }
+            s_inq1 = rp.parse({'message': inq_m1, 'state': s_qt1.state, 'history': hist_lc})
+            hist_lc.append(inq_m1)
+            d_ev1 = [m for m in s_inq1.mq_messages if m['topic'] == REPO_TOPIC_DEAL_DEFAULT]
+            self.assertEqual(len(d_ev1), 1)
+            p_d1 = d_ev1[0]['payload']
+            self.assertEqual(p_d1['eventType'], 'inquiry.created')
+            self.assertEqual(p_d1['replyToMessageId'], 'LC_M01_QT')
+            self.assertTrue(p_d1['data']['inquiryId'].startswith('INQ-20261210-'))
+            self.assertNotIn('dealId', p_d1['data'])
+            self.assertNotIn('tradeDate', p_d1['data'])
+            self.assertEqual(p_d1['data']['status'], 'open')
+            self.assertEqual(p_d1['data']['direction'], '借')
+            self.assertEqual(p_d1['data']['tenor'], '7D')
+            self.assertIsNone(p_d1['data']['amountWan'])
+            self.assertIsNone(p_d1['data']['ratePct'])
+            self.assertEqual(p_d1['data']['ourProduct'], '')
+            self.assertEqual(p_d1['data']['sourceQuoteId'], quote_id_01)
+            inq_id_01 = p_d1['data']['inquiryId']
+
+            # Step 3: 渐进补齐金额与利率，尚未口头确认成交 -> inquiry.updated，沿用原 inquiryId，仍不出现 dealId
+            inq_m2 = {
+                'message_id': 'LC_M03_INQ_UPD',
+                'conversation_id': sid_lc,
+                'message_time': '2026-12-10T09:14:00+08:00',
+                'message_direction': 'sent',
+                'our_trader_name': '华夏资金交易员',
+                'counterparty_name': '海通证券',
+                'sender_name': '华夏资金交易员',
+                'raw_text': '这笔借7D做5000万，1.55%可以吗？',
+            }
+            s_inq2 = rp.parse({'message': inq_m2, 'state': s_inq1.state, 'history': hist_lc})
+            hist_lc.append(inq_m2)
+            d_ev2 = [m for m in s_inq2.mq_messages if m['topic'] == REPO_TOPIC_DEAL_DEFAULT]
+            self.assertEqual(len(d_ev2), 1)
+            p_d2 = d_ev2[0]['payload']
+            self.assertEqual(p_d2['eventType'], 'inquiry.updated')
+            self.assertNotEqual(p_d2['eventId'], p_d1['eventId'])
+            self.assertEqual(p_d2['data']['inquiryId'], inq_id_01)
+            self.assertNotIn('dealId', p_d2['data'])
+            self.assertEqual(p_d2['data']['amountWan'], 5000.0)
+            self.assertEqual(p_d2['data']['ratePct'], 1.55)
+
+            # Step 4: 提交对券清单（无后缀纯数字券码）-> huaxia.repo.collateral.match (CM-...)，自动模糊对齐标准代码与主键并关联 inquiryId
+            cm_m1 = {
+                'message_id': 'LC_M04_CM',
+                'conversation_id': sid_lc,
+                'message_time': '2026-12-10T09:15:00+08:00',
+                'message_direction': 'sent',
+                'our_trader_name': '华夏资金交易员',
+                'counterparty_name': '海通证券',
+                'sender_name': '华夏资金交易员',
+                'raw_text': '押券清单看下：\n1105001\n1680102',
+            }
+            s_cm1 = rp.parse({'message': cm_m1, 'state': s_inq2.state, 'history': hist_lc})
+            hist_lc.append(cm_m1)
+            cm_evs = [m for m in s_cm1.mq_messages if m['topic'] == REPO_TOPIC_COLLATERAL_MATCH_DEFAULT]
+            self.assertEqual(len(cm_evs), 1)
+            p_cm1 = cm_evs[0]['payload']
+            self.assertEqual(p_cm1['eventType'], 'collateral.match.created')
+            self.assertTrue(p_cm1['data']['matchId'].startswith('CM-20261210-'))
+            self.assertEqual(p_cm1['data']['inquiryId'], inq_id_01)
+            self.assertEqual([b['bondCode'] for b in p_cm1['data']['bonds']], ['1105001.IB', '1680102.IB'])
+            self.assertTrue(all(b['bondId'] for b in p_cm1['data']['bonds']))
+            match_id_01 = p_cm1['data']['matchId']
+
+            # Step 5: 对手回复验券结果（第1只通过95折，第2只未给明确结论只说待查 -> eligible 必须为 None/null 绝不伪造！）
+            cv_m1 = {
+                'message_id': 'LC_M05_CV',
+                'conversation_id': sid_lc,
+                'message_time': '2026-12-10T09:16:00+08:00',
+                'reply_to_message_id': 'LC_M04_CM',
+                'message_direction': 'received',
+                'our_trader_name': '华夏资金交易员',
+                'counterparty_name': '海通证券',
+                'sender_name': '海通证券',
+                'raw_text': '1105001可以押95折，1680102待核验',
+            }
+            s_cv1 = rp.parse({'message': cv_m1, 'state': s_cm1.state, 'history': hist_lc})
+            hist_lc.append(cv_m1)
+            cv_evs = [m for m in s_cv1.mq_messages if m['topic'] == REPO_TOPIC_COLLATERAL_VERIFY_DEFAULT]
+            self.assertEqual(len(cv_evs), 1)
+            p_cv1 = cv_evs[0]['payload']
+            self.assertEqual(p_cv1['eventType'], 'collateral.verify.created')
+            self.assertTrue(p_cv1['data']['verifyId'].startswith('CV-20261210-'))
+            self.assertEqual(p_cv1['data']['matchId'], match_id_01)
+            self.assertEqual(p_cv1['data']['inquiryId'], inq_id_01)
+            cv_by_code = {b['bondCode']: b for b in p_cv1['data']['bonds']}
+            self.assertIs(cv_by_code['1105001.IB']['eligible'], True)
+            self.assertEqual(cv_by_code['1105001.IB']['discount'], '95')
+            if '1680102.IB' in cv_by_code:
+                self.assertIsNone(cv_by_code['1680102.IB']['eligible'])
+
+            # Step 6: 口头确认成交 -> 满足成交条件，同一条记录出现 dealId (DL-...) 与 tradeDate，eventType='deal.created'
+            dl_m1 = {
+                'message_id': 'LC_M06_DEAL_OK',
+                'conversation_id': sid_lc,
+                'message_time': '2026-12-10T09:18:00+08:00',
+                'message_direction': 'received',
+                'our_trader_name': '华夏资金交易员',
+                'counterparty_name': '海通证券',
+                'sender_name': '海通证券',
+                'raw_text': '好的，成交',
+            }
+            s_dl1 = rp.parse({'message': dl_m1, 'state': s_cv1.state, 'history': hist_lc})
+            hist_lc.append(dl_m1)
+            d_ev3 = [m for m in s_dl1.mq_messages if m['topic'] == REPO_TOPIC_DEAL_DEFAULT]
+            self.assertEqual(len(d_ev3), 1)
+            p_d3 = d_ev3[0]['payload']
+            self.assertEqual(p_d3['eventType'], 'deal.created')
+            self.assertEqual(p_d3['data']['inquiryId'], inq_id_01)
+            self.assertTrue(p_d3['data']['dealId'].startswith('DL-20261210-'))
+            self.assertEqual(p_d3['data']['status'], 'confirmed')
+            self.assertEqual(p_d3['data']['tradeDate'], '20261210')
+            deal_id_01 = p_d3['data']['dealId']
+
+            # Step 7: 成交后补/修改双方产品户名 -> deal.updated，inquiryId 与 dealId 均保持不变，且模糊匹配对齐主键
+            dl_m2 = {
+                'message_id': 'LC_M07_DEAL_PROD',
+                'conversation_id': sid_lc,
+                'message_time': '2026-12-10T09:20:00+08:00',
+                'message_direction': 'sent',
+                'our_trader_name': '华夏资金交易员',
+                'counterparty_name': '海通证券',
+                'sender_name': '华夏资金交易员',
+                'raw_text': '上面这笔本方户用汇盈2号，发海通证券的优得利短债',
+            }
+            s_dl2 = rp.parse({'message': dl_m2, 'state': s_dl1.state, 'history': hist_lc})
+            hist_lc.append(dl_m2)
+            d_ev4 = [m for m in s_dl2.mq_messages if m['topic'] == REPO_TOPIC_DEAL_DEFAULT]
+            self.assertEqual(len(d_ev4), 1)
+            p_d4 = d_ev4[0]['payload']
+            self.assertEqual(p_d4['eventType'], 'deal.updated')
+            self.assertEqual(p_d4['data']['inquiryId'], inq_id_01)
+            self.assertEqual(p_d4['data']['dealId'], deal_id_01)
+            self.assertEqual(p_d4['data']['ourProductId'], 'PROD800000')
+            self.assertEqual(p_d4['data']['counterpartyProductId'], 'HT_YDL_A')
+            self.assertEqual(p_d4['data']['amountWan'], 5000.0)
+            self.assertEqual(p_d4['data']['ratePct'], 1.55)
+
+            # Step 8: 撤销成交 -> deal.cancelled，status='cancelled'，仍然沿用同一个 inquiryId 与 dealId！
+            dl_m3 = {
+                'message_id': 'LC_M08_DEAL_CANCEL',
+                'conversation_id': sid_lc,
+                'message_time': '2026-12-10T09:22:00+08:00',
+                'message_direction': 'sent',
+                'our_trader_name': '华夏资金交易员',
+                'counterparty_name': '海通证券',
+                'sender_name': '华夏资金交易员',
+                'raw_text': '不好意思，这笔7D取消，不做了',
+            }
+            s_dl3 = rp.parse({'message': dl_m3, 'state': s_dl2.state, 'history': hist_lc})
+            d_ev5 = [m for m in s_dl3.mq_messages if m['topic'] == REPO_TOPIC_DEAL_DEFAULT]
+            self.assertEqual(len(d_ev5), 1)
+            p_d5 = d_ev5[0]['payload']
+            self.assertEqual(p_d5['eventType'], 'deal.cancelled')
+            self.assertEqual(p_d5['data']['status'], 'cancelled')
+            self.assertEqual(p_d5['data']['inquiryId'], inq_id_01)
+            self.assertEqual(p_d5['data']['dealId'], deal_id_01)
+        finally:
+            if old_rule is None:
+                os.environ.pop('REPO_DEAL_CONDITION_RULE', None)
+            else:
+                os.environ['REPO_DEAL_CONDITION_RULE'] = old_rule
 
     # =========================================================================
     # 3. 零篡改证明 + sendTime 乱序到达严格按 sendTime 升序 WebSocket 消费 (含真实 WSL Kafka 联调)
@@ -410,18 +637,29 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
             self.assertTrue(probe_res.get('ok'), f'Live WSL Kafka required at {kafka_bootstrap}, got {probe_res}')
         eff_kafka = kafka_bootstrap if probe_res.get('ok') else ''
 
-        # 使用独立测试 Topic 后缀隔离历史残留消费偏移，确保 100% 精准断言本轮消息序列
+        # 使用独立测试 Topic 后缀隔离历史残留消费偏移，同时覆盖现券 3 路 + 资金 5 路全部 8 条 Topic！
         run_tag = uuid.uuid4().hex[:8]
-        old_env = {k: os.environ.get(k) for k in (
+        env_keys = (
             'MQ_TOPIC_BOND_INQUIRY',
             'MQ_TOPIC_BOND_QUOTE',
             'MQ_TOPIC_BOND_DEAL',
             'MQ_TOPIC_REPO',
-        )}
+            'MQ_TOPIC_REPO_DEAL',
+            'MQ_TOPIC_REPO_QUOTE',
+            'MQ_TOPIC_REPO_COLLATERAL_MATCH',
+            'MQ_TOPIC_REPO_COLLATERAL_VERIFY',
+            'MQ_TOPIC_REPO_MESSAGE',
+        )
+        old_env = {k: os.environ.get(k) for k in env_keys}
+        os.environ.pop('MQ_TOPIC_REPO', None)
         os.environ['MQ_TOPIC_BOND_INQUIRY'] = f'quebee.inquiry.{run_tag}'
         os.environ['MQ_TOPIC_BOND_QUOTE'] = f'quebee.quote_new.{run_tag}'
         os.environ['MQ_TOPIC_BOND_DEAL'] = f'quebee.deal_details.{run_tag}'
-        os.environ['MQ_TOPIC_REPO'] = f'huaxia.repo.parse.{run_tag}'
+        os.environ['MQ_TOPIC_REPO_DEAL'] = f'huaxia.repo.deal.{run_tag}'
+        os.environ['MQ_TOPIC_REPO_QUOTE'] = f'huaxia.repo.quote.{run_tag}'
+        os.environ['MQ_TOPIC_REPO_COLLATERAL_MATCH'] = f'huaxia.repo.collateral.match.{run_tag}'
+        os.environ['MQ_TOPIC_REPO_COLLATERAL_VERIFY'] = f'huaxia.repo.collateral.verify.{run_tag}'
+        os.environ['MQ_TOPIC_REPO_MESSAGE'] = f'huaxia.repo.message.{run_tag}'
 
         tmpdir = tempfile.TemporaryDirectory(prefix='hx-kafka-ws-e2e-')
         srv = None
@@ -490,16 +728,21 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
             self.assertEqual(mm_cols[0]['counterparty_account_entity']['code'], '952001')
             self.assertEqual(mm_cols[0]['counterparty_institution_entity']['code'], '601211.SH')
 
-            # 通过 WebSocket 接收全部 3 条增量 mq_event，验证零篡改 SHA-256 与 exact sendTime
+            # 计算本轮预期产生的总 MQ 事件条数（2 条现券 + ORD_B_2000 的原始消息 huaxia.repo.message + 业务消息 deal/collateral.match）
+            _, mq_expected_probe = _http_json(f'{base_url}/v1/mq/messages?limit=50')
+            expected_total_events = len(mq_expected_probe['messages'])
+            self.assertGreaterEqual(expected_total_events, 4)
+
+            # 通过 WebSocket 接收全部增量 mq_event，验证零篡改 SHA-256 与 exact sendTime
             received_ws_events = []
             deadline = time.time() + 8.0
-            while len(received_ws_events) < 3 and time.time() < deadline:
+            while len(received_ws_events) < expected_total_events and time.time() < deadline:
                 frame = ws_client.recv_json(timeout_s=4.0)
                 if frame.get('type') == 'mq_event':
                     received_ws_events.append(frame['event'])
-            self.assertEqual(len(received_ws_events), 3)
+            self.assertEqual(len(received_ws_events), expected_total_events)
 
-            # 请求 WebSocket 重新下发快照（及 GET /v1/mq/messages），验证消费顺序 100% 严格按 sendTime 升序：1000 -> 2000 -> 3000！
+            # 请求 WebSocket 重新下发快照（及 GET /v1/mq/messages），验证消费顺序 100% 严格按 sendTime 升序：1000 -> 2000(...) -> 3000！
             ws_client.send_json({'action': 'subscribe', 'limit': 50})
             ordered_snap = None
             while time.time() < deadline + 4.0:
@@ -508,27 +751,114 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
                     ordered_snap = fr
                     break
             self.assertIsNotNone(ordered_snap)
-            snap_send_times = [ev['sendTime'] for ev in ordered_snap['events']]
-            self.assertEqual(snap_send_times, [t_1000, t_2000, t_3000])
-            snap_msg_ids = [ev['message_id'] for ev in ordered_snap['events']]
-            self.assertEqual(snap_msg_ids, ['ORD_A_1000', 'ORD_B_2000', 'ORD_C_3000'])
+            snap_events = ordered_snap['events']
+            self.assertEqual(len(snap_events), expected_total_events)
+            snap_send_times = [ev['sendTime'] for ev in snap_events]
+            self.assertEqual(snap_send_times, sorted(snap_send_times))
+            self.assertEqual(snap_send_times[0], t_1000)
+            self.assertEqual(snap_send_times[-1], t_3000)
+            self.assertTrue(all(st == t_2000 for st in snap_send_times[1:-1]))
+
+            collapsed_msg_ids: list[str] = []
+            for ev in snap_events:
+                if not collapsed_msg_ids or collapsed_msg_ids[-1] != ev['message_id']:
+                    collapsed_msg_ids.append(ev['message_id'])
+            self.assertEqual(collapsed_msg_ids, ['ORD_A_1000', 'ORD_B_2000', 'ORD_C_3000'])
+
+            # 验证 ORD_B_2000 同时覆盖了原始消息 Topic (huaxia.repo.message) 与业务 Topic (huaxia.repo.deal)
+            repo_topics_seen = {ev['topic'] for ev in snap_events if ev['domain'] == 'money_market'}
+            self.assertIn(f'huaxia.repo.message.{run_tag}', repo_topics_seen)
+            self.assertIn(f'huaxia.repo.deal.{run_tag}', repo_topics_seen)
 
             # 验证解析结果到 MQ 发送到 WebSocket 消费端 payload_sha256 100% 零篡改一致
-            _, mq_api_res = _http_json(f'{base_url}/v1/mq/messages?limit=20')
+            _, mq_api_res = _http_json(f'{base_url}/v1/mq/messages?limit=50')
             db_mq_rows = mq_api_res['messages']
-            self.assertEqual([r['send_time_ms'] for r in db_mq_rows], [t_1000, t_2000, t_3000])
-            for ws_ev, db_row in zip(ordered_snap['events'], db_mq_rows):
+            self.assertEqual(len(db_mq_rows), expected_total_events)
+            self.assertEqual([r['send_time_ms'] for r in db_mq_rows], snap_send_times)
+            for ws_ev, db_row in zip(snap_events, db_mq_rows):
                 self.assertEqual(ws_ev['payload_sha256'], db_row['payload_sha256'])
                 self.assertEqual(
                     hashlib.sha256(ws_ev['payload_json'].encode('utf-8')).hexdigest(),
                     db_row['payload_sha256'],
                 )
-                self.assertEqual(ws_ev['payload']['sendTime'], db_row['send_time_ms'])
+                self.assertEqual(format_epoch_ms(ws_ev['payload']['sendTime']), db_row['send_time_ms'])
 
             if eff_kafka:
                 self.assertEqual(ordered_snap['source'], 'kafka')
-                self.assertTrue(all(ev['source'] == 'kafka' for ev in ordered_snap['events']))
-                self.assertGreaterEqual(mq_api_res['stats']['ws_consumer']['consumed_from_kafka_count'], 3)
+                self.assertTrue(all(ev['source'] == 'kafka' for ev in snap_events))
+                self.assertGreaterEqual(mq_api_res['stats']['ws_consumer']['consumed_from_kafka_count'], expected_total_events)
+
+            # 3.3 专项验证标准采集端 POST /v1/messages -> huaxia.repo.message：
+            #     心跳/通知/请求过滤、无业务闲聊消息照常下发、reply 引用段映射、附件字节剥离仅留 file_id、同会话同 message_id 只发一次！
+            st_hb, r_hb = _http_json(f'{base_url}/v1/messages', 'POST', {
+                'post_type': 'meta_event',
+                'meta_event_type': 'heartbeat',
+                'self_id': '10001',
+                'time': 1765350040,
+            })
+            self.assertEqual(st_hb, 200)
+            self.assertTrue(r_hb['ignored'])
+
+            st_nt, r_nt = _http_json(f'{base_url}/v1/messages', 'POST', {
+                'post_type': 'notice',
+                'self_id': '10001',
+                'time': 1765350041,
+            })
+            self.assertEqual(st_nt, 200)
+            self.assertTrue(r_nt['ignored'])
+
+            # 无业务对象的普通问候消息 + reply 引用段 + 带 base64 字节的图片附件
+            col_msg_payload = {
+                'post_type': 'message',
+                'message_type': 'private',
+                'self_id': '华夏资金交易员',
+                'user_id': '国泰海通资金台',
+                'message_id': 'RAW_COL_MSG_008',
+                'message_seq': 8,
+                'time': '2026-12-10T10:15:00+08:00',
+                'sender': {'user_id': '国泰海通资金台', 'nickname': '国泰海通王经理'},
+                'message': [
+                    {
+                        'type': 'reply',
+                        'data': {
+                            'id': 'ORD_B_2000',
+                            'text': '福临7借7D 5000万 1.56%',
+                            'time': '2026-12-10T10:10:00+08:00',
+                            'user_id': '华夏资金交易员',
+                        },
+                    },
+                    {'type': 'text', 'data': {'text': '收到，稍等我看下头寸哈'}},
+                    {
+                        'type': 'image',
+                        'data': {
+                            'file_id': 'IMG_FID_9988',
+                            'data_base64': 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+                            'url': 'http://internal/raw.png',
+                        },
+                    },
+                ],
+            }
+            st_m1, r_m1 = _http_json(f'{base_url}/v1/messages', 'POST', col_msg_payload)
+            self.assertEqual(st_m1, 200)
+            self.assertTrue(r_m1['raw_message_emitted'])
+            # 同一会话同一 message_id 重复上报，验证 huaxia.repo.message 幂等只发一次
+            st_m2, r_m2 = _http_json(f'{base_url}/v1/messages', 'POST', col_msg_payload)
+            self.assertEqual(st_m2, 200)
+            self.assertFalse(r_m2['raw_message_emitted'])
+
+            _, raw_topic_res = _http_json(
+                f"{base_url}/v1/mq/messages?topic={f'huaxia.repo.message.{run_tag}'}&limit=20"
+            )
+            col_rows = [x for x in raw_topic_res['messages'] if x['message_id'] == 'RAW_COL_MSG_008']
+            self.assertEqual(len(col_rows), 1)
+            col_p = json.loads(col_rows[0]['payload_json'])
+            self.assertEqual(col_p['eventType'], 'message.created')
+            self.assertEqual(col_p['messageId'], 'RAW_COL_MSG_008')
+            self.assertEqual(col_p['replyToMessageId'], 'ORD_B_2000')
+            self.assertEqual(col_p['sendTime'], '2026-12-10T10:15:00+08:00')
+            img_segs = [s for s in col_p['data']['message'] if s['type'] == 'image']
+            self.assertEqual(img_segs, [{'type': 'image', 'data': {'file_id': 'IMG_FID_9988'}}])
+            self.assertNotIn('data_base64', col_rows[0]['payload_json'])
         finally:
             if ws_client is not None:
                 ws_client.close()
@@ -565,6 +895,12 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
             'mm-repo-deals-list',
             'mm-collateral-party-banner',
             'mm-mq-stream-card',
+            'mm-route-tabs',
+            'es-source-mode-badge',
+            'es-cfg-source-mode',
+            'es-db-cfg-box',
+            'es-db-dialect',
+            'btn-es-sync-db',
             'kpi-mq-outbox',
         ):
             self.assertIn(f'id="{required_id}"', index_html)
@@ -898,6 +1234,307 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
             cons.close()
             stop_evt.set()
             srv_sock.close()
+
+    # =========================================================================
+    # 6. 主数据模糊匹配双模式接入（file_schedule vs db_schedule vs db_direct，适配 MySQL & Oracle 11g~21c & 主键对齐）
+    # =========================================================================
+    def test_6_master_data_dual_mode_file_vs_db_mysql_oracle_and_primary_key_alignment(self) -> None:
+        import sqlite3
+
+        # 6.1 验证 Oracle 11g~21c 保守兼容 SQL 生成（ROWNUM <= :lim 子查询 + :pN 命名绑定，零 12c+ FETCH FIRST 语法）及模拟 Oracle 抽取
+        ora_mapping = {
+            'enabled': True,
+            'table': 'HX_MDM.T_BOND_INFO',
+            'pk_column': 'BOND_PK_ID',
+            'name_column': 'BOND_FULL_NAME',
+            'short_name_column': 'BOND_SHORT_NAME',
+            'code_column': 'SECURITY_CODE',
+            'market_column': 'MKT_CODE',
+            'aliases_column': '',
+            'status_column': 'VALID_FLAG',
+            'active_values': ['1', 'Y'],
+        }
+        ora_sql, ora_params = build_select_sql('oracle', ora_mapping, include_inactive=False, max_rows=50000)
+        self.assertIn('ROWNUM <= :lim', ora_sql)
+        self.assertNotIn('FETCH FIRST', ora_sql.upper())
+        self.assertIsInstance(ora_params, dict)
+        self.assertEqual(ora_params['lim'], 50000)
+
+        ora_pk_sql, ora_pk_params = build_select_sql('oracle', ora_mapping, include_inactive=True, pk_filter='PK_ORA_BOND_88', max_rows=2)
+        self.assertIn('TO_CHAR(BOND_PK_ID) = :p1', ora_pk_sql)
+        self.assertEqual(ora_pk_params['p1'], 'PK_ORA_BOND_88')
+
+        # 使用自定义 Oracle connection_factory 模拟行方 Oracle 11g 游标（description 大写列名 + 元组行返回）
+        class _MockOracleCursor:
+            def __init__(self) -> None:
+                self.description = []
+                self._rows: list[tuple] = []
+
+            def execute(self, sql: str, params: dict | tuple | None = None) -> None:
+                up = sql.upper()
+                if 'FROM DUAL' in up:
+                    self.description = [('ONE',)]
+                    self._rows = [(1,)]
+                elif 'T_ORA_BOND' in up:
+                    self.description = [('HX_PK',), ('HX_FULL_NAME',), ('HX_SHORT_NAME',), ('HX_CODE',), ('HX_MARKET',), ('HX_ALIASES',), ('HX_STATUS',)]
+                    all_rows = [
+                        ('ORA_BOND_PK_001', '2025年农业银行永续债02BC', '25农行永续债02BC', '242580045', 'IB', '', 'Y'),
+                        ('ORA_BOND_PK_999', '已停用历史测试债券', '停用测试债', '999999', 'IB', '', 'N'),
+                    ]
+                    if 'TO_CHAR(PK_VAL) =' in up and isinstance(params, dict):
+                        pk_v = params.get('p1')
+                        self._rows = [r for r in all_rows if r[0] == pk_v]
+                    elif 'TO_CHAR(STATUS_VAL) IN' in up:
+                        self._rows = [r for r in all_rows if r[6] == 'Y']
+                    else:
+                        self._rows = all_rows
+                elif 'T_ORA_ORG' in up:
+                    self.description = [('HX_PK',), ('HX_FULL_NAME',), ('HX_SHORT_NAME',), ('HX_CODE',), ('HX_MARKET',), ('HX_ALIASES',), ('HX_STATUS',)]
+                    self._rows = [('ORA_ORG_PK_601211', '国泰海通证券股份有限公司', '国泰海通证券', '601211.SH', '', '', 'Y')]
+                elif 'T_ORA_PLAN' in up:
+                    self.description = [('HX_PK',), ('HX_FULL_NAME',), ('HX_SHORT_NAME',), ('HX_CODE',), ('HX_MARKET',), ('HX_ALIASES',), ('HX_STATUS',)]
+                    self._rows = [('ORA_PLAN_PK_952001', '国泰海通君得利短债集合资产管理计划A', '国泰海通君得利短债A', '952001', '', '', 'Y')]
+                elif 'T_ORA_PROD' in up:
+                    self.description = [('HX_PK',), ('HX_FULL_NAME',), ('HX_SHORT_NAME',), ('HX_CODE',), ('HX_MARKET',), ('HX_ALIASES',), ('HX_STATUS',)]
+                    self._rows = [('ORA_PROD_PK_HY02', '华夏理财固收纯债汇盈2号理财产品', '汇盈2号', 'PROD800000', '', '', 'Y')]
+                else:
+                    self.description = [('ONE',)]
+                    self._rows = []
+
+            def fetchall(self) -> list[tuple]:
+                return list(self._rows)
+
+            def fetchone(self) -> tuple | None:
+                return self._rows[0] if self._rows else None
+
+            def close(self) -> None:
+                pass
+
+        class _MockOracleConn:
+            def cursor(self) -> _MockOracleCursor:
+                return _MockOracleCursor()
+
+            def close(self) -> None:
+                pass
+
+        ora_source = MasterDataDbSource(
+            dialect='oracle',
+            host='10.0.8.15',
+            port=1521,
+            service_name='ORCL11G',
+            user='hx_mdm',
+            password='secret',
+            include_inactive=False,
+            cache_ttl_seconds=0,
+            table_mappings={
+                'bond': {'table': 'T_ORA_BOND', 'pk_column': 'PK_VAL', 'name_column': 'FULL_NAME', 'short_name_column': 'SHORT_NAME', 'code_column': 'CODE_VAL', 'market_column': 'MARKET_VAL', 'status_column': 'STATUS_VAL'},
+                'institution': {'table': 'T_ORA_ORG', 'pk_column': 'PK_VAL', 'name_column': 'FULL_NAME', 'short_name_column': 'SHORT_NAME', 'code_column': 'CODE_VAL', 'status_column': 'STATUS_VAL'},
+                'plan': {'table': 'T_ORA_PLAN', 'pk_column': 'PK_VAL', 'name_column': 'FULL_NAME', 'short_name_column': 'SHORT_NAME', 'code_column': 'CODE_VAL', 'status_column': 'STATUS_VAL'},
+                'product': {'table': 'T_ORA_PROD', 'pk_column': 'PK_VAL', 'name_column': 'FULL_NAME', 'short_name_column': 'SHORT_NAME', 'code_column': 'CODE_VAL', 'status_column': 'STATUS_VAL'},
+            },
+            connection_factory=_MockOracleConn,
+        )
+        self.assertTrue(ora_source.probe_connection()['ok'])
+        ora_srv = EsFuzzyService(sync_dir=None, source_mode='db_direct', db_source=ora_source)
+        ora_match = ora_srv.fuzzy_match({'text': '国泰海通的君德利A出7D给汇盈2号，押242580045'})
+        self.assertEqual(ora_match['driver'], 'db-direct-oracle')
+        ora_pks = {m['entity_type']: m['primary_key'] for m in ora_match['matches']}
+        self.assertEqual(ora_pks['institution'], 'ORA_ORG_PK_601211')
+        self.assertEqual(ora_pks['plan'], 'ORA_PLAN_PK_952001')
+        self.assertEqual(ora_pks['product'], 'ORA_PROD_PK_HY02')
+        self.assertEqual(ora_pks['bond'], 'ORA_BOND_PK_001')
+        # 停用债券 (STATUS_VAL='N') 在 include_inactive=False 时绝不被模糊匹配召回
+        self.assertEqual(ora_srv.fuzzy_match({'text': '停用测试债'})['matches'], [])
+        # 按业务主键直查 (lookup_by_primary_key)
+        pk_doc = ora_srv.lookup_by_primary_key('bond', 'ORA_BOND_PK_001')
+        self.assertIsNotNone(pk_doc)
+        self.assertEqual(pk_doc['code'], '242580045.IB')
+
+        # 6.2 验证 HTTP 在线热切换配置（file_schedule <-> db_schedule <-> db_direct）、自定义表名/主键列、停用过滤与实时直查新入库记录
+        with tempfile.TemporaryDirectory(prefix='hx-mdm-dual-') as mdm_tmp:
+            mdm_db_path = Path(mdm_tmp) / 'bank_mdm.sqlite3'
+            env_path = Path(mdm_tmp) / 'msg_receiver.env'
+            env_path.write_text('', encoding='utf-8')
+
+            conn = sqlite3.connect(str(mdm_db_path))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE bank_bond (b_pk TEXT PRIMARY KEY, b_full TEXT, b_short TEXT, b_code TEXT, b_mkt TEXT, is_valid TEXT);
+                    CREATE TABLE bank_org  (o_pk TEXT PRIMARY KEY, o_full TEXT, o_short TEXT, o_code TEXT, is_valid TEXT);
+                    CREATE TABLE bank_plan (p_pk TEXT PRIMARY KEY, p_full TEXT, p_short TEXT, p_code TEXT, is_valid TEXT);
+                    CREATE TABLE bank_prod (pr_pk TEXT PRIMARY KEY, pr_full TEXT, pr_short TEXT, pr_code TEXT, is_valid TEXT);
+
+                    INSERT INTO bank_bond VALUES ('PK_BOND_101', '2026年国开行金融债05', '26国开05', '260205', 'IB', '1');
+                    INSERT INTO bank_org  VALUES ('PK_ORG_201',  '中信证券股份有限公司', '中信证券', '600030.SH', '1');
+                    INSERT INTO bank_plan VALUES ('PK_PLAN_301', '中信证券-福临广盈7号集合资产管理计划', '福临广盈7号', 'ZXFL07', '1');
+                    INSERT INTO bank_prod VALUES ('PK_PROD_401', '华夏理财合盈46号固定收益类理财产品', '合盈46号', 'HXHY46', '1');
+                    INSERT INTO bank_prod VALUES ('PK_PROD_OFF', '华夏理财已清盘停用99号产品', '清盘停用99号', 'HXOFF99', '0');
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            custom_mappings = {
+                'bond': {'table': 'bank_bond', 'pk_column': 'b_pk', 'name_column': 'b_full', 'short_name_column': 'b_short', 'code_column': 'b_code', 'market_column': 'b_mkt', 'status_column': 'is_valid'},
+                'institution': {'table': 'bank_org', 'pk_column': 'o_pk', 'name_column': 'o_full', 'short_name_column': 'o_short', 'code_column': 'o_code', 'status_column': 'is_valid'},
+                'plan': {'table': 'bank_plan', 'pk_column': 'p_pk', 'name_column': 'p_full', 'short_name_column': 'p_short', 'code_column': 'p_code', 'status_column': 'is_valid'},
+                'product': {'table': 'bank_prod', 'pk_column': 'pr_pk', 'name_column': 'pr_full', 'short_name_column': 'pr_short', 'code_column': 'pr_code', 'status_column': 'is_valid'},
+            }
+
+            es_srv = EsFuzzyService(sync_dir=ROOT / 'datasets' / 'es_sync_samples', auto_start_scheduler=False)
+            hub = SessionEngineHub(engine_mode='dsl', es_service=es_srv, env_file_path=env_path, max_workers=2)
+            srv = MsgReceiverHTTPServer(('127.0.0.1', 0), make_receiver_handler(hub))
+            t = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+            t.start()
+            try:
+                burl = f'http://127.0.0.1:{srv.server_address[1]}'
+
+                # (a) 探测数据库连接 POST /v1/entities/db-probe
+                st_pr, pr_res = _http_json(f'{burl}/v1/entities/db-probe', 'POST', {
+                    'master_db': {
+                        'dialect': 'sqlite',
+                        'sqlite_path': str(mdm_db_path),
+                        'table_mappings': custom_mappings,
+                    }
+                })
+                self.assertEqual(st_pr, 200)
+                self.assertTrue(pr_res['ok'])
+
+                # (b) 在线切换为 db_direct (cache_ttl_seconds=0 实时直查) 并持久化写入 .env
+                st_cfg, cfg_res = _http_json(f'{burl}/v1/entities/es-config', 'POST', {
+                    'source_mode': 'db_direct',
+                    'persist_env': True,
+                    'master_db': {
+                        'dialect': 'sqlite',
+                        'sqlite_path': str(mdm_db_path),
+                        'include_inactive': False,
+                        'cache_ttl_seconds': 0,
+                        'table_mappings': custom_mappings,
+                    },
+                })
+                self.assertEqual(st_cfg, 200)
+                self.assertEqual(cfg_res['source_mode'], 'db_direct')
+                self.assertIn('MASTER_DATA_SOURCE_MODE=db_direct', env_path.read_text(encoding='utf-8'))
+
+                # (c) 立即向业务库动态插入一条新产品记录，验证无需任何手工同步即可在 fuzzy-match 与 repo_parser 中实时命中并对齐业务主键！
+                conn2 = sqlite3.connect(str(mdm_db_path))
+                try:
+                    conn2.execute(
+                        "INSERT INTO bank_prod VALUES ('PK_PROD_LIVE_88', '华夏理财天添鑫88号现金管理产品', '天添鑫88号', 'HXTTX88', '1')"
+                    )
+                    conn2.commit()
+                finally:
+                    conn2.close()
+
+                _, fz_live = _http_json(f'{burl}/v1/entities/fuzzy-match', 'POST', {
+                    'text': '天添鑫88号借7D 3000万 1.52% 发福临7，押260205',
+                })
+                self.assertEqual(fz_live['source_mode'], 'db_direct')
+                live_pks = {m['entity_type']: m['primary_key'] for m in fz_live['matches']}
+                self.assertEqual(live_pks['product'], 'PK_PROD_LIVE_88')
+                self.assertEqual(live_pks['plan'], 'PK_PLAN_301')
+                self.assertEqual(live_pks['bond'], 'PK_BOND_101')
+
+                # 停用数据默认不命中
+                _, fz_off = _http_json(f'{burl}/v1/entities/fuzzy-match', 'POST', {'text': '清盘停用99号'})
+                self.assertEqual(fz_off['matches'], [])
+
+                # 按业务主键直查接口 GET /v1/entities/by-pk
+                _, by_pk_res = _http_json(f'{burl}/v1/entities/by-pk?entity_type=product&primary_key=PK_PROD_LIVE_88')
+                self.assertEqual(by_pk_res['entity']['code'], 'HXTTX88')
+                self.assertEqual(by_pk_res['entity']['primary_key'], 'PK_PROD_LIVE_88')
+
+                # 验证资金解析产出的 huaxia.repo.deal 报文携带业务库真实主键 (PK_PROD_LIVE_88 / PK_PLAN_301 / PK_ORG_201)
+                _, parsed_turn = _http_json(f'{burl}/v1/messages/parse', 'POST', {
+                    'domain': 'money_market',
+                    'session_id': '华夏资金-中信证券',
+                    'our_party': '华夏资金交易员',
+                    'counterparty': '中信证券',
+                    'message_direction': 'sent',
+                    'raw_text': '天添鑫88号借7D 3000万 1.52% 发福临7',
+                })
+                deal_mqs = [m for m in parsed_turn['mq_deliveries'] if m['route'] in ('repo_deal', 'repo_inquiry')]
+                self.assertEqual(len(deal_mqs), 1)
+                d_data = json.loads(deal_mqs[0]['payload_json'])['data']
+                self.assertEqual(d_data['ourProductId'], 'PK_PROD_LIVE_88')
+                self.assertEqual(d_data['counterpartyProductId'], 'PK_PLAN_301')
+                self.assertEqual(d_data['counterpartyInstitutionId'], 'PK_ORG_201')
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                hub.close()
+
+        # 6.3 若环境变量配置了真实 WSL MySQL (HUAXIA_TEST_MYSQL_HOST)，进一步在真实 MySQL 8 实例上实测业务主数据表直查与定时抽取！
+        mysql_host = (os.environ.get('HUAXIA_TEST_MYSQL_HOST') or '').strip()
+        if mysql_host:
+            import pymysql
+
+            mysql_port = int(os.environ.get('HUAXIA_TEST_MYSQL_PORT') or '13306')
+            mysql_user = os.environ.get('HUAXIA_TEST_MYSQL_USER') or 'huaxia'
+            mysql_pass = os.environ.get('HUAXIA_TEST_MYSQL_PASSWORD') or 'huaxia_test_pass'
+            mysql_db = os.environ.get('HUAXIA_TEST_MYSQL_DATABASE') or 'huaxia_parse'
+
+            mconn = pymysql.connect(
+                host=mysql_host,
+                port=mysql_port,
+                user=mysql_user,
+                password=mysql_pass,
+                database=mysql_db,
+                charset='utf8mb4',
+                autocommit=True,
+            )
+            try:
+                with mconn.cursor() as cur:
+                    for tname in ('mdm_test_bond', 'mdm_test_org', 'mdm_test_plan', 'mdm_test_prod'):
+                        cur.execute(f'DROP TABLE IF EXISTS {tname}')
+                    cur.execute(
+                        'CREATE TABLE mdm_test_bond (bond_id VARCHAR(64) PRIMARY KEY, full_name VARCHAR(255), short_name VARCHAR(128), bond_code VARCHAR(64), market VARCHAR(16), status VARCHAR(16)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+                    )
+                    cur.execute(
+                        'CREATE TABLE mdm_test_org (institution_id VARCHAR(64) PRIMARY KEY, full_name VARCHAR(255), short_name VARCHAR(128), institution_code VARCHAR(64), status VARCHAR(16)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+                    )
+                    cur.execute(
+                        'CREATE TABLE mdm_test_plan (plan_id VARCHAR(64) PRIMARY KEY, full_name VARCHAR(255), short_name VARCHAR(128), plan_code VARCHAR(64), status VARCHAR(16)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+                    )
+                    cur.execute(
+                        'CREATE TABLE mdm_test_prod (product_id VARCHAR(64) PRIMARY KEY, full_name VARCHAR(255), short_name VARCHAR(128), product_code VARCHAR(64), status VARCHAR(16)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+                    )
+                    cur.execute("INSERT INTO mdm_test_bond VALUES ('MYSQL_PK_B01', '2025年成都银行永续债01', '25成都银行永续债01', '242580034', 'IB', '1')")
+                    cur.execute("INSERT INTO mdm_test_org  VALUES ('MYSQL_PK_O01', '招银理财有限责任公司', '招银理财', 'ORG100008', '1')")
+                    cur.execute("INSERT INTO mdm_test_plan VALUES ('MYSQL_PK_PL01', '海通证券-优得利短债集合资产管理计划A', '优得利短债A', 'HT_YDL_A', '1')")
+                    cur.execute("INSERT INTO mdm_test_prod VALUES ('MYSQL_PK_PR01', '华夏理财青禾稳健19号理财产品', '青禾稳健19号', 'PROD800019', '1')")
+
+                mysql_mdm = MasterDataDbSource(
+                    dialect='mysql',
+                    host=mysql_host,
+                    port=mysql_port,
+                    database=mysql_db,
+                    user=mysql_user,
+                    password=mysql_pass,
+                    cache_ttl_seconds=0,
+                    table_mappings={
+                        'bond': {'table': 'mdm_test_bond'},
+                        'institution': {'table': 'mdm_test_org'},
+                        'plan': {'table': 'mdm_test_plan'},
+                        'product': {'table': 'mdm_test_prod'},
+                    },
+                )
+                self.assertTrue(mysql_mdm.probe_connection()['ok'])
+                mysql_fuzzy = EsFuzzyService(sync_dir=None, source_mode='db_direct', db_source=mysql_mdm)
+                m_hit = mysql_fuzzy.fuzzy_match({'text': '招银谈的青禾稳健19号发优得利短债，押242580034'})
+                self.assertEqual(m_hit['driver'], 'db-direct-mysql')
+                mpks = {x['entity_type']: x['primary_key'] for x in m_hit['matches']}
+                self.assertEqual(mpks['institution'], 'MYSQL_PK_O01')
+                self.assertEqual(mpks['product'], 'MYSQL_PK_PR01')
+                self.assertEqual(mpks['plan'], 'MYSQL_PK_PL01')
+                self.assertEqual(mpks['bond'], 'MYSQL_PK_B01')
+            finally:
+                with mconn.cursor() as cur:
+                    for tname in ('mdm_test_bond', 'mdm_test_org', 'mdm_test_plan', 'mdm_test_prod'):
+                        cur.execute(f'DROP TABLE IF EXISTS {tname}')
+                mconn.close()
 
 
 if __name__ == '__main__':

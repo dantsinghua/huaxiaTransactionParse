@@ -122,6 +122,15 @@ def _extract_event_send_time_ms(payload: dict[str, Any], fallback_ms: int = 0) -
     st = payload.get('sendTime')
     if isinstance(st, (int, float)) and not isinstance(st, bool) and st > 0:
         return int(st)
+    if isinstance(st, str) and st.strip():
+        s = st.strip()
+        if s.isdigit():
+            return int(s)
+        try:
+            from datetime import datetime
+            return int(datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp() * 1000)
+        except ValueError:
+            pass
     data = payload.get('data')
     if isinstance(data, dict):
         fq = data.get('fqUpdateTime')
@@ -131,15 +140,26 @@ def _extract_event_send_time_ms(payload: dict[str, Any], fallback_ms: int = 0) -
 
 
 def _infer_route_from_topic(topic: str, payload: dict[str, Any]) -> tuple[str, str]:
+    ev = str(payload.get('eventType') or '')
+    if topic.startswith('huaxia.repo.collateral.match') or ev.startswith('collateral.match.'):
+        return 'money_market', 'repo_collateral_match'
+    if topic.startswith('huaxia.repo.collateral.verify') or ev.startswith('collateral.verify.'):
+        return 'money_market', 'repo_collateral_verify'
+    if topic.startswith('huaxia.repo.quote') or (ev.startswith('quote.') and 'sessionId' in payload):
+        return 'money_market', 'repo_quote'
+    if topic.startswith('huaxia.repo.message') or ev == 'message.created':
+        return 'money_market', 'repo_raw_message'
+    if topic.startswith('huaxia.repo.deal') or ev.startswith(('inquiry.', 'deal.')):
+        data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+        return 'money_market', ('repo_deal' if data.get('dealId') else 'repo_inquiry')
+    if topic.startswith('huaxia.repo') or ev == 'repo_parse_result' or payload.get('domain') == 'money_market':
+        return 'money_market', 'repo_result'
     if topic == 'quebee.inquiry' or ('data' in payload and 'eventType' not in payload):
         return 'spot_bond', 'inquiry'
-    ev = str(payload.get('eventType') or '')
     if topic == 'quebee.quote_new' or ev.startswith('quote_'):
         return 'spot_bond', 'batch_quote'
     if topic == 'quebee.deal_details' or ev == 'deal_details':
         return 'spot_bond', 'deal'
-    if topic.startswith('huaxia.repo') or ev == 'repo_parse_result' or payload.get('domain') == 'money_market':
-        return 'money_market', 'repo_result'
     return str(payload.get('domain') or 'spot_bond'), 'unknown'
 
 
@@ -157,15 +177,19 @@ class MqWebSocketStreamHub:
         logger: logging.Logger | None = None,
     ) -> None:
         self.kafka_bootstrap_servers = (kafka_bootstrap_servers or '').strip()
-        self.topics = list(
+        self.topics = list(dict.fromkeys(
             topics
             or [
                 os.environ.get('MQ_TOPIC_BOND_INQUIRY', 'quebee.inquiry'),
                 os.environ.get('MQ_TOPIC_BOND_QUOTE', 'quebee.quote_new'),
                 os.environ.get('MQ_TOPIC_BOND_DEAL', 'quebee.deal_details'),
-                os.environ.get('MQ_TOPIC_REPO', 'huaxia.repo.parse'),
+                os.environ.get('MQ_TOPIC_REPO_DEAL') or os.environ.get('MQ_TOPIC_REPO') or 'huaxia.repo.deal',
+                os.environ.get('MQ_TOPIC_REPO_QUOTE', 'huaxia.repo.quote'),
+                os.environ.get('MQ_TOPIC_REPO_COLLATERAL_MATCH', 'huaxia.repo.collateral.match'),
+                os.environ.get('MQ_TOPIC_REPO_COLLATERAL_VERIFY', 'huaxia.repo.collateral.verify'),
+                os.environ.get('MQ_TOPIC_REPO_MESSAGE', 'huaxia.repo.message'),
             ]
-        )
+        ))
         self.max_history = max(128, int(max_history))
         self.reorder_grace_ms = max(0, int(reorder_grace_ms))
         self.logger = logger or logging.getLogger('huaxia.mq_ws_hub')
@@ -284,9 +308,11 @@ class MqWebSocketStreamHub:
             if not session_id and '::' in rec.key:
                 session_id = rec.key.split('::', 1)[1]
             if not session_id:
-                session_id = str(payload.get('sessionID') or '')
-            mq_id = rec.headers.get('mq_message_id') or f'kafka-{rec.topic}-{rec.partition}-{rec.offset}'
+                session_id = str(payload.get('sessionId') or payload.get('sessionID') or '')
+            mq_id = rec.headers.get('mq_message_id') or str(payload.get('eventId') or '') or f'kafka-{rec.topic}-{rec.partition}-{rec.offset}'
             send_time_ms = _extract_event_send_time_ms(payload, fallback_ms=rec.timestamp_ms)
+            ext_msg_id = str(payload.get('messageId') or payload.get('msgID') or '')
+            ext_sub_id = str(payload.get('eventId') or payload.get('msgId') or ext_msg_id)
 
             batch_events.append({
                 'mq_message_id': mq_id,
@@ -298,8 +324,11 @@ class MqWebSocketStreamHub:
                 'partition': rec.partition,
                 'offset': rec.offset,
                 'sendTime': send_time_ms,
-                'message_id': str(payload.get('msgID') or ''),
-                'sub_msg_id': str(payload.get('msgId') or payload.get('msgID') or ''),
+                'sendTimeRaw': payload.get('sendTime'),
+                'eventType': str(payload.get('eventType') or ''),
+                'replyToMessageId': str(payload.get('replyToMessageId') or ''),
+                'message_id': ext_msg_id,
+                'sub_msg_id': ext_sub_id,
                 'payload_sha256': actual_sha,
                 'payload_json': raw_json,
                 'payload': payload,
@@ -328,8 +357,11 @@ class MqWebSocketStreamHub:
             'partition': rec.get('kafka_partition', 0),
             'offset': rec.get('kafka_offset', int(rec.get('turn_no') or 0)),
             'sendTime': send_time_ms,
-            'message_id': str(rec.get('message_id') or payload.get('msgID') or ''),
-            'sub_msg_id': str(payload.get('msgId') or payload.get('msgID') or ''),
+            'sendTimeRaw': payload.get('sendTime'),
+            'eventType': str(payload.get('eventType') or ''),
+            'replyToMessageId': str(payload.get('replyToMessageId') or ''),
+            'message_id': str(rec.get('message_id') or payload.get('messageId') or payload.get('msgID') or ''),
+            'sub_msg_id': str(payload.get('eventId') or payload.get('msgId') or payload.get('messageId') or payload.get('msgID') or ''),
             'payload_sha256': str(rec['payload_sha256']),
             'payload_json': raw_json,
             'payload': payload,

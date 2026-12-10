@@ -202,13 +202,25 @@ export class BackendApiClient {
     return this.requestJson('POST', '/v1/workflows/probe', payload);
   }
 
-  // ES 主数据模糊匹配与同步
+  // ES 主数据模糊匹配与同步（支持文件定时 file_schedule / 数据库定时抽取 db_schedule / 数据库实时直查 db_direct）
   getEsStatus(preview = 20) {
     return this.requestJson('GET', `/v1/entities/es-status?preview=${encodeURIComponent(preview)}`);
   }
 
   updateEsConfig(payload) {
     return this.requestJson('POST', '/v1/entities/es-config', payload);
+  }
+
+  probeMasterDb(masterDb) {
+    return this.requestJson('POST', '/v1/entities/db-probe', { master_db: masterDb });
+  }
+
+  lookupEntityByPk(entityType, primaryKey) {
+    const q = new URLSearchParams({
+      entity_type: String(entityType || ''),
+      primary_key: String(primaryKey || ''),
+    });
+    return this.requestJson('GET', `/v1/entities/by-pk?${q.toString()}`);
   }
 
   syncEs(payload) {
@@ -222,6 +234,11 @@ export class BackendApiClient {
 
   fuzzyMatch(payload) {
     return this.requestJson('POST', '/v1/entities/fuzzy-match', payload);
+  }
+
+  // 标准采集端原始消息上报接口（即收即写入 huaxia.repo.message）
+  postCollectorMessage(payload, { parse = true } = {}) {
+    return this.requestJson('POST', `/v1/messages?parse=${parse ? '1' : '0'}`, payload);
   }
 
   // Kafka MQ 队列消息按 sendTime 查询与手工重推
