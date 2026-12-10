@@ -2,8 +2,8 @@
 """华夏理财语料解析系统：MySQL / SQLite 与 Elasticsearch 无损初始化及存量平滑升级工具。
 
 核心保证（严格零数据破坏）：
-1. 数据库（MySQL 8 / OceanBase MySQL / SQLite 3）：
-   - 仅执行 `CREATE TABLE IF NOT EXISTS` 与缺失列的 `ALTER TABLE ... ADD COLUMN` / `ADD INDEX`；
+1. 数据库（MySQL 5.6 / 5.7 / 8.0+ / OceanBase MySQL / SQLite 3）：
+   - 仅执行 `CREATE TABLE IF NOT EXISTS` 与缺失列的 `ALTER TABLE ... ADD COLUMN` / `ADD INDEX`（所有 MySQL 索引严格 <= 767B）；
    - 严禁执行任何 `DROP TABLE`、`TRUNCATE`、`DELETE`；
    - 升级前后自动对比全部已存在表的行数，校验 `after_count >= before_count`，确保历史业务数据 0 丢失。
 2. Elasticsearch（7.17 / 8.x）：
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import inspect
 import json
 import os
 from pathlib import Path
@@ -51,12 +52,18 @@ from huaxia.persistence import (  # noqa: E402
 FORBIDDEN_SQL_VERBS_RE = re.compile(r'\b(DROP\s+TABLE|DROP\s+DATABASE|TRUNCATE\s+TABLE|TRUNCATE\b|DELETE\s+FROM)\b', re.I)
 
 INDEX_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
-    # (table, index_name, sqlite_ddl, mysql_ddl)
+    # (table, index_name, sqlite_ddl, mysql_ddl — 全部严格遵守 MySQL 5.6/5.7 <= 767-byte 前缀索引预算)
     (
         'hx_messages',
         'ix_hx_messages_msgid',
         'CREATE INDEX IF NOT EXISTS ix_hx_messages_msgid ON hx_messages(message_id)',
-        'ALTER TABLE hx_messages ADD KEY ix_hx_messages_msgid (message_id)',
+        'ALTER TABLE hx_messages ADD KEY ix_hx_messages_msgid (message_id(180))',
+    ),
+    (
+        'hx_messages',
+        'ix_hx_messages_review',
+        'CREATE INDEX IF NOT EXISTS ix_hx_messages_review ON hx_messages(domain, review_status, created_at)',
+        'ALTER TABLE hx_messages ADD KEY ix_hx_messages_review (domain, review_status, created_at)',
     ),
     (
         'hx_inquiries',
@@ -68,7 +75,31 @@ INDEX_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
         'hx_downstream_outbox',
         'ix_hx_outbox_msg',
         'CREATE INDEX IF NOT EXISTS ix_hx_outbox_msg ON hx_downstream_outbox(domain, session_id, session_epoch, message_id)',
-        'ALTER TABLE hx_downstream_outbox ADD KEY ix_hx_outbox_msg (domain, session_id, session_epoch, message_id)',
+        'ALTER TABLE hx_downstream_outbox ADD KEY ix_hx_outbox_msg (domain, session_id(80), session_epoch, message_id(80))',
+    ),
+    (
+        'hx_message_images',
+        'ix_hx_message_images_msg',
+        'CREATE INDEX IF NOT EXISTS ix_hx_message_images_msg ON hx_message_images(domain, session_id, message_id)',
+        'ALTER TABLE hx_message_images ADD KEY ix_hx_message_images_msg (domain, session_id(80), message_id(80))',
+    ),
+    (
+        'hx_mq_outbox',
+        'ix_hx_mq_outbox_due',
+        'CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_due ON hx_mq_outbox(status, next_retry_at_ms, send_time_ms)',
+        'ALTER TABLE hx_mq_outbox ADD KEY ix_hx_mq_outbox_due (status, next_retry_at_ms, send_time_ms)',
+    ),
+    (
+        'hx_mq_outbox',
+        'ix_hx_mq_outbox_topic',
+        'CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_topic ON hx_mq_outbox(topic, status, send_time_ms)',
+        'ALTER TABLE hx_mq_outbox ADD KEY ix_hx_mq_outbox_topic (topic, status, send_time_ms)',
+    ),
+    (
+        'hx_mq_outbox',
+        'ix_hx_mq_outbox_sendtime',
+        'CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_sendtime ON hx_mq_outbox(send_time_ms, turn_no)',
+        'ALTER TABLE hx_mq_outbox ADD KEY ix_hx_mq_outbox_sendtime (send_time_ms, turn_no)',
     ),
 )
 
@@ -180,6 +211,9 @@ def migrate_database(
     for tbl, col, sq_ddl, my_ddl in SCHEMA_COLUMN_MIGRATIONS:
         _assert_sql_strictly_non_destructive(sq_ddl, f'sqlite:{tbl}.{col}')
         _assert_sql_strictly_non_destructive(my_ddl, f'mysql:{tbl}.{col}')
+    for tbl, idx_n, sq_ddl, my_ddl in INDEX_MIGRATIONS:
+        _assert_sql_strictly_non_destructive(sq_ddl, f'sqlite_idx:{tbl}.{idx_n}')
+        _assert_sql_strictly_non_destructive(my_ddl, f'mysql_idx:{tbl}.{idx_n}')
 
     before_tables: dict[str, int] = {}
     missing_tables: list[str] = []
@@ -298,19 +332,22 @@ def migrate_elasticsearch(
     raw_data_dir = os.environ.get('MSG_RECEIVER_DATA_DIR', str(ROOT / 'outputs' / 'msg_receiver_runtime'))
     data_dir = Path(raw_data_dir) if Path(raw_data_dir).is_absolute() else (ROOT / raw_data_dir)
 
-    es_srv = EsFuzzyService(
-        es_base_url=eff_url,
-        es_index=eff_idx,
-        es_api_key=eff_key,
-        es_timeout=int(os.environ.get('ES_TIMEOUT_SECONDS', '15')),
-        sync_dir=None,  # 避免构造函数自动触发隐式同步，由迁移流程显式受控执行
-        require_ok_file=require_ok_file,
-        auto_start_scheduler=False,
-        storage_path=data_dir / 'es_local_index.json',
-        ca_file=ca_file if ca_file is not None else os.environ.get('HTTP_CA_FILE'),
-        index_schema_path=_resolve_entity_index_schema(),
-        preserve_existing=True,
-    )
+    es_kwargs: dict = {
+        'es_base_url': eff_url,
+        'es_index': eff_idx,
+        'es_api_key': eff_key,
+        'es_timeout': int(os.environ.get('ES_TIMEOUT_SECONDS', '15')),
+        'sync_dir': None,  # 避免构造函数自动触发隐式同步，由迁移流程显式受控执行
+        'require_ok_file': require_ok_file,
+        'auto_start_scheduler': False,
+        'storage_path': data_dir / 'es_local_index.json',
+        'ca_file': ca_file if ca_file is not None else os.environ.get('HTTP_CA_FILE'),
+        'index_schema_path': _resolve_entity_index_schema(),
+    }
+    if 'preserve_existing' in inspect.signature(EsFuzzyService.__init__).parameters:
+        es_kwargs['preserve_existing'] = True
+    es_srv = EsFuzzyService(**es_kwargs)
+    setattr(es_srv, 'preserve_existing', True)
 
     if not es_srv.es_base_url:
         # 本地离线镜像模式：保留已有 es_local_index.json 快照，仅增量合并

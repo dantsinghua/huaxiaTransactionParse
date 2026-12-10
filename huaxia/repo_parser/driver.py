@@ -7,8 +7,9 @@ import urllib.error
 import urllib.request
 from typing import Any, Mapping
 
-from .contracts import RepoParseResponse, RepoParserError
-from .pipeline import RepoPipeline
+from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.repo_parser.contracts import REPO_PARSER_SCHEMA_VERSION, RepoParseResponse, RepoParserError
+from huaxia.repo_parser.pipeline import RepoPipeline
 
 
 class RepoParserDriver:
@@ -21,6 +22,10 @@ class RepoParserDriver:
         history: list[dict[str, Any]] | None = None,
         *,
         options: dict[str, Any] | None = None,
+        image_paths: list[dict[str, Any]] | None = None,
+        fuzzy_service: EsFuzzyService | None = None,
+        dify_client_override: Any | None = None,
+        money_mode_override: str | None = None,
     ) -> RepoParseResponse:
         raise NotImplementedError
 
@@ -41,6 +46,10 @@ class EmbeddedRepoParserDriver(RepoParserDriver):
         history: list[dict[str, Any]] | None = None,
         *,
         options: dict[str, Any] | None = None,
+        image_paths: list[dict[str, Any]] | None = None,
+        fuzzy_service: EsFuzzyService | None = None,
+        dify_client_override: Any | None = None,
+        money_mode_override: str | None = None,
     ) -> RepoParseResponse:
         payload: dict[str, Any] = {
             'message': message,
@@ -49,7 +58,14 @@ class EmbeddedRepoParserDriver(RepoParserDriver):
         }
         if options:
             payload['options'] = dict(options)
-        return self.pipeline.parse(payload, driver_override='embedded')
+        return self.pipeline.parse(
+            payload,
+            driver_override='embedded',
+            image_paths=image_paths,
+            fuzzy_service=fuzzy_service,
+            dify_client_override=dify_client_override,
+            money_mode_override=money_mode_override,
+        )
 
     def close(self) -> None:
         self.pipeline.close()
@@ -79,6 +95,10 @@ class HttpRepoParserDriver(RepoParserDriver):
         history: list[dict[str, Any]] | None = None,
         *,
         options: dict[str, Any] | None = None,
+        image_paths: list[dict[str, Any]] | None = None,
+        fuzzy_service: EsFuzzyService | None = None,
+        dify_client_override: Any | None = None,
+        money_mode_override: str | None = None,
     ) -> RepoParseResponse:
         payload: dict[str, Any] = {
             'message': message,
@@ -91,22 +111,68 @@ class HttpRepoParserDriver(RepoParserDriver):
         headers = {'Content-Type': 'application/json; charset=utf-8'}
         if self.api_key:
             headers['Authorization'] = f'Bearer {self.api_key}'
+            headers['X-Api-Key'] = self.api_key
         req = urllib.request.Request(f'{self.base_url}/v1/parse/repo', data=raw, method='POST', headers=headers)
         try:
             with self._opener.open(req, timeout=self.timeout_s) as resp:
                 doc = json.loads(resp.read().decode('utf-8'))
+            res_dict = dict(doc['result'])
+            st_dict = dict(doc.get('state') or res_dict.get('state') or {})
+            res_dict['state'] = st_dict
             return RepoParseResponse(
-                result=doc['result'],
-                state=doc.get('state') or doc['result'].get('state') or {},
-                parser_trace=doc.get('parser_trace') or {'driver': 'http', 'fast_path': True},
-                review_flags=doc.get('review_flags') or [],
+                result=res_dict,
+                state=st_dict,
+                mq_messages=list(doc.get('mq_messages') or []),
+                es_resolved=dict(doc.get('es_resolved') or {}),
+                parser_trace=dict(doc.get('parser_trace') or {'driver': 'http', 'fast_path': True}),
+                exec_tag=str(doc.get('exec_tag') or 'repo_parser:http'),
+                review_flags=list(doc.get('review_flags') or []),
                 review_pending=bool(doc.get('review_pending', False)),
-                business_rows=doc.get('business_rows') or [],
-                schema_version=str(doc.get('schema_version') or 'repo-parser-1.0'),
+                business_rows=list(doc.get('business_rows') or []),
+                schema_version=str(doc.get('schema_version') or REPO_PARSER_SCHEMA_VERSION),
             )
+        except urllib.error.HTTPError as exc:
+            raw_err = exc.read().decode('utf-8', 'replace')
+            if exc.code in (429, 500, 502, 503, 504):
+                if self.fallback_embedded is not None:
+                    fb = self.fallback_embedded.parse(
+                        message,
+                        state,
+                        history,
+                        options=options,
+                        image_paths=image_paths,
+                        fuzzy_service=fuzzy_service,
+                        dify_client_override=dify_client_override,
+                        money_mode_override=money_mode_override,
+                    )
+                    fb.parser_trace['driver'] = 'http_fallback_embedded'
+                    fb.parser_trace.setdefault('fallbacks', []).append(f'HTTP_FALLBACK:http_{exc.code}')
+                    return fb
+                raise RepoParserError('REPO_PARSER_HTTP_UNAVAILABLE', f'HTTP {exc.code}: {raw_err[:200]}', status=503) from exc
+            try:
+                parsed_err = json.loads(raw_err)
+                err_obj = parsed_err.get('error') if isinstance(parsed_err, dict) else None
+                if isinstance(err_obj, dict):
+                    raise RepoParserError(
+                        str(err_obj.get('code') or 'HTTP_ERROR'),
+                        str(err_obj.get('message') or raw_err[:200]),
+                        status=exc.code,
+                    ) from exc
+            except ValueError:
+                pass
+            raise RepoParserError('HTTP_ERROR', raw_err[:200], status=exc.code) from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as exc:
             if self.fallback_embedded is not None:
-                fb = self.fallback_embedded.parse(message, state, history, options=options)
+                fb = self.fallback_embedded.parse(
+                    message,
+                    state,
+                    history,
+                    options=options,
+                    image_paths=image_paths,
+                    fuzzy_service=fuzzy_service,
+                    dify_client_override=dify_client_override,
+                    money_mode_override=money_mode_override,
+                )
                 fb.parser_trace['driver'] = 'http_fallback_embedded'
                 fb.parser_trace.setdefault('fallbacks', []).append(f'HTTP_FALLBACK:{type(exc).__name__}')
                 return fb
@@ -117,13 +183,18 @@ class HttpRepoParserDriver(RepoParserDriver):
             self.fallback_embedded.close()
 
 
-def build_repo_parser_driver(env: Mapping[str, Any] | None = None, *, llm_client: Any | None = None) -> RepoParserDriver:
+def build_repo_parser_driver(
+    env: Mapping[str, Any] | None = None,
+    *,
+    llm_client: Any | None = None,
+    fuzzy_service: EsFuzzyService | None = None,
+) -> RepoParserDriver:
     e = env if env is not None else os.environ
     mode = str(e.get('REPO_PARSER_MODE') or 'embedded').strip().lower()
     if mode == 'http':
         url = str(e.get('REPO_PARSER_URL') or 'http://127.0.0.1:18184').strip()
         key = str(e.get('REPO_PARSER_API_KEY') or e.get('MSG_PARSER_API_KEY') or '').strip()
         fb_on = str(e.get('REPO_PARSER_HTTP_FALLBACK') or 'true').strip().lower() in ('1', 'true', 'yes', 'on')
-        fb = EmbeddedRepoParserDriver(RepoPipeline.from_env(e, llm_client=llm_client)) if fb_on else None
+        fb = EmbeddedRepoParserDriver(RepoPipeline.from_env(e, llm_client=llm_client, fuzzy_service=fuzzy_service)) if fb_on else None
         return HttpRepoParserDriver(url, api_key=key, fallback_embedded=fb)
-    return EmbeddedRepoParserDriver(RepoPipeline.from_env(e, llm_client=llm_client))
+    return EmbeddedRepoParserDriver(RepoPipeline.from_env(e, llm_client=llm_client, fuzzy_service=fuzzy_service))

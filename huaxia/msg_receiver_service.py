@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import http.server
+import inspect
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -49,6 +50,10 @@ _VENDOR_DIR = ROOT / 'vendor'
 if _VENDOR_DIR.is_dir() and str(_VENDOR_DIR) not in sys.path:
     sys.path.insert(0, str(_VENDOR_DIR))
 
+from huaxia.bond_parser import BondPipeline, format_epoch_ms
+from huaxia.bond_parser.business_view import build_bond_business_rows
+from huaxia.bond_parser.extractors import parse_message_datetime
+from huaxia.bond_parser.quebee import build_quebee_mq_messages, enrich_spot_result_with_quebee_fields
 from huaxia.context_client import DifyContextClient
 from huaxia.context_engine import _instant, _scope_date
 from huaxia.corpus_io import (
@@ -188,6 +193,8 @@ from huaxia.integrations import (
     sign_webhook_payload,
     verify_webhook_signature,
 )
+from huaxia.master_db_source import MasterDataDbSource
+from huaxia.mq_publisher import MqQueuePublisher
 from huaxia.parser_router import (
     DOMAIN_TO_PARSER,
     PARSER_TO_DOMAIN,
@@ -204,8 +211,13 @@ from huaxia.persistence import (
     epoch_ms_now,
     image_meta_from_payload,
 )
+from huaxia.repo_parser import RepoPipeline
+from huaxia.repo_parser.business_view import build_repo_business_rows
+from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
+from huaxia.repo_parser.mq_format import build_repo_mq_messages, build_repo_raw_message_mq_item
 from huaxia.session_dispatcher import SessionParallelDispatcher, build_session_pair_id
 from huaxia.spot_bond_context import SPOT_INTENT_LABELS_CN
+from huaxia.ws_hub import MqWebSocketStreamHub
 
 CST_TZ = timezone(timedelta(hours=8))
 
@@ -923,9 +935,9 @@ def _build_grounded_money_dsl_events(message: dict, state: dict, *, collateral_m
             upd_fields: dict = {}
             amount_delta: float | None = None
 
-            m_our_fix = re.search(r'(?:本方户|我方户|本方账户|账户)(?:更正|修改|改)?(?:为|成)\s*' + ACCT_PAT, raw)
+            m_our_fix = re.search(r'(?:本方户|我方户|本方账户|账户)(?:更正|修改|改)?(?:为|成|用)\s*' + ACCT_PAT, raw)
             if not m_our_fix:
-                m_our_fix = re.search(r'(?:更正|修改|改)(?:这笔|该笔)?(?:本方户|我方户|本方账户)?(?:为|成)\s*' + ACCT_PAT, raw)
+                m_our_fix = re.search(r'(?:更正|修改|改)(?:这笔|该笔)?(?:本方户|我方户|本方账户)?(?:为|成|用)\s*' + ACCT_PAT, raw)
             if m_our_fix:
                 upd_fields['our_account_raw'] = m_our_fix.group(1)
 
@@ -942,7 +954,7 @@ def _build_grounded_money_dsl_events(message: dict, state: dict, *, collateral_m
                 if len(amts_all) == 1 and 'amount_wan' not in upd_fields:
                     upd_fields['amount_wan'] = amts_all[0]
 
-            if rates_all and re.search(r'利率|价格|改|更正|调', raw):
+            if rates_all and (re.search(r'利率|价格|改|更正|调', raw) or (tgt['fields'].get('rate_pct') is None and len(rates_all) == 1)):
                 upd_fields['rate_pct'] = rates_all[-1]
 
             m_tot = re.search(
@@ -954,6 +966,8 @@ def _build_grounded_money_dsl_events(message: dict, state: dict, *, collateral_m
                 tot_vals = ce._amounts('金额 ' + m_tot.group(1))
                 if tot_vals and tot_vals[0] in amts_all:
                     upd_fields['amount_wan'] = tot_vals[0]
+            elif tgt['fields'].get('amount_wan') is None and len(amts_all) == 1:
+                upd_fields['amount_wan'] = amts_all[0]
             else:
                 m_del = re.search(
                     r'(加|增加|多发|减|减少|少发|少借)\s*([0-9]+(?:\.[0-9]+)?\s*(?:kw|k|w|e|亿元|万元|亿|万|元))',
@@ -1275,6 +1289,50 @@ class DifyDslNodeExecutor:
         if prep.get('fast') == 'yes':
             res = json.loads(prep['result_json'])
             res['state'] = json.loads(prep['state_json'])
+            ma = res.get('message_analysis') if isinstance(res.get('message_analysis'), dict) else {}
+            if (
+                res.get('processing_status') == 'ok'
+                and message.get('message_direction') == 'sent'
+                and ma.get('intent') == 'OTHER'
+                and ma.get('target_quote_id')
+                and not res.get('amendment_results')
+                and not res.get('changes')
+                and not res.get('quote_results')
+                and not res.get('collateral_results')
+                and 'textmerge' in self._mains
+            ):
+                base_st_json = prep.get('security_base_state_json') or st_json
+                base_st = json.loads(base_st_json) if base_st_json else {}
+                tgt_qid = str(ma.get('target_quote_id') or '')
+                quoted_peer = any(
+                    q.get('business_quote_id') == tgt_qid or q.get('quote_id') == tgt_qid
+                    for q in (base_st.get('quotes') or [])
+                    if isinstance(q, dict) and q.get('message_direction') == 'received'
+                )
+                if quoted_peer:
+                    msg_no_ref = {
+                        k: v
+                        for k, v in message.items()
+                        if k not in ('reply_to_message_id', 'reply_reference', 'target_quote_id')
+                    }
+                    gp_cross = _build_grounded_money_dsl_events(msg_no_ref, base_st, collateral_mode=False)
+                    ev0 = (gp_cross.get('events') or [{}])[0]
+                    if ev0.get('event_type') == 'open' and (ev0.get('fields') or {}).get('funding_direction'):
+                        try:
+                            fin_cross = self._call_node(
+                                'textmerge',
+                                model_output=json.dumps(gp_cross, ensure_ascii=False),
+                                message_json=json.dumps(msg_no_ref, ensure_ascii=False),
+                                state_json=base_st_json,
+                                master_data_json=prep.get('master_data_json', master_data_json),
+                                security_base_state_json=base_st_json,
+                            )
+                            res_cross = json.loads(fin_cross['result_json'])
+                            if res_cross.get('processing_status') == 'ok' and res_cross.get('current_results'):
+                                res_cross['state'] = json.loads(fin_cross['state_json'])
+                                return res_cross, f'dify-dsl:{self.dsl_name}#textmerge@{self.sha256[:8]}'
+                        except Exception:
+                            pass
             return res, f'dify-dsl:{self.dsl_name}#pre@{self.sha256[:8]}'
 
         eff_msg_json = prep['message_json'] if prep.get('message_json') and prep['message_json'] != '{}' else msg_json
@@ -1606,30 +1664,74 @@ def _format_spot_deal_info(
     fallback_market: str = '',
     fallback_name: str = '',
     fallback_dir: str = '',
+    es_entities: dict | None = None,
 ) -> dict:
     df = deal_obj.get('fields') if isinstance(deal_obj.get('fields'), dict) else {}
     stage_code = deal_obj.get('confirmation_stage') or df.get('confirmation_stage') or 'broker_ticket'
     ex_flag = df.get('exercise_flag')
     eff_dir = df.get('our_direction') or fallback_dir or 'bid'
+    b_code = df.get('bond_code') or fallback_code
+    b_mkt = df.get('market') or fallback_market
+    sec_id = df.get('security_id') or (f'{b_code}.{b_mkt}' if (b_code and b_mkt and '.' not in str(b_code)) else b_code)
+    p_type = str(df.get('price_type') or ('1' if (df.get('net_price') is not None and df.get('yield_pct') is None) else '3'))
+    y_pct = df.get('yield_pct')
+    n_prc = df.get('net_price')
+    f_prc = df.get('full_price')
+    if p_type == '1' and (n_prc is not None or df.get('price_str')):
+        price_display = f"{df.get('price_str') or n_prc}净价"
+    elif p_type == '2' and (f_prc is not None or df.get('price_str')):
+        price_display = f"{df.get('price_str') or f_prc}全价"
+    elif p_type == '4' and df.get('price_str'):
+        price_display = f"{df.get('price_str')}利差"
+    elif y_pct is not None or df.get('price_str'):
+        price_display = f"{df.get('price_str') or y_pct}%"
+    elif n_prc is not None:
+        price_display = f'{n_prc}净价'
+    else:
+        price_display = '—'
+
+    y_type = df.get('yield_type') or ('EXERCISE' if (ex_flag == '行权' or df.get('is_exercise') is True) else 'MATURITY')
+    is_ex = True if y_type == 'EXERCISE' else (df.get('is_exercise') if df.get('is_exercise') is not None else False)
+    cp_raw = df.get('counter_party_name') or df.get('counterparty_name') or message.get('counterparty_name') or '待成交单确认'
+
+    cp_ent = None
+    for it in ((es_entities or {}).get('items') or []):
+        if isinstance(it, dict) and it.get('entity_type') == 'institution':
+            if cp_raw and (cp_raw in (it.get('short_name') or '') or cp_raw in (it.get('full_name') or '') or (it.get('text') or '') in cp_raw):
+                cp_ent = it
+                break
+
     return {
         'deal_id': deal_obj.get('deal_id') or '',
         'inquiry_id': deal_obj.get('inquiry_id') or fallback_inquiry_id,
         'confirmation_stage': stage_code,
         'confirmation_stage_cn': DEAL_STAGE_LABELS_CN.get(stage_code, stage_code),
-        'bond_code': df.get('bond_code') or fallback_code,
-        'market': df.get('market') or fallback_market,
-        'bond_name': df.get('bond_name') or fallback_name,
-        'yield_pct': df.get('yield_pct'),
-        'net_price': df.get('net_price'),
+        'security_id': sec_id or '',
+        'bond_code': b_code,
+        'market': b_mkt,
+        'bond_name': df.get('symbol') or df.get('bond_name') or fallback_name,
+        'yield_pct': y_pct,
+        'net_price': n_prc,
+        'full_price': f_prc,
+        'price_type': p_type,
+        'price_display': price_display,
+        'yield_type': y_type,
         'volume_wan': df.get('volume_wan'),
         'broker_raw': df.get('broker_raw') or '',
         'remaining_tenor': df.get('tenor_raw') or '未注明',
-        'exercise_flag': ex_flag or '未注明(非行权/到期)',
-        'is_exercise': df.get('is_exercise'),
+        'exercise_flag': ex_flag or ('行权' if is_ex else '未注明(非行权/到期)'),
+        'is_exercise': is_ex,
+        'is_exercise_cn': '行权 (EXERCISE)' if is_ex else '到期 (MATURITY)',
         'our_direction': eff_dir,
         'our_direction_cn': '我方买入 (收券 / Bid)' if eff_dir == 'bid' else '我方卖出 (出券 / Ofr)',
-        'counterparty': df.get('counterparty_name') or message.get('counterparty_name') or '待成交单确认',
+        'side_code': df.get('side_code') or ('1' if eff_dir == 'bid' else '2'),
+        'party_name': df.get('party_name') or '',
+        'counterparty': cp_raw,
+        'counterparty_entity': cp_ent,
         'clearing_time': df.get('clearing_time') or df.get('settlement_raw') or '待确认(默认T+0/T+1)',
+        'settl_type': df.get('settl_type') or '',
+        'settl_date': df.get('settl_date') or '',
+        'trade_date': df.get('trade_date') or '',
         'delivery_date': df.get('delivery_date') or '',
         'delivery_date_cn': df.get('delivery_date_cn') or '',
         'delivery_date_full_cn': df.get('delivery_date_full_cn') or '',
@@ -1773,44 +1875,65 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
 
     is_deal = bool(dl_list) or inquiry_status in ('partial_filled', 'filled')
     is_match_pending = (not is_deal) and (inquiry_status == 'matched' or 'MATCH_CONFIRM' in intents)
-    deal_info = (
+    deal_list_view = [
         _format_spot_deal_info(
-            focus_deal,
+            d_item,
             message,
             fallback_inquiry_id=inquiry_id,
             fallback_code=bond_code,
             fallback_market=market,
             fallback_name=bond_name,
             fallback_dir=our_dir,
+            es_entities=es_entities,
         )
-        if focus_deal is not None
-        else None
-    )
+        for d_item in dl_list
+    ]
+    deal_info = deal_list_view[-1] if deal_list_view else None
 
     batch_quotes_view = []
     for idx, q in enumerate(q_list, 1):
         qf = q.get('fields') if isinstance(q.get('fields'), dict) else {}
+        q_code = qf.get('bond_code') or ''
+        q_mkt = qf.get('market') or ''
+        q_sec_id = qf.get('security_id') or (f'{q_code}.{q_mkt}' if (q_code and q_mkt and '.' not in str(q_code)) else q_code)
         batch_quotes_view.append({
             'item_no': idx,
             'quote_id': q.get('quote_id') or f'sq-{idx}',
             'parent_fuzzy_inquiry_id': q.get('parent_fuzzy_inquiry_id') or '',
-            'bond_code': qf.get('bond_code') or '',
-            'market': qf.get('market') or '',
-            'bond_name': qf.get('bond_name') or '',
+            'security_id': q_sec_id or '',
+            'bond_code': q_code,
+            'market': q_mkt,
+            'bond_name': qf.get('symbol') or qf.get('bond_name') or '',
             'tenor_raw': qf.get('tenor_raw') or '',
             'exercise_flag': qf.get('exercise_flag') or '',
+            'yield_type': qf.get('yield_type') or 'MATURITY',
+            'price_type': qf.get('price_type') or '3',
+            'net_price': qf.get('net_price'),
+            'full_price': qf.get('full_price'),
             'rating_raw': qf.get('rating_raw') or '',
             'quote_side': qf.get('quote_side') or '',
             'bid_yield_pct': qf.get('bid_yield_pct'),
             'bid_volume_wan': qf.get('bid_volume_wan'),
             'ofr_yield_pct': qf.get('ofr_yield_pct'),
             'ofr_volume_wan': qf.get('ofr_volume_wan'),
+            'bargain_flag': qf.get('bargain_flag', '0'),
+            'bid_bargain_flag': qf.get('bid_bargain_flag', '0'),
+            'ofr_bargain_flag': qf.get('ofr_bargain_flag', '0'),
+            'quote_divided_flag': qf.get('quote_divided_flag', 'N'),
+            'bid_quote_divided_flag': qf.get('bid_quote_divided_flag', 'N'),
+            'ofr_quote_divided_flag': qf.get('ofr_quote_divided_flag', 'N'),
+            'oco_flag': qf.get('oco_flag', '0'),
+            'private_quote': qf.get('private_quote', 'N'),
+            'on_behalf_of_comp_id': qf.get('on_behalf_of_comp_id', ''),
             'valuation_cnbd': qf.get('valuation_cnbd'),
             'coupon_pct': qf.get('coupon_pct'),
             'discount_pct': qf.get('discount_pct'),
             'eligibility': qf.get('eligibility') or '',
             'broker_raw': qf.get('broker_raw') or '',
             'settlement_raw': qf.get('settlement_raw') or '',
+            'clear_speed': qf.get('clear_speed') or '',
+            'settl_type': qf.get('settl_type') or '',
+            'settl_date': qf.get('settl_date') or '',
             'delivery_date': qf.get('delivery_date') or '',
             'delivery_date_cn': qf.get('delivery_date_cn') or '',
             'delivery_date_full_cn': qf.get('delivery_date_full_cn') or '',
@@ -1819,16 +1942,32 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
     active_inquiries_view = []
     for inq in cur_inqs:
         inf = inq.get('fields') if isinstance(inq.get('fields'), dict) else {}
+        i_code = inf.get('bond_code') or ''
+        i_mkt = inf.get('market') or ''
+        i_sec_id = inf.get('security_id') or (f'{i_code}.{i_mkt}' if (i_code and i_mkt and '.' not in str(i_code)) else i_code)
         active_inquiries_view.append({
             'inquiry_id': inq.get('inquiry_id') or '',
             'parent_fuzzy_inquiry_id': inq.get('parent_fuzzy_inquiry_id') or '',
             'status': inq.get('status') or '',
             'version': inq.get('version', 1),
-            'bond_code': inf.get('bond_code') or '',
-            'market': inf.get('market') or '',
-            'bond_name': inf.get('bond_name') or '',
+            'security_id': i_sec_id or '',
+            'bond_code': i_code,
+            'market': i_mkt,
+            'bond_name': inf.get('symbol') or inf.get('bond_name') or '',
+            'tenor_raw': inf.get('tenor_raw') or '',
             'our_direction': inf.get('our_direction') or '',
             'our_direction_cn': inf.get('our_direction_cn') or '',
+            'side_code': inf.get('side_code') or '',
+            'price_type': inf.get('price_type') or '3',
+            'our_price_str': inf.get('our_price_str') or '',
+            'net_price': inf.get('net_price'),
+            'full_price': inf.get('full_price'),
+            'yield_type': inf.get('yield_type') or 'MATURITY',
+            'bargain_flag': inf.get('bargain_flag', '0'),
+            'quote_divided_flag': inf.get('quote_divided_flag', 'N'),
+            'oco_flag': inf.get('oco_flag', '0'),
+            'private_quote': inf.get('private_quote', 'N'),
+            'on_behalf_of_comp_id': inf.get('on_behalf_of_comp_id', ''),
             'bid_yield_pct': inf.get('bid_yield_pct'),
             'bid_volume_wan': inf.get('bid_volume_wan'),
             'ofr_yield_pct': inf.get('ofr_yield_pct'),
@@ -1838,15 +1977,52 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
             'filled_volume_wan': inf.get('filled_volume_wan'),
             'our_account_raw': inf.get('our_account_raw') or '',
             'settlement_raw': inf.get('settlement_raw') or '',
+            'settl_type': inf.get('settl_type') or '',
+            'settl_date': inf.get('settl_date') or '',
             'exercise_flag': inf.get('exercise_flag') or '',
             'delivery_date': inf.get('delivery_date') or '',
             'delivery_date_cn': inf.get('delivery_date_cn') or '',
             'delivery_date_full_cn': inf.get('delivery_date_full_cn') or '',
+            'updated_message_id': inq.get('updated_message_id') or '',
         })
+
+    # 提取本条消息涉及的所有债券上下文标签（供前端像 xunjia-agent Monitor 屏一样做消息气泡识券标签与点击聚焦过滤）
+    msg_bond_contexts = []
+    seen_bkeys: set[str] = set()
+
+    def _add_bctx(sec_id_v: str, code_v: str, name_v: str, kind_v: str, ref_id: str = '') -> None:
+        bkey = (sec_id_v or code_v or name_v or '').strip()
+        if not bkey or bkey in seen_bkeys:
+            return
+        seen_bkeys.add(bkey)
+        msg_bond_contexts.append({
+            'bond_key': bkey,
+            'security_id': sec_id_v,
+            'bond_code': code_v,
+            'bond_name': name_v or sec_id_v or code_v,
+            'kind': kind_v,
+            'ref_id': ref_id,
+        })
+
+    for d_it in deal_list_view:
+        _add_bctx(d_it.get('security_id') or '', d_it.get('bond_code') or '', d_it.get('bond_name') or '', 'deal', d_it.get('deal_id') or '')
+    for tid in (analysis.get('target_inquiry_ids') or []):
+        if tid in all_inqs:
+            inf_t = all_inqs[tid].get('fields') or {}
+            c_t = inf_t.get('bond_code') or ''
+            m_t = inf_t.get('market') or ''
+            s_t = inf_t.get('security_id') or (f'{c_t}.{m_t}' if (c_t and m_t and '.' not in str(c_t)) else c_t)
+            _add_bctx(s_t, c_t, inf_t.get('symbol') or inf_t.get('bond_name') or '', 'inquiry', str(tid))
+    for q_it in batch_quotes_view:
+        _add_bctx(q_it.get('security_id') or '', q_it.get('bond_code') or '', q_it.get('bond_name') or '', 'quote', q_it.get('quote_id') or '')
+
+    send_time_ms = int(message.get('send_time_ms') or format_epoch_ms(message.get('message_time')))
 
     return {
         'domain': 'spot_bond',
         'message_id': message.get('message_id') or '',
+        'message_time': message.get('message_time') or '',
+        'send_time_ms': send_time_ms,
         'conversation_id': message.get('conversation_id') or '',
         'message_direction': message.get('message_direction') or 'sent',
         'role_label': '我方' if message.get('message_direction') != 'received' else '对手方',
@@ -1884,6 +2060,8 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         'is_deal': is_deal,
         'is_match_pending': is_match_pending,
         'deal_info': deal_info,
+        'deal_list': deal_list_view,
+        'message_bond_contexts': msg_bond_contexts,
         'shorthands': analysis.get('shorthand_recognitions') or [],
         'amendments': result.get('amendment_results') or [],
         'batch_quotes': [
@@ -2055,7 +2233,12 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
             'evidence_text': q.get('evidence_text') or '',
         })
 
-    # 格式化验券/对券与质押债券清单
+    # 格式化验券/对券与质押债券清单（附加模糊匹配的交易对手与本方/对手产品户识别结果）
+    es_slots = (es_entities or {}).get('slots') or {}
+    our_acc_ent = es_slots.get('our_account') or (es_entities or {}).get('our_account_entity')
+    cp_acc_ent = es_slots.get('counterparty_account') or (es_entities or {}).get('counterparty_account_entity')
+    cp_inst_ent = es_slots.get('counterparty_institution') or (es_entities or {}).get('counterparty_institution_entity')
+
     col_source = msg_items if any(x.get('kind') in ('COLLATERAL_REQUEST', 'COLLATERAL_RESULT', 'BOND_LIST') for x in msg_items) else collaterals
     money_collaterals_view = []
     for c_idx, c_rec in enumerate(collaterals or col_source, 1):
@@ -2088,11 +2271,51 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
             'kind': kind_code,
             'kind_cn': MONEY_INTENT_LABELS_CN.get(kind_code, kind_code),
             'extraction_status': c_rec.get('extraction_status') or 'parsed',
-            'tenor': c_rec.get('tenor') or '',
-            'borrower_account_raw': c_rec.get('borrower_account_raw') or '',
-            'lender_account_raw': c_rec.get('lender_account_raw') or '',
+            'tenor': c_rec.get('tenor') or tenor,
+            'borrower_account_raw': c_rec.get('borrower_account_raw') or (ff.get('our_account_raw') if fund_dir == '借' else ff.get('counterparty_account_raw')) or '',
+            'lender_account_raw': c_rec.get('lender_account_raw') or (ff.get('our_account_raw') if fund_dir == '出' else ff.get('counterparty_account_raw')) or '',
+            'our_account_raw': ff.get('our_account_raw') or '',
+            'our_account_entity': our_acc_ent,
+            'counterparty_account_raw': ff.get('counterparty_account_raw') or '',
+            'counterparty_account_entity': cp_acc_ent,
+            'counterparty_institution_raw': ff.get('counterparty_institution_raw') or message.get('counterparty_name') or '',
+            'counterparty_institution_entity': cp_inst_ent,
             'evidence_text': c_rec.get('evidence_text') or '',
             'bond_items': bonds_out,
+        })
+
+    # 格式化资金独立成交要素列表（rd-...，附加模糊匹配的交易对手机构与本方/对手产品户识别结果）
+    repo_deals_view = []
+    all_state_deals = ((result.get('state') or {}).get('deals') or [])
+    cur_turn_deals = [d for d in (result.get('deal_results') or []) if isinstance(d, dict)]
+    deals_for_view = cur_turn_deals if cur_turn_deals else [d for d in all_state_deals if isinstance(d, dict) and d.get('status') == 'confirmed']
+    col_bond_entities = [b['es_entity'] for c in money_collaterals_view for b in c['bond_items'] if b.get('es_entity')]
+    for d_idx, d_rec in enumerate(deals_for_view, 1):
+        df = d_rec.get('fields') or {}
+        d_fdir = df.get('funding_direction') or ''
+        d_hdir = df.get('huaxia_repo_direction') or ('正回购' if d_fdir == '借' else ('逆回购' if d_fdir == '出' else ''))
+        repo_deals_view.append({
+            'seq_no': d_idx,
+            'deal_id': d_rec.get('deal_id') or '',
+            'inquiry_id': d_rec.get('inquiry_id') or '',
+            'version': d_rec.get('version', 1),
+            'status': d_rec.get('status') or 'confirmed',
+            'is_current_turn': d_rec in cur_turn_deals,
+            'confirmation_stage': d_rec.get('confirmation_stage') or 'terms_confirmed',
+            'huaxia_repo_direction': d_hdir,
+            'funding_direction': d_fdir,
+            'tenor': df.get('tenor') or '',
+            'rate_pct': df.get('rate_pct'),
+            'amount_wan': df.get('amount_wan'),
+            'settlement_speed': df.get('settlement_speed') or 'T+0',
+            'collateral_summary': df.get('collateral_summary') or '',
+            'our_account_raw': df.get('our_account_raw') or '',
+            'our_account_entity': our_acc_ent,
+            'counterparty_account_raw': df.get('counterparty_account_raw') or '',
+            'counterparty_account_entity': cp_acc_ent,
+            'counterparty_institution_raw': df.get('counterparty_institution_raw') or message.get('counterparty_name') or '',
+            'counterparty_institution_entity': cp_inst_ent,
+            'collateral_bond_entities': col_bond_entities,
         })
 
     # 格式化要素修改记录（统一提取新旧值对照）
@@ -2167,9 +2390,13 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
                 issues_out.append(iss)
     pending_q = (result.get('state') or {}).get('pending_question')
 
+    send_time_ms = int(message.get('send_time_ms') or format_epoch_ms(message.get('message_time')))
+
     return {
         'domain': 'money_market',
         'message_id': message.get('message_id') or '',
+        'message_time': message.get('message_time') or '',
+        'send_time_ms': send_time_ms,
         'conversation_id': message.get('conversation_id') or '',
         'message_direction': message.get('message_direction') or 'sent',
         'role_label': '我方' if message.get('message_direction') != 'received' else '对手方',
@@ -2213,9 +2440,11 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
         'money_quotes': money_quotes_view,
         'money_collaterals': money_collaterals_view,
         'money_amendments': money_amendments_view,
-        'our_account_entity': ((es_entities or {}).get('slots') or {}).get('our_account'),
-        'counterparty_account_entity': ((es_entities or {}).get('slots') or {}).get('counterparty_account'),
-        'counterparty_institution_entity': ((es_entities or {}).get('slots') or {}).get('counterparty_institution'),
+        'repo_deals': repo_deals_view,
+        'fuzzy_recognitions': result.get('fuzzy_entity_recognitions') or {},
+        'our_account_entity': our_acc_ent,
+        'counterparty_account_entity': cp_acc_ent,
+        'counterparty_institution_entity': cp_inst_ent,
         'es_entities': {
             'driver': (es_entities or {}).get('driver', 'es-local-index'),
             'es_index': (es_entities or {}).get('es_index', ''),
@@ -2735,11 +2964,11 @@ class ThreeRouteDownstreamPusher:
         return deliveries
 
     def deliver_outbox_item(self, item: dict) -> dict:
-        """供后台 Outbox 退避重试线程或手工重推接口对单条 Outbox 记录执行投递。"""
+        """供后台 Outbox 退避重试线程或手工重推接口对单条 Outbox 记录执行投递（保持 payload 零篡改）。"""
         route = item['route']
         target_url = item.get('raw_target_url') or self._resolve_route_url(route) or ''
-        payload = dict(item['payload'])
-        payload['pushed_at'] = utc_now_iso()
+        payload = item['payload']
+        now_pushed = utc_now_iso()
         prior_attempts = int(item.get('attempts') or 0)
         if not target_url:
             rec = {
@@ -2747,7 +2976,7 @@ class ThreeRouteDownstreamPusher:
                 'raw_target_url': '',
                 'target_url': '(未配置外部URL，仍处于 dry-run 待绑定状态)',
                 'status': 'recorded_dry_run',
-                'pushed_at': payload['pushed_at'],
+                'pushed_at': now_pushed,
                 'payload': payload,
             }
             if self.db_store is not None:
@@ -2771,7 +3000,7 @@ class ThreeRouteDownstreamPusher:
             'max_attempts': self.max_attempts,
             'error': err_msg,
             'elapsed_ms': elapsed_ms,
-            'pushed_at': payload['pushed_at'],
+            'pushed_at': now_pushed,
             'payload': payload,
             'ack': ack_body,
         }
@@ -2893,6 +3122,9 @@ class SessionEngineHub:
         pusher: ThreeRouteDownstreamPusher | None = None,
         es_service: EsFuzzyService | None = None,
         db_store: UnifiedRelationalStore | None = None,
+        mq_publisher: MqQueuePublisher | None = None,
+        ws_hub: MqWebSocketStreamHub | None = None,
+        kafka_bootstrap_servers: str | None = None,
         source_auth: SourceAuthRegistry | None = None,
         qidian_ingest_mode: str = 'sync',
         upstream_webhook_secret: str | None = None,
@@ -2906,7 +3138,6 @@ class SessionEngineHub:
         spot_parser_driver=None,
         repo_engine_driver: str | None = None,
         repo_parser_driver=None,
-        mq_publisher=None,
         parser_router: ParserMasterRouter | None = None,
     ) -> None:
         self.logger = logger or logging.getLogger('huaxia.msg_receiver')
@@ -2928,6 +3159,32 @@ class SessionEngineHub:
             sync_dir=default_samples if default_samples.is_dir() else None,
             index_schema_path=_resolve_entity_index_schema_path(),
         )
+        eff_kafka = (
+            kafka_bootstrap_servers
+            if kafka_bootstrap_servers is not None
+            else os.environ.get('KAFKA_BOOTSTRAP_SERVERS', '')
+        ).strip()
+        self.ws_hub = ws_hub or MqWebSocketStreamHub(
+            kafka_bootstrap_servers=eff_kafka,
+            auto_start_consumer=bool(eff_kafka),
+            logger=self.logger,
+        )
+        self.mq_publisher = mq_publisher or MqQueuePublisher(
+            db_store=self.db_store,
+            spool_path=(journal_path.parent / 'mq_outbox.jsonl') if journal_path is not None else None,
+            kafka_bootstrap_servers=eff_kafka,
+            ws_hub=self.ws_hub,
+        )
+        if self.db_store is not None and getattr(self.mq_publisher, 'db_store', None) is None:
+            self.mq_publisher.db_store = self.db_store
+        if getattr(self.mq_publisher, 'ws_hub', None) is None and hasattr(self.mq_publisher, 'ws_hub'):
+            self.mq_publisher.ws_hub = self.ws_hub
+        self.bond_pipeline = self._init_domain_pipeline(BondPipeline, self.es_service)
+        self.repo_pipeline = self._init_domain_pipeline(RepoPipeline, self.es_service)
+        self._llm_policy: dict[str, str] = {
+            k: 'assist' if True else 'off'
+            for k in ('residual_slots', 'speech_act', 'quote_residual', 'vision', 'review')
+        }
         self.journal_path = journal_path
         if media_store is None:
             raw_media = (os.environ.get('MSG_RECEIVER_MEDIA_DIR') or '').strip()
@@ -2996,13 +3253,8 @@ class SessionEngineHub:
         if self.repo_engine_driver == 'repo_parser' and self.repo_parser_driver is None:
             from huaxia.repo_parser import build_repo_parser_driver
             self.repo_parser_driver = build_repo_parser_driver()
-
-        if mq_publisher is None:
-            from huaxia.mq_publisher import MqStagingPublisher
-            mq_publisher = MqStagingPublisher(db_store=self.db_store)
-        elif self.db_store is not None and getattr(mq_publisher, 'db_store', None) is None:
-            mq_publisher.db_store = self.db_store
-        self.mq_publisher = mq_publisher
+        if not self.llm_enabled:
+            self._llm_policy = {k: 'off' for k in self._llm_policy}
 
         self.engine_mode = _normalize_mode(engine_mode, 'auto')
         self._workflow_cfg = {
@@ -3037,6 +3289,8 @@ class SessionEngineHub:
         self._qidian_status: OrderedDict[str, dict] = OrderedDict()
         self._im_session_barriers: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
         self._im_inline_held: dict[tuple[str, str], list[tuple[int, int, str, str, dict]]] = {}
+        self._repo_raw_msg_lock = threading.Lock()
+        self._repo_raw_msg_emitted: OrderedDict[tuple[str, str], bool] = OrderedDict()
         self._metrics_lock = threading.Lock()
         self._active_sessions = 0
         self._peak_parallel_sessions = 0
@@ -3058,19 +3312,68 @@ class SessionEngineHub:
         if self.db_store is not None and start_background_workers:
             self._bg_coordinator.start()
 
+    @staticmethod
+    def _init_domain_pipeline(cls, fuzzy_service: EsFuzzyService):
+        try:
+            params = inspect.signature(cls.__init__).parameters
+            if 'fuzzy_service' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                pipe = cls(fuzzy_service=fuzzy_service)
+            else:
+                pipe = cls()
+        except Exception:
+            pipe = cls()
+        if not hasattr(pipe, 'fuzzy_service') or getattr(pipe, 'fuzzy_service', None) is None:
+            try:
+                pipe.fuzzy_service = fuzzy_service
+            except Exception:
+                pass
+        return pipe
+
+    def get_llm_policy(self) -> dict:
+        if getattr(self, 'spot_parser_driver', None) is not None and hasattr(self.spot_parser_driver, 'get_llm_policy'):
+            return self.spot_parser_driver.get_llm_policy()
+        if getattr(self, 'bond_pipeline', None) is not None and hasattr(self.bond_pipeline, 'get_llm_policy'):
+            return self.bond_pipeline.get_llm_policy()
+        with self._config_lock:
+            return {'llm_enabled': self.llm_enabled, 'flows': dict(self._llm_policy)}
+
+    def set_llm_policy(self, policy: dict | str, *, actor: str = '', reason: str = '') -> dict:
+        if getattr(self, 'spot_parser_driver', None) is not None and hasattr(self.spot_parser_driver, 'set_llm_policy'):
+            try:
+                return self.spot_parser_driver.set_llm_policy(policy, actor=actor, reason=reason)
+            except TypeError:
+                return self.spot_parser_driver.set_llm_policy(policy)
+        if getattr(self, 'bond_pipeline', None) is not None and hasattr(self.bond_pipeline, 'set_llm_policy'):
+            try:
+                return self.bond_pipeline.set_llm_policy(policy, actor=actor, reason=reason)
+            except TypeError:
+                return self.bond_pipeline.set_llm_policy(policy)
+        with self._config_lock:
+            if isinstance(policy, str):
+                mode = policy.strip().lower()
+                for k in self._llm_policy:
+                    self._llm_policy[k] = mode
+            elif isinstance(policy, dict):
+                src = policy.get('flows') if isinstance(policy.get('flows'), dict) else policy
+                for k, v in src.items():
+                    if k in self._llm_policy and isinstance(v, str):
+                        self._llm_policy[k] = v.strip().lower()
+            return {'llm_enabled': self.llm_enabled, 'flows': dict(self._llm_policy)}
+
     def close(self) -> None:
         self._bg_coordinator.stop()
         self._dispatcher.close()
-        if getattr(self, 'spot_parser_driver', None) is not None and hasattr(self.spot_parser_driver, 'close'):
-            try:
-                self.spot_parser_driver.close()
-            except Exception:
-                pass
-        if getattr(self, 'repo_parser_driver', None) is not None and hasattr(self.repo_parser_driver, 'close'):
-            try:
-                self.repo_parser_driver.close()
-            except Exception:
-                pass
+        for attr_name in ('spot_parser_driver', 'repo_parser_driver', 'bond_pipeline', 'repo_pipeline'):
+            drv_obj = getattr(self, attr_name, None)
+            if drv_obj is not None and hasattr(drv_obj, 'close'):
+                try:
+                    drv_obj.close()
+                except Exception:
+                    pass
+        if getattr(self, 'ws_hub', None) is not None:
+            self.ws_hub.stop()
+        if getattr(self, 'mq_publisher', None) is not None and hasattr(self.mq_publisher, 'close'):
+            self.mq_publisher.close()
         if self.db_store is not None:
             self.db_store.close()
 
@@ -3109,8 +3412,167 @@ class SessionEngineHub:
                 if isinstance(saved_wf, dict) and 'llm_enabled' in saved_wf:
                     self.llm_enabled = _parse_bool_flag(saved_wf.get('llm_enabled'), self.llm_enabled)
                     self._rebuild_workflow_runtimes()
+            saved_mdm = self.db_store.load_config('master_data_fuzzy_config')
+            if isinstance(saved_mdm, dict):
+                es_upd_params = inspect.signature(self.es_service.update_config).parameters
+                if 'source_mode' in es_upd_params:
+                    self.es_service.update_config(
+                        source_mode=saved_mdm.get('source_mode'),
+                        master_db=saved_mdm.get('master_db'),
+                    )
         except Exception:
             self.logger.exception('[DB] failed to restore persisted runtime configs')
+
+    def emit_repo_raw_message_once(
+        self,
+        raw_input: dict,
+        *,
+        session_id: str,
+        session_epoch: str = '',
+        seq_hint: int = 1,
+    ) -> list[dict]:
+        """向 `huaxia.repo.message` 即收即写采集端原始消息与引用段：
+        - 心跳/通知/请求自动忽略；
+        - 同一会话内同一 `message_id` 只下发一次；
+        - 附件只保留 `file_id`，绝不下发文件字节；无业务对象同样下发。
+        """
+        item = build_repo_raw_message_mq_item(
+            raw_input,
+            session_id=session_id,
+            session_epoch=session_epoch,
+            message_seq_default=seq_hint,
+        )
+        if item is None:
+            return []
+        mid = str(item.get('message_id') or '').strip()
+        dedup_key = (str(session_id), mid)
+        with self._repo_raw_msg_lock:
+            if dedup_key in self._repo_raw_msg_emitted:
+                return []
+            self._put_lru(self._repo_raw_msg_emitted, dedup_key, True, 20_000)
+        return self.mq_publisher.enqueue_prebuilt_messages(
+            domain='money_market',
+            session_id=session_id,
+            session_epoch=session_epoch,
+            turn_no=max(1, int(seq_hint)),
+            mq_messages=[item],
+        )
+
+    def receive_collector_raw_message(
+        self,
+        body: dict,
+        *,
+        authed_source_id: str | None = None,
+        parse: bool = True,
+    ) -> tuple[int, dict]:
+        """标准采集端 `POST /v1/messages` 入口（兼容 OneBot/QTrade 消息段 `reply` / `text` / `image` / `file`）：
+        1. 心跳 (`meta_event` / `heartbeat`)、通知 (`notice`)、请求 (`request`) 直接返回 200 并不写入 Kafka；
+        2. 原始对话消息收下后**立即**写入 `huaxia.repo.message`（不等解析完成，同一会话同一 `message_id` 只下发一次）；
+        3. 若 `parse=True` 且包含文本或可解析内容，同步执行资金（或席位绑定业务域）解析并将业务对象写入对应 Topic。
+        """
+        if not isinstance(body, dict):
+            return 422, {'error': 'MESSAGE_OBJECT_REQUIRED'}
+        post_type = str(body.get('post_type') or 'message').strip().lower()
+        if post_type in ('meta_event', 'heartbeat', 'lifecycle', 'notice', 'request'):
+            return 200, {
+                'accepted': True,
+                'ignored': True,
+                'post_type': post_type,
+                'reason': f'non_message_post_type:{post_type}',
+            }
+
+        mid = str(body.get('message_id') or '').strip()
+        if not mid:
+            return 422, {'error': 'MESSAGE_ID_REQUIRED'}
+
+        self_id = str(body.get('self_id') or body.get('source_account_id') or '华夏资金交易员').strip()
+        user_id = str(body.get('user_id') or body.get('sender_id') or '对手方资金台').strip()
+        is_sent = (post_type == 'message_sent') or (str(body.get('message_direction') or '').lower() == 'sent')
+        msg_type = 'group' if str(body.get('message_type') or '').lower() == 'group' else 'private'
+        peer_id = str(body.get('group_id') if msg_type == 'group' else (body.get('target_id') or user_id or '对手方')).strip()
+        sess_id = str(body.get('session_id') or body.get('conversation_id') or f'{self_id}-{peer_id}').strip()
+        dom = self.source_auth.resolve_domain(
+            source_id=authed_source_id or str(body.get('source_id') or ''),
+            source_account_id=self_id,
+            explicit_domain=body.get('domain'),
+            fallback_domain='money_market',
+        )
+        seq_val = body.get('message_seq')
+        seq_int = int(seq_val) if isinstance(seq_val, int) and not isinstance(seq_val, bool) else 1
+
+        raw_deliveries: list[dict] = []
+        if dom == 'money_market':
+            raw_deliveries = self.emit_repo_raw_message_once(
+                body,
+                session_id=sess_id,
+                seq_hint=seq_int,
+            )
+
+        text_parts: list[str] = []
+        reply_id = ''
+        reply_ref: dict | None = None
+        segs = body.get('message')
+        if isinstance(segs, list):
+            for seg in segs:
+                if not isinstance(seg, dict):
+                    continue
+                st = str(seg.get('type') or '').lower()
+                sd = seg.get('data') if isinstance(seg.get('data'), dict) else {}
+                if st == 'reply' and sd.get('id'):
+                    reply_id = str(sd['id']).strip()
+                    reply_ref = {
+                        'status': 'resolved',
+                        'message_id': reply_id,
+                        'text': str(sd.get('text') or ''),
+                        'time': sd.get('time'),
+                        'sender_id': str(sd.get('user_id') or ''),
+                    }
+                elif st == 'text':
+                    t_s = str(sd.get('text') or '')
+                    if t_s:
+                        text_parts.append(t_s)
+        elif isinstance(segs, str):
+            text_parts.append(segs)
+        if body.get('raw_text') and not text_parts:
+            text_parts.append(str(body['raw_text']))
+
+        joined_text = '\n'.join(p for p in text_parts if p).strip()
+        parse_turn = None
+        if parse and joined_text:
+            sender_obj = body.get('sender') if isinstance(body.get('sender'), dict) else {}
+            peer_nick = str(sender_obj.get('card') or sender_obj.get('nickname') or peer_id).strip()
+            parse_payload: dict = {
+                'domain': dom,
+                'session_id': sess_id,
+                'conversation_id': sess_id,
+                'conversation_type': 'group' if msg_type == 'group' else 'single',
+                'message_id': mid,
+                'our_party': self_id,
+                'counterparty': peer_id if is_sent else peer_nick,
+                'sender_id': user_id,
+                'message_direction': 'sent' if is_sent else 'received',
+                'time': body.get('time'),
+                'source_sequence': seq_int,
+                'raw_text': joined_text,
+            }
+            if reply_id:
+                parse_payload['reply_to_message_id'] = reply_id
+            if reply_ref:
+                parse_payload['reply_reference'] = reply_ref
+            parse_turn = self.parse_message(parse_payload)
+
+        return 200, {
+            'accepted': True,
+            'ignored': False,
+            'duplicate': bool(dom == 'money_market' and len(raw_deliveries) == 0),
+            'domain': dom,
+            'session_id': sess_id,
+            'message_id': mid,
+            'raw_message_emitted': len(raw_deliveries) > 0,
+            'raw_mq_published': len(raw_deliveries),
+            'parsed': parse_turn is not None,
+            'turn': parse_turn,
+        }
 
     def _bg_claim_and_parse_one(self, lock: threading.Lock, active_sessions: set[str]) -> bool:
         if self.db_store is None:
@@ -3599,7 +4061,19 @@ class SessionEngineHub:
             imgs_present = False
 
         mid = str(payload.get('message_id') or f'{domain}-{uuid.uuid4().hex[:12]}').strip()
-        msg_time = str(payload.get('message_time') or cst_now_iso()).strip()
+        raw_send_ts = payload.get('sendTime')
+        if raw_send_ts is None:
+            raw_send_ts = payload.get('send_time')
+        if raw_send_ts is None:
+            raw_send_ts = payload.get('time')
+        if payload.get('message_time'):
+            msg_time = str(payload['message_time']).strip()
+        elif raw_send_ts is not None and str(raw_send_ts).strip() != '':
+            dt_send = parse_message_datetime(raw_send_ts)
+            msg_time = dt_send.isoformat(timespec='milliseconds')
+        else:
+            msg_time = cst_now_iso()
+        send_time_ms = format_epoch_ms(raw_send_ts if (raw_send_ts is not None and not payload.get('message_time')) else msg_time)
         sender_name = our_party if direction == 'sent' else counterparty
         sender_id = str(payload.get('sender_id') or '').strip() or sender_name
 
@@ -3614,6 +4088,7 @@ class SessionEngineHub:
             'counterparty_name': counterparty,
             'message_direction': direction,
             'message_time': msg_time,
+            'send_time_ms': send_time_ms,
             'content_type': raw_ctype,
             'raw_text': raw_text,
             'source_text_complete': True,
@@ -3622,8 +4097,8 @@ class SessionEngineHub:
             msg['images_present'] = bool(imgs_present)
         if payload.get('ocr_output'):
             msg['ocr_output'] = str(payload['ocr_output'])
-        if payload.get('reply_to_message_id'):
-            msg['reply_to_message_id'] = str(payload['reply_to_message_id']).strip()
+        if payload.get('reply_to_message_id') or payload.get('replyToMessageId'):
+            msg['reply_to_message_id'] = str(payload.get('reply_to_message_id') or payload.get('replyToMessageId')).strip()
         if payload.get('reply_reference') is not None:
             msg['reply_reference'] = payload['reply_reference']
         snap = payload.get('reply_snapshot')
@@ -3722,10 +4197,11 @@ class SessionEngineHub:
             if image_paths and isinstance(image_paths[0], dict) and image_paths[0].get('bytes') and 'image_bytes' not in msg_for_parser:
                 msg_for_parser['image_bytes'] = image_paths[0]['bytes']
             mp_resp = sp_driver.parse(msg_for_parser, prev_state or {}, history[-16:], options=opts or None)
-            trace = dict(mp_resp.parser_trace or {})
+            raw_pt = getattr(mp_resp, 'parser_trace', None)
+            trace = raw_pt.to_dict() if hasattr(raw_pt, 'to_dict') else dict(raw_pt or {})
             flags = [f if isinstance(f, dict) else f.to_dict() for f in (mp_resp.review_flags or [])]
             rev_status = 'pending' if getattr(mp_resp, 'review_pending', False) else ('flagged' if flags else '')
-            if hasattr(mp_resp, 'engine_out'):
+            if hasattr(mp_resp, 'engine_out') and isinstance(mp_resp.engine_out, dict):
                 engine_out = dict(mp_resp.engine_out)
                 exec_tag = str(getattr(mp_resp, 'exec_tag', '') or f"msg-parser:{trace.get('driver', 'embedded')}:{trace.get('rule_version', 'spot-rules-2.0')}")
             else:
@@ -3733,7 +4209,7 @@ class SessionEngineHub:
                 engine_out['state'] = mp_resp.state
                 drv_mode = str(trace.get('driver') or getattr(sp_driver, 'mode', 'embedded'))
                 rule_ver = str(trace.get('rule_version') or 'spot-rules-2.0')
-                exec_tag = f'msg-parser:{drv_mode}:{rule_ver}'
+                exec_tag = str(getattr(mp_resp, 'exec_tag', '') or f'msg-parser:{drv_mode}:{rule_ver}')
             self._tls.last_parser_meta = {
                 'service': 'bond_parser',
                 'parser_trace': trace,
@@ -3741,6 +4217,8 @@ class SessionEngineHub:
                 'review_status': rev_status,
                 'fast_path': bool(trace.get('fast_path', True)),
                 'business_rows': getattr(mp_resp, 'business_rows', None),
+                'mq_messages': getattr(mp_resp, 'mq_messages', None),
+                'es_resolved': getattr(mp_resp, 'es_resolved', None),
             }
             return engine_out, exec_tag
 
@@ -3785,14 +4263,15 @@ class SessionEngineHub:
                 self.repo_parser_driver = rp_driver
             opts = {'llm_enabled': bool(eff_llm)}
             rp_resp = rp_driver.parse(message, prev_state or {}, history[-16:], options=opts)
-            trace = dict(rp_resp.parser_trace or {})
+            raw_rpt = getattr(rp_resp, 'parser_trace', None)
+            trace = raw_rpt.to_dict() if hasattr(raw_rpt, 'to_dict') else dict(raw_rpt or {})
             flags = [f if isinstance(f, dict) else f.to_dict() for f in (rp_resp.review_flags or [])]
             rev_status = 'flagged' if flags else ''
             engine_out = dict(rp_resp.result)
             engine_out['state'] = rp_resp.state
             drv_mode = str(trace.get('driver') or getattr(rp_driver, 'mode', 'embedded'))
             rule_ver = str(trace.get('rule_version') or 'repo-rules-2.0')
-            exec_tag = f'repo-parser:{drv_mode}:{rule_ver}'
+            exec_tag = str(getattr(rp_resp, 'exec_tag', '') or f'repo-parser:{drv_mode}:{rule_ver}')
             self._tls.last_parser_meta = {
                 'service': 'repo_parser',
                 'parser_trace': trace,
@@ -3800,6 +4279,8 @@ class SessionEngineHub:
                 'review_status': rev_status,
                 'fast_path': bool(trace.get('fast_path', True)),
                 'business_rows': getattr(rp_resp, 'business_rows', None),
+                'mq_messages': getattr(rp_resp, 'mq_messages', None),
+                'es_resolved': getattr(rp_resp, 'es_resolved', None),
             }
             return engine_out, exec_tag
 
@@ -3885,10 +4366,34 @@ class SessionEngineHub:
                     active_now,
                     message['raw_text'][:100],
                 )
+                sess_epoch = sess.get('session_epoch') or ''
+                raw_mq_deliveries: list[dict] = []
+                prebuilt_mq_msgs: list[dict] = []
+                b_rows_pre: list[dict] | None = None
+                es_resolved: dict = {}
+
+                if domain == 'money_market':
+                    # 资金消息：确保原始消息与消息引用先行写入 `huaxia.repo.message`（同一会话同一 message_id 幂等只发一次）
+                    raw_in_for_mq = {**payload, **message}
+                    im_sub = payload.get('im') if isinstance(payload.get('im'), dict) else None
+                    if im_sub and im_sub.get('message_id'):
+                        raw_in_for_mq['message_id'] = str(im_sub['message_id'])
+                        rep_mid = str(raw_in_for_mq.get('reply_to_message_id') or '')
+                        sess_pref = f'{session_id}:'
+                        if rep_mid.startswith(sess_pref):
+                            raw_in_for_mq['reply_to_message_id'] = rep_mid[len(sess_pref):]
+                    raw_mq_deliveries = self.emit_repo_raw_message_once(
+                        raw_in_for_mq,
+                        session_id=session_id,
+                        session_epoch=sess_epoch,
+                        seq_hint=int(sess.get('total_turns', 0)) + 1,
+                    )
+
                 if message.get('content_type') == 'file':
                     # 只有语音/视频/文件：当前工作流不支持该格式，只留痕不解析、不报错
                     engine_out = _attachment_only_result(message, prev_state, message.get('attachments') or [])
                     exec_tag = 'attachment-only'
+                    b_rows_pre = []
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     self._annotate_im_message(sess, message, engine_out)
                     ui_view = (build_spot_ui_view if domain == 'spot_bond' else build_money_ui_view)(message, engine_out, elapsed_ms)
@@ -3913,11 +4418,61 @@ class SessionEngineHub:
                         llm_enabled_override=req_llm_override,
                     )
                     self._annotate_im_message(sess, message, engine_out)
-                    es_resolved = self.es_service.resolve_corpus_entities('spot_bond', message, engine_out)
-                    engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
+                    p_meta_spot = getattr(self._tls, 'last_parser_meta', None)
+                    is_sec_blocked_spot = engine_out.get('processing_status') == 'security_blocked'
+                    if self.spot_engine_driver == 'auto':
+                        if not is_sec_blocked_spot:
+                            engine_out = enrich_spot_result_with_quebee_fields(
+                                engine_out,
+                                message=message,
+                                fuzzy_service=self.es_service,
+                            )
+                        es_resolved = (
+                            p_meta_spot['es_resolved']
+                            if isinstance(p_meta_spot, dict) and isinstance(p_meta_spot.get('es_resolved'), dict)
+                            else self.es_service.resolve_corpus_entities('spot_bond', message, engine_out)
+                        )
+                        engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
+                        if not is_sec_blocked_spot:
+                            prebuilt_mq_msgs = (
+                                list(p_meta_spot['mq_messages'])
+                                if isinstance(p_meta_spot, dict) and p_meta_spot.get('mq_messages') is not None
+                                else build_quebee_mq_messages(
+                                    engine_out,
+                                    message=message,
+                                    session_id=session_id,
+                                    session_epoch=sess_epoch,
+                                )
+                            )
+                            engine_out['quebee_messages'] = [copy.deepcopy(m['payload']) for m in prebuilt_mq_msgs]
+                    else:
+                        es_resolved = (
+                            p_meta_spot['es_resolved']
+                            if isinstance(p_meta_spot, dict) and isinstance(p_meta_spot.get('es_resolved'), dict)
+                            else self.es_service.resolve_corpus_entities('spot_bond', message, engine_out)
+                        )
+                        engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
+                        if not is_sec_blocked_spot:
+                            if isinstance(p_meta_spot, dict) and p_meta_spot.get('mq_messages') is not None:
+                                prebuilt_mq_msgs = list(p_meta_spot['mq_messages'])
+                            else:
+                                enriched_copy = enrich_spot_result_with_quebee_fields(
+                                    engine_out,
+                                    message=message,
+                                    fuzzy_service=self.es_service,
+                                )
+                                prebuilt_mq_msgs = build_quebee_mq_messages(
+                                    enriched_copy,
+                                    message=message,
+                                    session_id=session_id,
+                                    session_epoch=sess_epoch,
+                                )
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     ui_view = build_spot_ui_view(message, engine_out, elapsed_ms, es_entities=es_resolved)
                 else:
+                    prev_deals_snap = copy.deepcopy((prev_state or {}).get('deals') or []) if isinstance(prev_state, dict) else []
+                    prev_deal_seq_snap = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
+                    prev_mq_ledger_snap = copy.deepcopy((prev_state or {}).get('_repo_mq_ledger') or {}) if isinstance(prev_state, dict) else {}
                     engine_out, exec_tag = self._run_money_engine(
                         message,
                         prev_state,
@@ -3927,8 +4482,59 @@ class SessionEngineHub:
                         llm_enabled_override=req_llm_override,
                     )
                     self._annotate_im_message(sess, message, engine_out)
-                    es_resolved = self.es_service.resolve_corpus_entities('money_market', message, engine_out)
-                    engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
+                    p_meta_repo = getattr(self._tls, 'last_parser_meta', None)
+                    is_sec_blocked_repo = engine_out.get('processing_status') == 'security_blocked'
+                    if (
+                        isinstance(p_meta_repo, dict)
+                        and p_meta_repo.get('mq_messages') is not None
+                        and isinstance(p_meta_repo.get('es_resolved'), dict)
+                    ):
+                        es_resolved = p_meta_repo['es_resolved']
+                        engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
+                        prebuilt_mq_msgs = list(p_meta_repo['mq_messages'])
+                        if p_meta_repo.get('business_rows') is not None:
+                            b_rows_pre = list(p_meta_repo['business_rows'])
+                    elif not is_sec_blocked_repo:
+                        engine_out, es_resolved = enrich_repo_result_with_fuzzy_entities(
+                            engine_out,
+                            message=message,
+                            fuzzy_service=self.es_service,
+                            prev_deals=prev_deals_snap,
+                            prev_deal_seq=prev_deal_seq_snap,
+                        )
+                        if prev_mq_ledger_snap and isinstance(engine_out.get('state'), dict) and '_repo_mq_ledger' not in engine_out['state']:
+                            engine_out['state']['_repo_mq_ledger'] = prev_mq_ledger_snap
+                        p_trace_tmp = p_meta_repo.get('parser_trace') if isinstance(p_meta_repo, dict) else None
+                        p_flags_tmp = p_meta_repo.get('review_flags') if isinstance(p_meta_repo, dict) else None
+                        fast_tmp = bool(p_meta_repo.get('fast_path', True)) if isinstance(p_meta_repo, dict) else (not str(exec_tag).startswith('dify-http:'))
+                        try:
+                            b_rows_pre = build_repo_business_rows(
+                                engine_out,
+                                message=message,
+                                parser_trace=p_trace_tmp or {'fast_path': fast_tmp},
+                                review_flags=p_flags_tmp,
+                                es_resolved=es_resolved,
+                            )
+                        except TypeError:
+                            b_rows_pre = build_repo_business_rows(
+                                engine_out,
+                                message=message,
+                                parser_trace=p_trace_tmp or {'fast_path': fast_tmp},
+                                review_flags=p_flags_tmp,
+                            )
+                        prebuilt_mq_msgs = build_repo_mq_messages(
+                            engine_out,
+                            message=message,
+                            session_id=session_id,
+                            session_epoch=sess_epoch,
+                            es_resolved=es_resolved,
+                            fuzzy_service=self.es_service,
+                            business_rows=b_rows_pre,
+                        )
+                        engine_out['repo_mq_messages'] = [copy.deepcopy(m['payload']) for m in prebuilt_mq_msgs]
+                    else:
+                        es_resolved = self.es_service.resolve_corpus_entities('money_market', message, engine_out)
+                        engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     ui_view = build_money_ui_view(message, engine_out, elapsed_ms, es_entities=es_resolved)
 
@@ -4003,10 +4609,11 @@ class SessionEngineHub:
                 if isinstance(p_trace, dict) and 'route_decision' not in p_trace:
                     p_trace = {**p_trace, 'route_decision': route_dec_obj}
 
-                if isinstance(p_meta, dict) and p_meta.get('business_rows') is not None:
+                if b_rows_pre is not None:
+                    b_rows = b_rows_pre
+                elif isinstance(p_meta, dict) and p_meta.get('business_rows') is not None:
                     b_rows = list(p_meta['business_rows'])
                 elif domain == 'spot_bond':
-                    from huaxia.bond_parser.business_view import build_bond_business_rows
                     b_rows = build_bond_business_rows(
                         engine_out,
                         message=message,
@@ -4015,13 +4622,21 @@ class SessionEngineHub:
                         fuzzy_service=self.es_service,
                     )
                 else:
-                    from huaxia.repo_parser.business_view import build_repo_business_rows
-                    b_rows = build_repo_business_rows(
-                        engine_out,
-                        message=message,
-                        parser_trace=p_trace or {'fast_path': fast_flag},
-                        review_flags=p_flags,
-                    )
+                    try:
+                        b_rows = build_repo_business_rows(
+                            engine_out,
+                            message=message,
+                            parser_trace=p_trace or {'fast_path': fast_flag},
+                            review_flags=p_flags,
+                            es_resolved=es_resolved,
+                        )
+                    except TypeError:
+                        b_rows = build_repo_business_rows(
+                            engine_out,
+                            message=message,
+                            parser_trace=p_trace or {'fast_path': fast_flag},
+                            review_flags=p_flags,
+                        )
 
                 route_payloads = self.pusher.build_route_payloads(
                     domain,
@@ -4107,6 +4722,16 @@ class SessionEngineHub:
                     turn_no=turn_no,
                     route_payloads=route_payloads,
                 )
+                mq_deliveries = [
+                    *raw_mq_deliveries,
+                    *self.mq_publisher.enqueue_prebuilt_messages(
+                        domain=domain,
+                        session_id=session_id,
+                        session_epoch=sess_epoch,
+                        turn_no=turn_no,
+                        mq_messages=prebuilt_mq_msgs,
+                    ),
+                ]
 
                 parser_digest = {
                     'service': 'bond_parser' if domain == 'spot_bond' else 'repo_parser',
@@ -4129,10 +4754,11 @@ class SessionEngineHub:
                     'execution_engine': exec_tag,
                     'message': message,
                     'ui_view': ui_view,
+                    'business_rows': b_rows,
                     'downstream_deliveries': deliveries,
+                    'mq_deliveries': mq_deliveries,
                     'engine_result': public_engine,
                     'parser': parser_digest,
-                    'business_rows': b_rows,
                     'risk_flags': list(p_flags or []),
                     'mq_event_id': mq_rec['event_id'] if mq_rec else '',
                 }
@@ -4508,6 +5134,10 @@ class SessionEngineHub:
         existed_db = False
         if self.db_store is not None:
             existed_db = self.db_store.reset_session(domain, session_id, new_epoch, purge=purge)
+        with self._repo_raw_msg_lock:
+            stale_keys = [k for k in self._repo_raw_msg_emitted if k[0] == session_id]
+            for sk in stale_keys:
+                self._repo_raw_msg_emitted.pop(sk, None)
         return existed_mem or existed_db
 
     def _resolve_im_domain(self, self_id: str) -> str:
@@ -4529,6 +5159,29 @@ class SessionEngineHub:
         ev = normalize_event(event)
         if ev['ignored']:
             return {'accepted': True, 'ignored': True, 'post_type': ev['post_type']}
+        if self.media_store is not None and ev['attachments'] and isinstance(event.get('message'), list):
+            media_segs = [
+                seg for seg in event['message']
+                if isinstance(seg, dict) and str(seg.get('type') or '').strip().lower() in ('image', 'record', 'video', 'file')
+            ]
+            for att_obj, seg_obj in zip(ev['attachments'], media_segs):
+                if att_obj.get('file_id'):
+                    continue
+                sd = seg_obj.get('data') if isinstance(seg_obj.get('data'), dict) else {}
+                b64_s = sd.get('data_base64')
+                if isinstance(b64_s, str) and b64_s.strip():
+                    try:
+                        raw_inline = base64.b64decode(b64_s.strip(), validate=True)
+                    except Exception:
+                        raw_inline = b''
+                    if raw_inline:
+                        up_in = parse_upload(
+                            'application/octet-stream',
+                            raw_inline,
+                            {'type': [str(att_obj.get('type') or 'file')], 'name': [str(att_obj.get('name') or '')]},
+                        )
+                        saved_in = self.media_store.save(up_in)
+                        att_obj['file_id'] = saved_in['file_id']
         body_cid = ev.get('collector_id')
         hdr_cid = (header_collector_id or '').strip() or None
         if authed_collector_id:
@@ -4539,6 +5192,15 @@ class SessionEngineHub:
             eff_cid = body_cid or hdr_cid or f"im:{ev['self_id']}"
         ev['collector_id'] = eff_cid
 
+        peer_route_label = ' '.join(
+            dict.fromkeys(
+                str(x).strip()
+                for x in (ev.get('peer_name'), ev.get('peer_id'), ev.get('self_name') or ev.get('self_id'))
+                if x and str(x).strip()
+            )
+        )
+        reply_txt_hint = str((ev.get('reply') or {}).get('text') or '').strip() if isinstance(ev.get('reply'), dict) else ''
+        route_raw_text = f"{ev['raw_text']}\n{reply_txt_hint}".strip() if reply_txt_hint else ev['raw_text']
         decision = self.decide_parser_route(
             explicit_parser=ev.get('target_parser'),
             explicit_domain=ev.get('domain'),
@@ -4551,8 +5213,8 @@ class SessionEngineHub:
             group_id=ev.get('group_id'),
             group_name=ev.get('group_name'),
             peer_id=ev.get('peer_id'),
-            peer_name=ev.get('peer_name'),
-            raw_text=ev['raw_text'],
+            peer_name=peer_route_label or ev.get('peer_name'),
+            raw_text=route_raw_text,
             fallback_domain=self.im_default_domain,
         )
         domain = decision.domain
@@ -4570,6 +5232,7 @@ class SessionEngineHub:
             'accepted': True,
             'ignored': False,
             'duplicate': False,
+            'raw_message_emitted': False,
             'status': 'queued',
             'collector_id': eff_cid,
             'self_id': ev['self_id'],
@@ -4651,6 +5314,13 @@ class SessionEngineHub:
             )
             ack['status'] = state
             ack['duplicate'] = state == 'duplicate'
+            if state != 'duplicate' and domain == 'money_market':
+                raw_dlvs = self.emit_repo_raw_message_once(
+                    event,
+                    session_id=ev['session_id'],
+                    seq_hint=ev['message_seq'],
+                )
+                ack['raw_message_emitted'] = len(raw_dlvs) > 0
             if state == 'queued':
                 self._bg_coordinator.parse_wakeup.notify_all()
             self.logger.info(
@@ -4659,6 +5329,7 @@ class SessionEngineHub:
             )
             return ack
         ready_to_drain: list[tuple[int, int, str, str, dict]] = []
+        queued_behind_barrier = False
         with self._qidian_lock:
             barriers = self._im_session_barriers.get(sess_key)
             if barriers and mid in barriers:
@@ -4678,19 +5349,29 @@ class SessionEngineHub:
             if min_barrier is not None and min_barrier <= cur_order:
                 held_list.append((cur_order[0], cur_order[1], mid, sha, payload))
                 held_list.sort(key=lambda x: (x[0], x[1]))
-                return {**ack, 'status': 'queued', 'queued_behind_barrier': True}
-            candidates = [*held_list, (cur_order[0], cur_order[1], mid, sha, payload)]
-            candidates.sort(key=lambda x: (x[0], x[1]))
-            still_held: list[tuple[int, int, str, str, dict]] = []
-            for item in candidates:
-                if min_barrier is not None and (item[0], item[1]) >= min_barrier:
-                    still_held.append(item)
-                else:
-                    ready_to_drain.append(item)
-            if still_held:
-                self._im_inline_held[sess_key] = still_held
+                queued_behind_barrier = True
             else:
-                self._im_inline_held.pop(sess_key, None)
+                candidates = [*held_list, (cur_order[0], cur_order[1], mid, sha, payload)]
+                candidates.sort(key=lambda x: (x[0], x[1]))
+                still_held: list[tuple[int, int, str, str, dict]] = []
+                for item in candidates:
+                    if min_barrier is not None and (item[0], item[1]) >= min_barrier:
+                        still_held.append(item)
+                    else:
+                        ready_to_drain.append(item)
+                if still_held:
+                    self._im_inline_held[sess_key] = still_held
+                else:
+                    self._im_inline_held.pop(sess_key, None)
+        if domain == 'money_market':
+            raw_dlvs = self.emit_repo_raw_message_once(
+                event,
+                session_id=ev['session_id'],
+                seq_hint=ev['message_seq'],
+            )
+            ack['raw_message_emitted'] = len(raw_dlvs) > 0
+        if queued_behind_barrier:
+            return {**ack, 'status': 'queued', 'queued_behind_barrier': True}
         for idx_d, (_t_ms, _seq_n, item_mid, _item_sha, item_payload) in enumerate(ready_to_drain):
             try:
                 self.parse_message(item_payload)
@@ -5011,6 +5692,10 @@ class SessionEngineHub:
                             self._put_lru(self._qidian_batches, bkey, batch_canon, self._max_qidian_cache)
                             for mid, msha in new_msg_hashes:
                                 self._put_lru(self._qidian_messages, mid, msha, self._max_qidian_cache)
+                            new_mids_set = {e['message_id'] for e in new_entries}
+                            for raw_m, ent in zip(normalized_msgs, msg_entries):
+                                if ent['domain'] == 'money_market' and ent['message_id'] in new_mids_set:
+                                    self.emit_repo_raw_message_once(raw_m, session_id=ent['session_id'], seq_hint=ent['source_sequence'] or 1)
                             self._bg_coordinator.parse_wakeup.notify_all()
                             return 200, {**ack_body, 'ingest_mode': 'async', 'queued_messages': len(to_dispatch)}, ack_headers
                     else:
@@ -5039,6 +5724,10 @@ class SessionEngineHub:
                 wait_ev.wait(timeout=120.0)
 
         try:
+            new_sync_mids = {m_id for m_id, _ in new_msg_hashes}
+            for raw_m, ent in zip(normalized_msgs, msg_entries):
+                if ent['domain'] == 'money_market' and ent['message_id'] in new_sync_mids:
+                    self.emit_repo_raw_message_once(raw_m, session_id=ent['session_id'], seq_hint=ent['source_sequence'] or 1)
             if to_dispatch:
                 to_dispatch.sort(
                     key=lambda item: (
@@ -5443,8 +6132,10 @@ class SessionEngineHub:
             'parser_router': self.parser_router.config_snapshot(),
             'active_collectors_count': len(self.parser_router.collectors_snapshot()),
             'downstream': self.pusher.stats_snapshot(),
+            'mq': self.mq_publisher.stats_snapshot(),
             'es_fuzzy': {
                 'driver': self.es_service.status_snapshot(preview_per_type=0)['driver'],
+                'source_mode': getattr(self.es_service, 'source_mode', 'file_schedule'),
                 'es_index': self.es_service.es_index,
                 'sync_dir': str(self.es_service.sync_dir or ''),
                 'sync_scheduler': self.es_service.status_snapshot(preview_per_type=0).get('sync_scheduler', {}),
@@ -5674,8 +6365,34 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                     {'Content-Disposition': f'attachment; filename="{fname}"'},
                 )
 
+            if path == '/v1/mq/ws':
+                if api_token:
+                    q_tok = (qs.get('api_key') or [''])[0]
+                    if not self._check_auth() and q_tok != api_token:
+                        return self._send_json(401, {'error': 'UNAUTHORIZED'})
+                return hub.ws_hub.serve_http_upgrade(self, qs)
+
             if not self._check_auth():
                 return self._send_json(401, {'error': 'UNAUTHORIZED'})
+            if path == '/v1/mq/messages':
+                try:
+                    lim = int((qs.get('limit') or ['100'])[0])
+                    off = int((qs.get('offset') or ['0'])[0])
+                except ValueError:
+                    return self._send_json(422, {'error': 'LIMIT_PARAM_INVALID'})
+                return self._send_json(200, {
+                    'messages': hub.mq_publisher.list_messages(
+                        domain=((qs.get('domain') or [''])[0]).strip() or None,
+                        topic=((qs.get('topic') or [''])[0]).strip() or None,
+                        route=((qs.get('route') or [''])[0]).strip() or None,
+                        session_id=((qs.get('session_id') or [''])[0]).strip() or None,
+                        status=((qs.get('status') or [''])[0]).strip() or None,
+                        order_by_send_time=True,
+                        limit=lim,
+                        offset=off,
+                    ),
+                    'stats': hub.mq_publisher.stats_snapshot(),
+                })
             if path == '/v1/meta':
                 return self._send_json(200, hub.meta_snapshot())
             if path == '/v1/db/stats':
@@ -5698,6 +6415,15 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 except ValueError:
                     return self._send_json(422, {'error': 'PREVIEW_PARAM_INVALID'})
                 return self._send_json(200, hub.es_service.status_snapshot(preview_per_type=max(0, min(preview, 50))))
+            if path == '/v1/entities/by-pk':
+                et = ((qs.get('entity_type') or [''])[0]).strip()
+                pk = ((qs.get('primary_key') or [''])[0]).strip()
+                if not et or not pk:
+                    return self._send_json(422, {'error': 'ENTITY_TYPE_AND_PRIMARY_KEY_REQUIRED'})
+                hit = hub.es_service.lookup_by_primary_key(et, pk)
+                if hit is None:
+                    return self._send_json(404, {'error': 'ENTITY_NOT_FOUND', 'entity_type': et, 'primary_key': pk})
+                return self._send_json(200, {'entity': hit})
             if path == '/v1/sessions':
                 dom_f = ((qs.get('domain') or [''])[0]).strip().lower() or None
                 try:
@@ -5926,6 +6652,22 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                     body_pub = self._parse_json_bytes(raw_pub)
                     if body_pub is None:
                         return
+                    raw_pt = body_pub.get('post_type')
+                    if raw_pt is None or not isinstance(raw_pt, str) or not raw_pt.strip():
+                        return self._send_json(422, {'error': 'POST_TYPE_REQUIRED'})
+                    pt = raw_pt.strip()
+                    if pt in ('meta_event', 'notice', 'request'):
+                        return self._send_json(200, {'accepted': True, 'ignored': True, 'post_type': pt})
+                    if pt not in ('message', 'message_sent'):
+                        return self._send_json(422, {'error': 'POST_TYPE_INVALID'})
+                    if body_pub.get('message_seq') is None:
+                        parse_q = ((qs.get('parse') or ['1'])[0]).strip().lower() not in ('0', 'false', 'no')
+                        m_code, m_obj = hub.receive_collector_raw_message(
+                            body_pub,
+                            authed_source_id=authed_cid,
+                            parse=parse_q,
+                        )
+                        return self._send_json(m_code, m_obj)
                     return self._send_json(
                         200,
                         hub.receive_im_event(
@@ -5985,10 +6727,25 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                     return self._send_json(500, {'error': f'{type(exc).__name__}:{exc}'})
 
             # 3. 企点批次与实体模糊匹配支持多席位专属密钥鉴权（内部路由）
-            allow_src_tok = path in ('/v1/qidian/batches', '/v1/entities/fuzzy-match')
+            allow_src_tok = path in ('/v1/qidian/batches', '/v1/entities/fuzzy-match', '/v1/es/fuzzy-match')
             authed, bound_source = self._authenticate(allow_source_token=allow_src_tok)
             if not authed:
                 return self._send_json(401, {'error': 'UNAUTHORIZED'})
+
+            if path == '/v1/mq/drain' or (path.startswith('/v1/mq/messages/') and path.endswith('/retry')):
+                raw_mq_opt = self._read_raw_body(allow_empty=True)
+                if raw_mq_opt is None:
+                    return
+                body_mq_opt = self._parse_json_bytes(raw_mq_opt) if raw_mq_opt else {}
+                if body_mq_opt is None:
+                    return
+                if path == '/v1/mq/drain':
+                    return self._send_json(200, hub.mq_publisher.drain(max_items=int(body_mq_opt.get('max_items') or 100)))
+                mq_id = urllib.parse.unquote(path[len('/v1/mq/messages/') : -len('/retry')].strip('/'))
+                retried_mq = hub.mq_publisher.retry_by_id(mq_id)
+                if retried_mq is None:
+                    return self._send_json(404, {'error': 'MQ_MESSAGE_NOT_FOUND'})
+                return self._send_json(200, {'retried': True, 'mq_message': retried_mq})
 
             if path == '/v1/entities/es-sync-upload':
                 raw_bin = self._read_raw_body(allow_empty=False)
@@ -6145,7 +6902,7 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 if path == '/v1/workflows/probe':
                     probe_res = hub.probe_workflow(body)
                     return self._send_json(200, probe_res)
-                if path == '/v1/entities/fuzzy-match':
+                if path in ('/v1/entities/fuzzy-match', '/v1/es/fuzzy-match'):
                     match_res = hub.es_service.fuzzy_match(body)
                     return self._send_json(200, match_res)
                 if path == '/v1/entities/es-sync':
@@ -6161,9 +6918,21 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                             push_remote=bool(body.get('push_remote', True)),
                             enforce_ok_file=True if req_ok else None,
                         )
+                    elif body.get('mode') == 'database' or (
+                        body.get('mode') is None
+                        and not body.get('sync_dir')
+                        and hub.es_service.source_mode in ('db_schedule', 'db_direct')
+                    ):
+                        sync_res = hub.es_service.sync_from_database(
+                            push_remote=bool(body.get('push_remote', True)),
+                            force_refresh=True,
+                        )
                     elif body.get('mode') == 'samples':
                         sample_dir = ROOT / 'datasets' / 'es_sync_samples'
                         sync_res = hub.es_service.sync_from_directory(sample_dir, push_remote=bool(body.get('push_remote', True)))
+                    elif body.get('mode') == 'benchmark':
+                        bench_dir = ROOT / 'datasets' / 'public_financial_fuzzy_benchmark'
+                        sync_res = hub.es_service.sync_from_directory(bench_dir, push_remote=bool(body.get('push_remote', True)))
                     else:
                         raw_sdir_in = body.get('sync_dir')
                         if raw_sdir_in is not None and str(raw_sdir_in) != '':
@@ -6181,6 +6950,17 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                             require_ok_file=req_ok,
                         )
                     return self._send_json(200, sync_res)
+                if path == '/v1/entities/db-probe':
+                    if isinstance(body.get('master_db'), dict):
+                        tmp_db = MasterDataDbSource.from_env()
+                        tmp_db.update_settings(hub.es_service.db_source.public_config_snapshot())
+                        if hub.es_service.db_source.password:
+                            tmp_db.password = hub.es_service.db_source.password
+                        tmp_db.update_settings(body['master_db'])
+                        probe_res = tmp_db.probe_connection()
+                    else:
+                        probe_res = hub.es_service.db_source.probe_connection()
+                    return self._send_json(200, probe_res)
                 if path == '/v1/entities/es-config':
                     raw_cfg_dir = body.get('sync_dir')
                     resolved_cfg_dir: Path | str | None = None
@@ -6197,20 +6977,44 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                         sync_dir=resolved_cfg_dir,
                         sync_schedule=body.get('sync_schedule'),
                         require_ok_file=body.get('require_ok_file'),
+                        source_mode=body.get('source_mode'),
+                        master_db=body.get('master_db') if isinstance(body.get('master_db'), dict) else None,
                     )
+                    if hub.db_store is not None and (body.get('source_mode') is not None or isinstance(body.get('master_db'), dict)):
+                        saved_db_cfg = hub.es_service.db_source.public_config_snapshot()
+                        saved_db_cfg.pop('password_masked', None)
+                        saved_db_cfg.pop('password_configured', None)
+                        saved_db_cfg.pop('configured', None)
+                        if hub.es_service.db_source.password:
+                            saved_db_cfg['password'] = hub.es_service.db_source.password
+                        hub.db_store.save_config('master_data_fuzzy_config', {
+                            'source_mode': hub.es_service.source_mode,
+                            'master_db': saved_db_cfg,
+                        })
                     if body.get('persist_env') and hub.env_file_path:
                         raw_dir_to_save = str(raw_cfg_dir).strip() if raw_cfg_dir is not None else str(hub.es_service.sync_dir or '')
-                        persist_env_updates(
-                            hub.env_file_path,
-                            {
-                                'ES_SYNC_DIR': raw_dir_to_save,
-                                'ES_SYNC_SCHEDULE': snap.get('sync_scheduler', {}).get('schedule_raw', ''),
-                                'ES_SYNC_REQUIRE_OK': 'true' if hub.es_service.require_ok_file else 'false',
-                                'ES_BASE_URL': hub.es_service.es_base_url,
-                                'ES_INDEX': hub.es_service.es_index,
-                                'ES_API_KEY': hub.es_service.es_api_key,
-                            },
-                        )
+                        env_updates = {
+                            'MASTER_DATA_SOURCE_MODE': hub.es_service.source_mode,
+                            'MASTER_DB_DIALECT': hub.es_service.db_source.dialect,
+                            'MASTER_DB_HOST': hub.es_service.db_source.host,
+                            'MASTER_DB_PORT': str(hub.es_service.db_source.port),
+                            'MASTER_DB_DATABASE': hub.es_service.db_source.database,
+                            'MASTER_DB_SERVICE_NAME': hub.es_service.db_source.service_name,
+                            'MASTER_DB_SID': hub.es_service.db_source.sid,
+                            'MASTER_DB_USER': hub.es_service.db_source.user,
+                            'MASTER_DB_INCLUDE_INACTIVE': 'true' if hub.es_service.db_source.include_inactive else 'false',
+                            'MASTER_DB_CACHE_TTL_SECONDS': str(hub.es_service.db_source.cache_ttl_seconds),
+                            'MASTER_DB_TABLES_JSON': json.dumps(hub.es_service.db_source.table_mappings, ensure_ascii=False),
+                            'ES_SYNC_DIR': raw_dir_to_save,
+                            'ES_SYNC_SCHEDULE': snap.get('sync_scheduler', {}).get('schedule_raw', ''),
+                            'ES_SYNC_REQUIRE_OK': 'true' if hub.es_service.require_ok_file else 'false',
+                            'ES_BASE_URL': hub.es_service.es_base_url,
+                            'ES_INDEX': hub.es_service.es_index,
+                            'ES_API_KEY': hub.es_service.es_api_key,
+                        }
+                        if hub.es_service.db_source.password:
+                            env_updates['MASTER_DB_PASSWORD'] = hub.es_service.db_source.password
+                        persist_env_updates(hub.env_file_path, env_updates)
                     return self._send_json(200, {'updated': True, **snap})
             except (ValueError, FileNotFoundError) as ve:
                 return self._send_json(422, {'error': str(ve)})
@@ -6257,20 +7061,27 @@ def build_hub_from_env(logger: logging.Logger, env_file_path: Path | None = None
     es_sync_schedule = (os.environ.get('ES_SYNC_SCHEDULE') or '').strip()
     es_preserve_raw = os.environ.get('ES_PRESERVE_EXISTING')
     es_preserve_existing = _parse_bool_flag(es_preserve_raw, True) if es_preserve_raw is not None else True
-    es_srv = EsFuzzyService(
-        es_base_url=os.environ.get('ES_BASE_URL'),
-        es_index=os.environ.get('ES_INDEX', 'huaxia_entity_master'),
-        es_api_key=os.environ.get('ES_API_KEY'),
-        es_timeout=int(os.environ.get('ES_TIMEOUT_SECONDS', '10')),
-        sync_dir=es_sync_dir,
-        sync_schedule=es_sync_schedule,
-        require_ok_file=es_require_ok,
-        auto_start_scheduler=start_background_tasks,
-        storage_path=data_dir / 'es_local_index.json',
-        ca_file=os.environ.get('HTTP_CA_FILE'),
-        index_schema_path=_resolve_entity_index_schema_path(),
-        preserve_existing=es_preserve_existing,
-    )
+    es_kwargs: dict = {
+        'es_base_url': os.environ.get('ES_BASE_URL'),
+        'es_index': os.environ.get('ES_INDEX', 'huaxia_entity_master'),
+        'es_api_key': os.environ.get('ES_API_KEY'),
+        'es_timeout': int(os.environ.get('ES_TIMEOUT_SECONDS', '10')),
+        'sync_dir': es_sync_dir,
+        'sync_schedule': es_sync_schedule,
+        'require_ok_file': es_require_ok,
+        'auto_start_scheduler': start_background_tasks,
+        'storage_path': data_dir / 'es_local_index.json',
+        'ca_file': os.environ.get('HTTP_CA_FILE'),
+        'index_schema_path': _resolve_entity_index_schema_path(),
+    }
+    es_init_params = inspect.signature(EsFuzzyService.__init__).parameters
+    if 'preserve_existing' in es_init_params:
+        es_kwargs['preserve_existing'] = es_preserve_existing
+    if 'source_mode' in es_init_params:
+        es_kwargs['source_mode'] = os.environ.get('MASTER_DATA_SOURCE_MODE', 'file_schedule')
+    if 'db_source' in es_init_params:
+        es_kwargs['db_source'] = MasterDataDbSource.from_env()
+    es_srv = EsFuzzyService(**es_kwargs)
     global_mode = os.environ.get('ENGINE_MODE', 'auto').strip().lower()
     return SessionEngineHub(
         engine_mode=global_mode,
@@ -6292,6 +7103,7 @@ def build_hub_from_env(logger: logging.Logger, env_file_path: Path | None = None
         pusher=pusher,
         es_service=es_srv,
         db_store=db_store,
+        kafka_bootstrap_servers=os.environ.get('KAFKA_BOOTSTRAP_SERVERS', ''),
         source_auth=source_auth,
         qidian_ingest_mode=os.environ.get('QIDIAN_INGEST_MODE', 'sync'),
         upstream_webhook_secret=os.environ.get('UPSTREAM_WEBHOOK_SECRET'),

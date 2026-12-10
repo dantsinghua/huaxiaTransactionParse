@@ -1,17 +1,18 @@
-"""repo_parser 独立资金解析 HTTP 服务（默认端口 :18184，提供 `/v1/parse/repo` 与 `/v1/parse/money`）。"""
+"""repo_parser 独立资金（回购）解析 HTTP 服务（默认端口 :18184，提供 `/v1/parse/repo`、`/v1/parse/money`、`/v1/policy` 与 `/healthz`）。"""
 from __future__ import annotations
 
 import argparse
 import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Mapping
 
-from .contracts import RepoContractError, RepoParserError
-from .pipeline import RepoPipeline
+from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.repo_parser.contracts import RepoContractError, RepoParserError
+from huaxia.repo_parser.pipeline import RepoPipeline
 
-MAX_BODY_BYTES = 2 * 1024 * 1024
+MAX_BODY_BYTES = 16 * 1024 * 1024
 
 
 class RepoParserHTTPServer(ThreadingHTTPServer):
@@ -19,8 +20,12 @@ class RepoParserHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def build_repo_pipeline_from_env(env: Mapping[str, Any] | None = None) -> RepoPipeline:
-    return RepoPipeline.from_env(env, driver_mode='http')
+def build_repo_pipeline_from_env(
+    env: Mapping[str, Any] | None = None,
+    *,
+    fuzzy_service: EsFuzzyService | None = None,
+) -> RepoPipeline:
+    return RepoPipeline.from_env(env, fuzzy_service=fuzzy_service, driver_mode='http')
 
 
 def make_repo_parser_handler(
@@ -28,9 +33,15 @@ def make_repo_parser_handler(
     *,
     api_key: str | None = None,
     admin_key: str | None = None,
+    max_body_bytes: int | None = None,
 ):
     eff_api_key = str(api_key if api_key is not None else (os.environ.get('REPO_PARSER_API_KEY') or '')).strip()
     eff_admin_key = str(admin_key if admin_key is not None else (os.environ.get('REPO_PARSER_ADMIN_KEY') or eff_api_key)).strip()
+    if max_body_bytes is not None:
+        eff_max_body = max(512, int(max_body_bytes))
+    else:
+        raw_mb = os.environ.get('REPO_PARSER_MAX_BODY_BYTES')
+        eff_max_body = max(512, int(raw_mb)) if raw_mb else MAX_BODY_BYTES
 
     class _RepoHandler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -52,7 +63,7 @@ def make_repo_parser_handler(
             if not required_key:
                 return True
             auth = str(self.headers.get('Authorization') or '')
-            token = auth[7:].strip() if auth.startswith('Bearer ') else str(self.headers.get('X-Api-Key') or '').strip()
+            token = auth[7:].strip() if auth.lower().startswith('bearer ') else str(self.headers.get('X-Api-Key') or '').strip()
             if not token or not hmac.compare_digest(token.encode('utf-8'), required_key.encode('utf-8')):
                 self._send_json(401, {'error': {'code': 'UNAUTHORIZED', 'message': 'invalid or missing API key'}})
                 return False
@@ -64,23 +75,47 @@ def make_repo_parser_handler(
                 length = int(raw_len or 0)
             except ValueError as exc:
                 raise RepoContractError('INVALID_CONTENT_LENGTH', 'invalid Content-Length', status=400) from exc
-            if length > MAX_BODY_BYTES:
-                raise RepoParserError('PAYLOAD_TOO_LARGE', f'body exceeds {MAX_BODY_BYTES} bytes', status=413)
-            body_bytes = self.rfile.read(length) if length > 0 else b''
+            if length <= 0:
+                raise RepoContractError('INVALID_CONTENT_LENGTH', 'request body must not be empty', status=400)
+            if length > eff_max_body:
+                raise RepoParserError('PAYLOAD_TOO_LARGE', f'body exceeds {eff_max_body} bytes', status=413)
+            body_bytes = self.rfile.read(length)
             try:
-                return json.loads(body_bytes.decode('utf-8') or '{}')
+                return json.loads(body_bytes.decode('utf-8'))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise RepoContractError('INVALID_JSON', f'invalid JSON: {exc}', status=400) from exc
 
+        def _handle_policy_update(self) -> None:
+            if not self._check_auth(eff_admin_key):
+                return
+            try:
+                body = self._read_json_body()
+                if not isinstance(body, dict):
+                    raise RepoContractError('INVALID_JSON_OBJECT', 'policy body must be object', status=400)
+                updated = pipeline.set_policy(
+                    llm_enabled=body.get('llm_enabled'),
+                    policy_mode=body.get('policy_mode'),
+                )
+                self._send_json(200, updated)
+            except RepoParserError as exc:
+                self._send_json(exc.status, exc.to_dict())
+
         def do_GET(self) -> None:  # noqa: N802
             path = self.path.split('?', 1)[0]
-            if path in ('/healthz', '/v1/health'):
+            if path in ('/healthz', '/readyz', '/v1/health'):
                 self._send_json(200, pipeline.health_snapshot())
                 return
             if path == '/v1/policy':
                 if not self._check_auth(eff_api_key):
                     return
                 self._send_json(200, {'llm_enabled': pipeline.llm_enabled, 'policy_mode': pipeline.policy_mode})
+                return
+            self._send_json(404, {'error': {'code': 'NOT_FOUND', 'message': path}})
+
+        def do_PUT(self) -> None:  # noqa: N802
+            path = self.path.split('?', 1)[0]
+            if path == '/v1/policy':
+                self._handle_policy_update()
                 return
             self._send_json(404, {'error': {'code': 'NOT_FOUND', 'message': path}})
 
@@ -97,23 +132,11 @@ def make_repo_parser_handler(
                     hdrs = {'Retry-After': '1'} if exc.status == 429 else None
                     self._send_json(exc.status, exc.to_dict(), extra_headers=hdrs)
                 except Exception as exc:  # noqa: BLE001
-                    self._send_json(500, {'error': {'code': 'INTERNAL_ERROR', 'message': str(exc)}})
+                    self._send_json(500, {'error': {'code': 'INTERNAL_ERROR', 'message': f'{type(exc).__name__}:{exc}'}})
                 return
 
             if path == '/v1/policy':
-                if not self._check_auth(eff_admin_key):
-                    return
-                try:
-                    body = self._read_json_body()
-                    if not isinstance(body, dict):
-                        raise RepoContractError('INVALID_JSON_OBJECT', 'policy body must be object', status=400)
-                    updated = pipeline.set_policy(
-                        llm_enabled=body.get('llm_enabled'),
-                        policy_mode=body.get('policy_mode'),
-                    )
-                    self._send_json(200, updated)
-                except RepoParserError as exc:
-                    self._send_json(exc.status, exc.to_dict())
+                self._handle_policy_update()
                 return
 
             self._send_json(404, {'error': {'code': 'NOT_FOUND', 'message': path}})

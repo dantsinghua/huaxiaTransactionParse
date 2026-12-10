@@ -1,64 +1,97 @@
-"""repo_parser 主流水线：规则优先快路径、可选大模型辅助与规则/模型冲突风险标记仲裁。"""
+"""repo_parser 主流水线：在解析动作内完成规则快路径/可选大模型冲突仲裁、加固模糊匹配四类实体识别与不可变 MQ 载荷构造。"""
 from __future__ import annotations
 
 import copy
 import math
 import os
+from pathlib import Path
 import threading
 import time
-from typing import Any, Callable, Mapping
+import urllib.error
+from typing import Any, Mapping
 
 from huaxia.context_engine import CORE_FIELDS, _amounts, _rates, _source_tenors
-
-from .business_view import build_repo_business_rows
-from .contracts import (
+from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.repo_parser.business_view import build_repo_business_rows
+from huaxia.repo_parser.contracts import (
+    REPO_PARSER_SCHEMA_VERSION,
     RepoParseRequest,
     RepoParseResponse,
     RepoParserError,
     parse_repo_request,
 )
-from .rules import RepoRuleEngine, RepoRuleOutcome, _num_same, sync_repo_deals
+from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
+from huaxia.repo_parser.mq_format import build_repo_mq_messages
+from huaxia.repo_parser.rules import RepoRuleEngine, RepoRuleOutcome, _num_same, sync_repo_deals
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def _env_bool(env: Mapping[str, Any], key: str, default: bool) -> bool:
     raw = env.get(key)
-    if raw is None:
+    if raw is None or str(raw).strip() == '':
         return default
     return str(raw).strip().lower() in ('1', 'true', 'yes', 'on')
 
 
+def _default_fuzzy_service() -> EsFuzzyService:
+    samples = ROOT / 'datasets' / 'es_sync_samples'
+    schema_p = ROOT / 'deploy' / 'intranet' / 'runtime' / 'entity_index.json'
+    return EsFuzzyService(
+        sync_dir=samples if samples.is_dir() else None,
+        index_schema_path=schema_p if schema_p.is_file() else None,
+    )
+
+
 class RepoPipeline:
-    """无状态资金（回购）解析流水线：跨会话并发安全，同会话状态由调用方或 msg_receiver 串行推进。"""
+    """资金（回购）解析总流水线：强制集成加固后的模糊匹配接口识别产品户、机构、债券、资管计划，并一次性输出不可变 MQ 报文。"""
+
+    domain = 'money_market'
 
     def __init__(
         self,
         *,
         rule_engine: RepoRuleEngine | None = None,
         llm_client: Any | None = None,
+        money_mode: str = 'auto',
         llm_enabled: bool = True,
         policy_mode: str = 'off',
         llm_policy: str | None = None,
+        fuzzy_service: EsFuzzyService | None = None,
         max_inflight: int = 32,
         driver_mode: str = 'embedded',
     ) -> None:
         self.rule_engine = rule_engine or RepoRuleEngine()
         self.llm_client = llm_client
+        self.money_mode = str(money_mode or 'auto').strip().lower()
         self.llm_enabled = bool(llm_enabled)
         eff_p = llm_policy if llm_policy is not None else policy_mode
         self.policy_mode = eff_p if eff_p in ('off', 'shadow', 'assist') else 'off'
+        self.fuzzy_service = fuzzy_service
         self.driver_mode = driver_mode
         self._inflight_sem = threading.BoundedSemaphore(max(1, int(max_inflight)))
         self._policy_lock = threading.RLock()
+        self._fuzzy_lock = threading.Lock()
 
     @classmethod
-    def from_env(cls, env: Mapping[str, Any] | None = None, *, llm_client: Any | None = None, driver_mode: str = 'embedded') -> 'RepoPipeline':
+    def from_env(
+        cls,
+        env: Mapping[str, Any] | None = None,
+        *,
+        llm_client: Any | None = None,
+        fuzzy_service: EsFuzzyService | None = None,
+        driver_mode: str = 'embedded',
+    ) -> 'RepoPipeline':
         e = env if env is not None else os.environ
+        dsl_p = str(e.get('DIFY_MONEY_DSL_PATH') or 'dify/huaxia-context.yml').strip()
+        resolved_dsl = Path(dsl_p) if Path(dsl_p).is_absolute() else (ROOT / dsl_p)
+        mm_mode = str(e.get('DIFY_MONEY_MODE') or e.get('ENGINE_MODE') or 'auto').strip().lower()
         llm_en = _env_bool(e, 'LLM_ENABLED', True) and _env_bool(e, 'REPO_PARSER_LLM_ENABLED', True)
         pmode = str(e.get('REPO_PARSER_POLICY_MODE') or ('assist' if llm_client is not None else 'off')).strip().lower()
         if pmode not in ('off', 'shadow', 'assist'):
             pmode = 'off'
         max_inf = max(1, int(e.get('REPO_PARSER_MAX_INFLIGHT') or 32))
-        if llm_client is None and llm_en:
+        if llm_client is None and llm_en and mm_mode in ('auto', 'dify'):
             base_url = str(e.get('DIFY_MONEY_BASE_URL') or '').strip()
             api_key = str(e.get('DIFY_MONEY_API_KEY') or '').strip()
             if base_url and api_key:
@@ -66,23 +99,34 @@ class RepoPipeline:
                 llm_client = LiveDify118Client(
                     base_url,
                     api_key,
-                    workflow_name=str(e.get('DIFY_MONEY_WORKFLOW_NAME') or '华夏资金上下文识别').strip(),
+                    workflow_name=str(e.get('DIFY_MONEY_WORKFLOW_NAME') or '华夏资金多笔上下文识别').strip(),
                     timeout=int(e.get('DIFY_MONEY_TIMEOUT_SECONDS') or 60),
                 )
         return cls(
+            rule_engine=RepoRuleEngine(dsl_path=resolved_dsl),
             llm_client=llm_client,
+            money_mode=mm_mode,
             llm_enabled=llm_en,
             policy_mode=pmode,
+            fuzzy_service=fuzzy_service,
             max_inflight=max_inf,
             driver_mode=driver_mode,
         )
+
+    def _get_fuzzy_service(self) -> EsFuzzyService:
+        if self.fuzzy_service is not None:
+            return self.fuzzy_service
+        with self._fuzzy_lock:
+            if self.fuzzy_service is None:
+                self.fuzzy_service = _default_fuzzy_service()
+            return self.fuzzy_service
 
     def set_policy(self, *, llm_enabled: bool | None = None, policy_mode: str | None = None) -> dict[str, Any]:
         with self._policy_lock:
             if llm_enabled is not None:
                 self.llm_enabled = bool(llm_enabled)
-            if policy_mode in ('off', 'shadow', 'assist'):
-                self.policy_mode = str(policy_mode)
+            if policy_mode is not None and policy_mode in ('off', 'shadow', 'assist'):
+                self.policy_mode = policy_mode
             return {'llm_enabled': self.llm_enabled, 'policy_mode': self.policy_mode}
 
     def health_snapshot(self) -> dict[str, Any]:
@@ -90,27 +134,29 @@ class RepoPipeline:
             return {
                 'status': 'ok',
                 'service': 'repo_parser',
-                'schema_version': 'repo-parser-1.0',
+                'schema_version': REPO_PARSER_SCHEMA_VERSION,
                 'driver': self.driver_mode,
                 'llm_enabled': self.llm_enabled,
                 'policy_mode': self.policy_mode,
                 'llm_configured': self.llm_client is not None,
+                'fuzzy_service_ready': self._get_fuzzy_service() is not None,
             }
 
-    def _effective_mode(self, req: RepoParseRequest) -> tuple[bool, str]:
+    def _effective_mode(self, req: RepoParseRequest, *, client: Any | None = None) -> tuple[bool, str]:
         with self._policy_lock:
             eff_llm = self.llm_enabled if req.options.llm_enabled is None else (self.llm_enabled and bool(req.options.llm_enabled))
             base_mode = self.policy_mode
         req_mode = req.options.policy_mode
         rank = {'off': 0, 'shadow': 1, 'assist': 2}
         eff_mode = base_mode if req_mode is None else (req_mode if rank.get(req_mode, 0) <= rank.get(base_mode, 0) else base_mode)
-        if not eff_llm or self.llm_client is None:
+        eff_client = client if client is not None else self.llm_client
+        if not eff_llm or eff_client is None:
             return False, 'off'
         return True, eff_mode
 
     def _arbitrate_llm_result(
         self,
-        msg: dict[str, Any],
+        message: dict[str, Any],
         rule_out: RepoRuleOutcome,
         llm_parsed: dict[str, Any],
         *,
@@ -123,9 +169,9 @@ class RepoPipeline:
         decisions: list[dict[str, Any]] = []
         risk_flags: list[dict[str, Any]] = []
 
-        raw_txt = str(msg.get('raw_text') or '')
-        text_rates = set(_rates(raw_txt))
-        text_amounts = set(_amounts(raw_txt))
+        raw_txt = str(message.get('raw_text') or '')
+        text_rates = [float(r[0] if isinstance(r, (tuple, list)) else r) for r in _rates(raw_txt)]
+        text_amounts = [float(a[0] if isinstance(a, (tuple, list)) else a) for a in _amounts(raw_txt)]
         text_tenors = set(_source_tenors(raw_txt))
 
         llm_inqs = list(((llm_parsed.get('state') or {}).get('inquiries')) or llm_parsed.get('current_results') or [])
@@ -141,30 +187,33 @@ class RepoPipeline:
                             'inquiry_id': ev.get('target_inquiry_id') or ev.get('target_id') or '',
                             'fields': ef,
                         })
+
         rule_inqs = list(base_state.get('inquiries') or [])
         rule_by_id = {str(i.get('inquiry_id')): i for i in rule_inqs if isinstance(i, dict) and i.get('inquiry_id')}
 
         mutated = False
         shadow_state = copy.deepcopy(base_state)
-        shadow_by_id = {str(i.get('inquiry_id')): i for i in (shadow_state.get('inquiries') or []) if isinstance(i, dict) and i.get('inquiry_id')}
+        shadow_by_id = {
+            str(i.get('inquiry_id')): i
+            for i in (shadow_state.get('inquiries') or [])
+            if isinstance(i, dict) and i.get('inquiry_id')
+        }
 
         for l_idx, l_inq in enumerate(llm_inqs):
             if not isinstance(l_inq, dict):
                 continue
-            lf = l_inq.get('fields') if isinstance(l_inq.get('fields'), dict) else l_inq
+            lf = l_inq.get('fields') or {}
             lid = str(l_inq.get('inquiry_id') or '')
-            target_inq = rule_by_id.get(lid) if lid in rule_by_id else (rule_inqs[l_idx] if l_idx < len(rule_inqs) else None)
-            if target_inq is None:
+            r_inq = rule_by_id.get(lid) if lid in rule_by_id else (rule_inqs[l_idx] if l_idx < len(rule_inqs) else None)
+            if r_inq is None:
                 continue
-            tref = str(target_inq.get('inquiry_id'))
-            rf = target_inq.setdefault('fields', {})
+            rf = r_inq.setdefault('fields', {})
+            tref = str(r_inq.get('inquiry_id') or lid)
 
             for field in CORE_FIELDS:
                 l_val = lf.get(field)
                 r_val = rf.get(field)
-                if l_val is None or l_val == '':
-                    continue
-                if _num_same(r_val, l_val):
+                if l_val is None or l_val == '' or _num_same(r_val, l_val):
                     continue
 
                 # G1: 规则已确定非空槽位永远只读；大模型给出不同值时保留规则值并打 LLM_DISAGREE 风险标记
@@ -174,10 +223,9 @@ class RepoPipeline:
                         'target_ref': tref,
                         'rule_value': r_val,
                         'llm_value': l_val,
-                        'final_value': r_val,
                         'accepted': False,
                         'applied': False,
-                        'reject_code': 'G1_RULE_FIELD_READONLY',
+                        'reject_code': 'G1_RULE_READONLY_CONFLICT',
                     })
                     risk_flags.append({
                         'code': 'LLM_DISAGREE',
@@ -213,11 +261,11 @@ class RepoPipeline:
                     if l_val not in text_tenors:
                         grounded_ok, reject_reason = False, 'G3_TENOR_NOT_GROUNDED'
                 elif field == 'funding_direction':
-                    if l_val not in ('借', '出') or not any(tok in raw_txt for tok in ('借', '出', '融入', '融出', '正回购', '逆回购')):
-                        grounded_ok, reject_reason = False, 'G3_DIRECTION_NOT_GROUNDED'
-                elif field in ('our_account_raw', 'counterparty_account_raw'):
-                    if not isinstance(l_val, str) or l_val.strip() not in raw_txt:
-                        grounded_ok, reject_reason = False, 'G4_ACCOUNT_NOT_VERBATIM'
+                    if l_val not in ('借', '出'):
+                        grounded_ok, reject_reason = False, 'G4_INVALID_DIRECTION'
+                elif isinstance(l_val, str):
+                    if len(l_val.strip()) < 2 or l_val.strip() not in raw_txt:
+                        grounded_ok, reject_reason = False, 'G3_ENTITY_NOT_IN_SOURCE_TEXT'
 
                 if not grounded_ok:
                     decisions.append({
@@ -225,7 +273,6 @@ class RepoPipeline:
                         'target_ref': tref,
                         'rule_value': r_val,
                         'llm_value': l_val,
-                        'final_value': r_val,
                         'accepted': False,
                         'applied': False,
                         'reject_code': reject_reason,
@@ -247,9 +294,8 @@ class RepoPipeline:
                 decisions.append({
                     'field': field,
                     'target_ref': tref,
-                    'rule_value': None,
+                    'rule_value': r_val,
                     'llm_value': l_val,
-                    'final_value': l_val if will_apply else None,
                     'accepted': True,
                     'applied': will_apply,
                     'reject_code': None,
@@ -263,21 +309,22 @@ class RepoPipeline:
                     rf[field] = l_val
                     if field == 'funding_direction':
                         rf['huaxia_repo_direction'] = '正回购' if l_val == '借' else '逆回购'
-                    missing = [k for k in CORE_FIELDS if not rf.get(k)]
-                    target_inq['missing_fields'] = missing
-                    if not missing and not target_inq.get('issues'):
-                        target_inq['status'] = 'confirmed'
                     mutated = True
 
         if mutated:
-            base_res['current_results'] = copy.deepcopy(base_state.get('inquiries') or [])
-            base_res['final_results'] = [copy.deepcopy(i) for i in base_res['current_results'] if i.get('status') == 'confirmed']
+            for r_inq in rule_inqs:
+                rf = r_inq.get('fields') or {}
+                missing = [k for k in CORE_FIELDS if rf.get(k) in (None, '')]
+                r_inq['missing_fields'] = missing
+                if not missing and not r_inq.get('issues') and r_inq.get('status') in ('draft', 'pending_confirmation'):
+                    r_inq['status'] = 'confirmed'
+            base_res['current_results'] = copy.deepcopy(rule_inqs)
             sync_repo_deals(
                 base_state,
                 base_res,
-                msg,
-                prev_deals=copy.deepcopy(rule_out.state_before.get('deals') or []),
-                prev_deal_seq=int(rule_out.state_before.get('deal_seq') or 0),
+                message,
+                prev_deals=copy.deepcopy((rule_out.state_before or {}).get('deals') or []),
+                prev_deal_seq=int((rule_out.state_before or {}).get('deal_seq') or 0),
             )
             base_res['state'] = base_state
 
@@ -289,7 +336,16 @@ class RepoPipeline:
 
         return base_res, base_state, decisions, risk_flags, shadow_res
 
-    def parse(self, req_or_payload: RepoParseRequest | dict[str, Any], *, driver_override: str | None = None) -> RepoParseResponse:
+    def parse(
+        self,
+        req_or_payload: RepoParseRequest | dict[str, Any],
+        *,
+        driver_override: str | None = None,
+        image_paths: list[dict[str, Any]] | None = None,
+        fuzzy_service: EsFuzzyService | None = None,
+        dify_client_override: Any | None = None,
+        money_mode_override: str | None = None,
+    ) -> RepoParseResponse:
         req = parse_repo_request(req_or_payload)
         if not self._inflight_sem.acquire(blocking=False):
             raise RepoParserError('PARSER_BUSY', 'repo_parser inflight limit reached', status=429)
@@ -297,74 +353,154 @@ class RepoPipeline:
         t0 = time.perf_counter()
         try:
             driver = driver_override or self.driver_mode
+            eff_fuzzy = fuzzy_service or self._get_fuzzy_service()
+            eff_mm_mode = str(money_mode_override or self.money_mode or 'auto').strip().lower()
+            client = dify_client_override if dify_client_override is not None else self.llm_client
+            if req.options.llm_enabled is False:
+                client = None
+            eff_llm, eff_mode = self._effective_mode(req, client=client)
+
+            prev_deals = copy.deepcopy((req.state or {}).get('deals') or [])
+            prev_deal_seq = int((req.state or {}).get('deal_seq') or 0)
+            prev_mq_ledger = copy.deepcopy((req.state or {}).get('_repo_mq_ledger'))
+
             t_rule0 = time.perf_counter()
-            rule_out = self.rule_engine.run(
-                req.message,
-                req.state,
-                req.history,
-                master_data_json=req.options.master_data_json,
-            )
-            rule_ms = (time.perf_counter() - t_rule0) * 1000.0
-
-            eff_llm, eff_mode = self._effective_mode(req)
-            final_res = copy.deepcopy(rule_out.result)
-            final_state = copy.deepcopy(rule_out.state_after)
-            final_res['state'] = final_state
-
-            llm_calls: list[dict[str, Any]] = []
             decisions: list[dict[str, Any]] = []
             risk_flags: list[dict[str, Any]] = []
+            llm_calls: list[dict[str, Any]] = []
             fallbacks: list[str] = []
             shadow_res: dict[str, Any] | None = None
             llm_ms = 0.0
             merge_ms = 0.0
 
-            should_invoke_llm = (not rule_out.fast_path) or bool(req.options.force_llm)
-            if should_invoke_llm and eff_llm and eff_mode in ('shadow', 'assist') and self.llm_client is not None:
+            # 兼容现网完整 Dify 1.18 资金工作流直连模式（mode=='dify' 或 auto+client 且未启用规则仲裁策略）
+            if (
+                eff_mm_mode != 'dsl'
+                and client is not None
+                and hasattr(client, 'parse')
+                and self.policy_mode == 'off'
+                and not req.options.force_llm
+            ):
                 t_llm0 = time.perf_counter()
                 try:
-                    if callable(self.llm_client) and not hasattr(self.llm_client, 'parse'):
-                        llm_parsed = self.llm_client(req.message, rule_out.state_before, req.history)
-                        run_id = 'callable-repo-llm'
-                    else:
-                        llm_parsed, proof = self.llm_client.parse(req.message, rule_out.state_before, req.history[-16:])
-                        run_id = str((proof or {}).get('workflow_run_id') or 'dify-repo-llm')
+                    parsed, proof = client.parse(req.message, req.state or {}, req.history[-16:], image_paths=image_paths)
                     llm_ms = (time.perf_counter() - t_llm0) * 1000.0
-                    llm_calls.append({'flow': 'REPO-LLM', 'status': 'ok', 'run_id': run_id, 'latency_ms': round(llm_ms, 2)})
-
-                    t_mrg0 = time.perf_counter()
-                    final_res, final_state, decisions, risk_flags, shadow_res = self._arbitrate_llm_result(
+                    exec_tag = f"dify-http:{(proof or {}).get('workflow_run_id', '')}"
+                    final_res = copy.deepcopy(parsed)
+                    final_state = final_res.get('state') if isinstance(final_res.get('state'), dict) else {}
+                    sync_repo_deals(final_state, final_res, req.message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+                    final_res['state'] = final_state
+                    fast_flag = False
+                    fast_reason = 'DIFY_HTTP_WORKFLOW'
+                    rule_ms = 0.0
+                except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError) as exc:
+                    if eff_mm_mode == 'dify':
+                        raise
+                    fallbacks.append(f'DIFY_HTTP_FALLBACK:{type(exc).__name__}')
+                    rule_out = self.rule_engine.run(
                         req.message,
-                        rule_out,
-                        llm_parsed if isinstance(llm_parsed, dict) else {},
-                        policy_mode=eff_mode,
+                        req.state,
+                        req.history,
+                        master_data_json=req.options.master_data_json,
                     )
-                    merge_ms = (time.perf_counter() - t_mrg0) * 1000.0
-                except Exception as exc:  # noqa: BLE001
-                    llm_ms = (time.perf_counter() - t_llm0) * 1000.0
-                    llm_calls.append({
-                        'flow': 'REPO-LLM',
-                        'status': 'error',
-                        'error': f'{type(exc).__name__}:{exc}',
-                        'latency_ms': round(llm_ms, 2),
-                    })
-                    fallbacks.append(f'REPO-LLM:{type(exc).__name__}')
+                    rule_ms = (time.perf_counter() - t_rule0) * 1000.0
+                    final_res = copy.deepcopy(rule_out.result)
+                    final_state = copy.deepcopy(rule_out.state_after)
+                    final_res['state'] = final_state
+                    exec_tag = rule_out.exec_tag
+                    fast_flag = rule_out.fast_path
+                    fast_reason = rule_out.fast_reason
+            else:
+                rule_out = self.rule_engine.run(
+                    req.message,
+                    req.state,
+                    req.history,
+                    master_data_json=req.options.master_data_json,
+                )
+                rule_ms = (time.perf_counter() - t_rule0) * 1000.0
+                final_res = copy.deepcopy(rule_out.result)
+                final_state = copy.deepcopy(rule_out.state_after)
+                final_res['state'] = final_state
+                exec_tag = rule_out.exec_tag
+                fast_flag = rule_out.fast_path
+                fast_reason = rule_out.fast_reason
+
+                should_invoke_llm = (not rule_out.fast_path) or bool(req.options.force_llm)
+                if should_invoke_llm and eff_llm and eff_mode in ('shadow', 'assist') and client is not None:
+                    t_llm0 = time.perf_counter()
+                    try:
+                        if callable(client) and not hasattr(client, 'parse'):
+                            llm_parsed = client(req.message, rule_out.state_before, req.history)
+                            run_id = 'callable-repo-llm'
+                        else:
+                            try:
+                                llm_parsed, proof = client.parse(
+                                    req.message,
+                                    rule_out.state_before,
+                                    req.history[-16:],
+                                    image_paths=image_paths,
+                                )
+                            except TypeError:
+                                llm_parsed, proof = client.parse(req.message, rule_out.state_before, req.history[-16:])
+                            run_id = str((proof or {}).get('workflow_run_id') or 'dify-repo-llm')
+                        llm_ms = (time.perf_counter() - t_llm0) * 1000.0
+                        llm_calls.append({'flow': 'REPO-LLM', 'status': 'ok', 'run_id': run_id, 'latency_ms': round(llm_ms, 2)})
+
+                        t_mrg0 = time.perf_counter()
+                        final_res, final_state, decisions, risk_flags, shadow_res = self._arbitrate_llm_result(
+                            req.message,
+                            rule_out,
+                            llm_parsed if isinstance(llm_parsed, dict) else {},
+                            policy_mode=eff_mode,
+                        )
+                        merge_ms = (time.perf_counter() - t_mrg0) * 1000.0
+                    except Exception as exc:  # noqa: BLE001
+                        llm_ms = (time.perf_counter() - t_llm0) * 1000.0
+                        llm_calls.append({
+                            'flow': 'REPO-LLM',
+                            'status': 'error',
+                            'error': f'{type(exc).__name__}:{exc}',
+                            'latency_ms': round(llm_ms, 2),
+                        })
+                        fallbacks.append(f'REPO-LLM:{type(exc).__name__}')
+
+            # 核心强制步骤 1：在 repo_parser 解析动作内调用加固后的模糊匹配接口识别产品户、机构、债券、资管计划
+            t_fz0 = time.perf_counter()
+            enriched_res, es_resolved = enrich_repo_result_with_fuzzy_entities(
+                final_res,
+                message=req.message,
+                fuzzy_service=eff_fuzzy,
+                prev_deals=prev_deals,
+                prev_deal_seq=prev_deal_seq,
+            )
+            final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
+            fz_ms = (time.perf_counter() - t_fz0) * 1000.0
 
             total_ms = (time.perf_counter() - t0) * 1000.0
             trace: dict[str, Any] = {
+                'parser_service': 'repo_parser',
+                'schema_version': REPO_PARSER_SCHEMA_VERSION,
                 'rule_version': 'repo-rules-2.0',
                 'driver': driver,
-                'fast_path': bool(rule_out.fast_path and not llm_calls),
-                'fast_reason': rule_out.fast_reason,
+                'exec_tag': exec_tag,
+                'fast_path': bool(fast_flag and not llm_calls),
+                'fast_reason': fast_reason,
                 'policy': {'repo_llm': eff_mode},
                 'llm_calls': llm_calls,
                 'decisions': decisions,
                 'fallbacks': fallbacks,
                 'risk_flags': list(risk_flags),
+                'fuzzy_entity_counts': {
+                    'products': len((enriched_res.get('fuzzy_entity_recognitions') or {}).get('products') or []),
+                    'plans': len((enriched_res.get('fuzzy_entity_recognitions') or {}).get('plans') or []),
+                    'institutions': len((enriched_res.get('fuzzy_entity_recognitions') or {}).get('institutions') or []),
+                    'bonds': len((enriched_res.get('fuzzy_entity_recognitions') or {}).get('bonds') or []),
+                },
                 'timings_ms': {
                     'rule': round(rule_ms, 3),
                     'llm': round(llm_ms, 3),
                     'merge': round(merge_ms, 3),
+                    'fuzzy_and_mq': round(fz_ms, 3),
                     'total': round(total_ms, 3),
                 },
             }
@@ -372,18 +508,43 @@ class RepoPipeline:
                 trace['shadow_result'] = shadow_res
 
             b_rows = build_repo_business_rows(
-                final_res,
+                enriched_res,
                 message=req.message,
                 parser_trace=trace,
                 review_flags=risk_flags,
+                es_resolved=es_resolved,
             )
-            return RepoParseResponse(
-                result=final_res,
-                state=final_state,
-                parser_trace=trace,
-                review_flags=risk_flags,
-                review_pending=False,
+
+            # 核心强制步骤 2：在 repo_parser 解析动作内一次性构造并锁定资金四路业务 Kafka 报文（严禁进入现券森浦三队列）
+            if prev_mq_ledger and isinstance(enriched_res.get('state'), dict) and '_repo_mq_ledger' not in enriched_res['state']:
+                enriched_res['state']['_repo_mq_ledger'] = prev_mq_ledger
+            session_id = str(req.options.session_id or req.message.get('conversation_id') or '')
+            session_epoch = str(req.options.session_epoch or '')
+            mq_messages = build_repo_mq_messages(
+                enriched_res,
+                message=req.message,
+                session_id=session_id,
+                session_epoch=session_epoch,
+                es_resolved=es_resolved,
+                fuzzy_service=eff_fuzzy,
                 business_rows=b_rows,
+            )
+            final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
+            enriched_res['repo_mq_messages'] = [copy.deepcopy(m['payload']) for m in mq_messages]
+            trace['mq_message_count'] = len(mq_messages)
+            trace['mq_topics'] = [m['topic'] for m in mq_messages]
+
+            return RepoParseResponse(
+                result=enriched_res,
+                state=final_state,
+                mq_messages=mq_messages,
+                es_resolved=es_resolved,
+                parser_trace=trace,
+                exec_tag=exec_tag,
+                review_flags=risk_flags,
+                review_pending=bool(risk_flags),
+                business_rows=b_rows,
+                schema_version=REPO_PARSER_SCHEMA_VERSION,
             )
         finally:
             self._inflight_sem.release()
@@ -392,6 +553,11 @@ class RepoPipeline:
         pass
 
 
-def parse_repo_payload(payload: dict[str, Any] | RepoParseRequest, *, pipeline: RepoPipeline | None = None) -> RepoParseResponse:
-    pipe = pipeline or RepoPipeline.from_env()
-    return pipe.parse(payload)
+def parse_repo_payload(
+    payload: dict[str, Any] | RepoParseRequest,
+    *,
+    pipeline: RepoPipeline | None = None,
+    fuzzy_service: EsFuzzyService | None = None,
+) -> RepoParseResponse:
+    pipe = pipeline or RepoPipeline.from_env(fuzzy_service=fuzzy_service)
+    return pipe.parse(payload, fuzzy_service=fuzzy_service)

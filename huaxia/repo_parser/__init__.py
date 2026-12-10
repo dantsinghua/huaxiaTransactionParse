@@ -1,19 +1,12 @@
-"""repo_parser：华夏理财资金（回购 / 同业拆借）独立解析服务与嵌入式引擎。
-
-核心能力：
-1. 规则优先快路径（Rule-First Fast Path）：纯确定性规则可消化的行情、对券/验券清单、明确要素报价/修改/撤单直接返回（`fast_path=True`），零大模型调用耗时；
-2. 独立成交判定与全新成交 ID：识别资金六要素齐备确认单、口头拍板成交与正式资金成交回执，签发与询价 ID（`i-...`）完全隔离的全新成交 ID（`rd-...`），支持新增成交、修改成交、撤销成交；
-3. 规则与大模型冲突风险标记：当开启大模型辅助且模型输出与确定性规则槽位或证据约束冲突时，保留确定性规则结果并在 `review_flags` / `parser_trace.risk_flags` 输出显式风险标记（`LLM_DISAGREE`、`RISK_RULE_LLM_CONFLICT:*`）；
-4. 业务可感知精简输出：支持跑批表样与测试页面直接消费标准化业务字段。
-"""
+"""repo_parser：华夏理财资金（回购 / 同业拆借）解析服务包（内置加固模糊匹配四类实体识别与不可变 MQ 报文构造）。"""
 from __future__ import annotations
 
-from .business_view import (
+from huaxia.repo_parser.business_view import (
     REPO_BUSINESS_COLUMNS,
     build_repo_business_rows,
     format_repo_rate,
 )
-from .contracts import (
+from huaxia.repo_parser.contracts import (
     RepoContractError,
     RepoParseOptions,
     RepoParseRequest,
@@ -21,24 +14,50 @@ from .contracts import (
     RepoParserError,
     parse_repo_request,
 )
-from .driver import (
+from huaxia.repo_parser.driver import (
     EmbeddedRepoParserDriver,
     HttpRepoParserDriver,
     RepoParserDriver,
     build_repo_parser_driver,
 )
-from .pipeline import RepoPipeline, parse_repo_payload
-from .rules import RepoRuleEngine, RepoRuleOutcome
-from .service import (
+from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
+from huaxia.repo_parser.mq_format import (
+    ALL_REPO_KAFKA_TOPICS_DEFAULT,
+    REPO_MQ_TOPIC_DEFAULT,
+    REPO_TOPIC_COLLATERAL_MATCH_DEFAULT,
+    REPO_TOPIC_COLLATERAL_VERIFY_DEFAULT,
+    REPO_TOPIC_DEAL_DEFAULT,
+    REPO_TOPIC_MESSAGE_DEFAULT,
+    REPO_TOPIC_QUOTE_DEFAULT,
+    build_repo_mq_messages,
+    build_repo_raw_message_mq_item,
+    evaluate_repo_deal_condition,
+    get_configured_repo_topics,
+)
+from huaxia.repo_parser.pipeline import (
+    REPO_PARSER_SCHEMA_VERSION,
+    RepoPipeline,
+    parse_repo_payload,
+)
+from huaxia.repo_parser.rules import RepoRuleEngine, RepoRuleOutcome, sync_repo_deals
+from huaxia.repo_parser.service import (
     RepoParserHTTPServer,
     build_repo_pipeline_from_env,
     make_repo_parser_handler,
 )
 
 __all__ = [
+    'ALL_REPO_KAFKA_TOPICS_DEFAULT',
     'EmbeddedRepoParserDriver',
     'HttpRepoParserDriver',
     'REPO_BUSINESS_COLUMNS',
+    'REPO_MQ_TOPIC_DEFAULT',
+    'REPO_TOPIC_COLLATERAL_MATCH_DEFAULT',
+    'REPO_TOPIC_COLLATERAL_VERIFY_DEFAULT',
+    'REPO_TOPIC_DEAL_DEFAULT',
+    'REPO_TOPIC_MESSAGE_DEFAULT',
+    'REPO_TOPIC_QUOTE_DEFAULT',
+    'REPO_PARSER_SCHEMA_VERSION',
     'RepoContractError',
     'RepoParseOptions',
     'RepoParseRequest',
@@ -50,10 +69,16 @@ __all__ = [
     'RepoRuleEngine',
     'RepoRuleOutcome',
     'build_repo_business_rows',
+    'build_repo_mq_messages',
+    'build_repo_raw_message_mq_item',
     'build_repo_parser_driver',
     'build_repo_pipeline_from_env',
+    'enrich_repo_result_with_fuzzy_entities',
+    'evaluate_repo_deal_condition',
     'format_repo_rate',
+    'get_configured_repo_topics',
     'make_repo_parser_handler',
     'parse_repo_payload',
     'parse_repo_request',
+    'sync_repo_deals',
 ]

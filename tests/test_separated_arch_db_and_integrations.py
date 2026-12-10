@@ -149,7 +149,9 @@ class _MySQLCompatCursor:
                 'hx_downstream_outbox': 'delivery_id',
                 'hx_runtime_configs': 'config_key',
                 'hx_message_images': 'image_key',
-            'hx_files': 'file_id',
+                'hx_files': 'file_id',
+                'hx_review_flags': 'flag_key',
+                'hx_mq_outbox': 'mq_message_id',
             }
             s = f'INSERT INTO {tbl} ({cols}) VALUES ({vals}) ON CONFLICT({pk_map[tbl]}) DO UPDATE SET {upd_sq}'
 

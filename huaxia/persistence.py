@@ -163,11 +163,12 @@ CREATE TABLE IF NOT EXISTS hx_messages (
     reply_snapshot_json TEXT NULL,
     parser_trace_json TEXT NULL,
     review_flags_json TEXT NULL,
-    review_status TEXT NOT NULL DEFAULT ''
+    review_status TEXT NOT NULL DEFAULT 'none'
 );
 CREATE INDEX IF NOT EXISTS ix_hx_messages_session_turn ON hx_messages(domain, session_id, session_epoch, turn_no);
 CREATE INDEX IF NOT EXISTS ix_hx_messages_status_time ON hx_messages(domain, processing_status, created_at);
 CREATE INDEX IF NOT EXISTS ix_hx_messages_msgid ON hx_messages(message_id);
+CREATE INDEX IF NOT EXISTS ix_hx_messages_review ON hx_messages(domain, review_status, created_at);
 
 CREATE TABLE IF NOT EXISTS hx_inquiries (
     domain TEXT NOT NULL,
@@ -356,8 +357,10 @@ CREATE INDEX IF NOT EXISTS ix_hx_review_flags_msg ON hx_review_flags(message_key
 CREATE INDEX IF NOT EXISTS ix_hx_review_flags_code ON hx_review_flags(code, created_at);
 
 CREATE TABLE IF NOT EXISTS hx_mq_outbox (
-    event_id TEXT PRIMARY KEY,
+    mq_message_id TEXT PRIMARY KEY,
+    event_id TEXT NOT NULL DEFAULT '',
     topic TEXT NOT NULL,
+    route TEXT NOT NULL DEFAULT '',
     parser_service TEXT NOT NULL DEFAULT '',
     domain TEXT NOT NULL,
     session_id TEXT NOT NULL,
@@ -365,18 +368,27 @@ CREATE TABLE IF NOT EXISTS hx_mq_outbox (
     turn_no INTEGER NOT NULL DEFAULT 0,
     message_id TEXT NOT NULL,
     partition_key TEXT NOT NULL DEFAULT '',
+    send_time_ms INTEGER NOT NULL DEFAULT 0,
+    kafka_partition INTEGER NULL,
+    kafka_offset INTEGER NULL,
     fast_path INTEGER NOT NULL DEFAULT 1,
     has_deal INTEGER NOT NULL DEFAULT 0,
     has_risk_conflict INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'staged',
     attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 8,
+    next_retry_at_ms INTEGER NOT NULL DEFAULT 0,
     last_error TEXT NULL,
-    payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    published_at TEXT NULL,
     updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_queue ON hx_mq_outbox(topic, status, turn_no);
-CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_session ON hx_mq_outbox(domain, session_id, turn_no);
+CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_due ON hx_mq_outbox(status, next_retry_at_ms, send_time_ms);
+CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_topic ON hx_mq_outbox(topic, status, send_time_ms);
+CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_session ON hx_mq_outbox(domain, session_id, send_time_ms);
+CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_sendtime ON hx_mq_outbox(send_time_ms, turn_no);
 """
 
 # 存量库自动补列（CREATE TABLE IF NOT EXISTS 不会给已有表加列）。两种方言语法兼容的最小 DDL。
@@ -386,7 +398,7 @@ SCHEMA_COLUMN_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
         'hx_messages',
         'reply_to_message_id',
         "ALTER TABLE hx_messages ADD COLUMN reply_to_message_id TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE hx_messages ADD COLUMN reply_to_message_id VARCHAR(255) NOT NULL DEFAULT ''",
+        "ALTER TABLE hx_messages ADD COLUMN reply_to_message_id VARCHAR(191) NOT NULL DEFAULT ''",
     ),
     (
         'hx_messages',
@@ -409,14 +421,98 @@ SCHEMA_COLUMN_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
     (
         'hx_messages',
         'review_status',
-        "ALTER TABLE hx_messages ADD COLUMN review_status TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE hx_messages ADD COLUMN review_status VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
+        "ALTER TABLE hx_messages ADD COLUMN review_status TEXT NOT NULL DEFAULT 'none'",
+        "ALTER TABLE hx_messages ADD COLUMN review_status VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'none'",
     ),
     (
         'hx_qidian_messages',
         'required_files_json',
         'ALTER TABLE hx_qidian_messages ADD COLUMN required_files_json TEXT NULL',
         'ALTER TABLE hx_qidian_messages ADD COLUMN required_files_json TEXT NULL',
+    ),
+    (
+        'hx_mq_outbox',
+        'mq_message_id',
+        "ALTER TABLE hx_mq_outbox ADD COLUMN mq_message_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE hx_mq_outbox ADD COLUMN mq_message_id VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
+    ),
+    (
+        'hx_mq_outbox',
+        'event_id',
+        "ALTER TABLE hx_mq_outbox ADD COLUMN event_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE hx_mq_outbox ADD COLUMN event_id VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
+    ),
+    (
+        'hx_mq_outbox',
+        'route',
+        "ALTER TABLE hx_mq_outbox ADD COLUMN route TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE hx_mq_outbox ADD COLUMN route VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
+    ),
+    (
+        'hx_mq_outbox',
+        'parser_service',
+        "ALTER TABLE hx_mq_outbox ADD COLUMN parser_service TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE hx_mq_outbox ADD COLUMN parser_service VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
+    ),
+    (
+        'hx_mq_outbox',
+        'send_time_ms',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN send_time_ms INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN send_time_ms BIGINT NOT NULL DEFAULT 0',
+    ),
+    (
+        'hx_mq_outbox',
+        'kafka_partition',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN kafka_partition INTEGER NULL',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN kafka_partition INT NULL',
+    ),
+    (
+        'hx_mq_outbox',
+        'kafka_offset',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN kafka_offset INTEGER NULL',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN kafka_offset BIGINT NULL',
+    ),
+    (
+        'hx_mq_outbox',
+        'fast_path',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN fast_path INTEGER NOT NULL DEFAULT 1',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN fast_path TINYINT UNSIGNED NOT NULL DEFAULT 1',
+    ),
+    (
+        'hx_mq_outbox',
+        'has_deal',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN has_deal INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN has_deal TINYINT UNSIGNED NOT NULL DEFAULT 0',
+    ),
+    (
+        'hx_mq_outbox',
+        'has_risk_conflict',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN has_risk_conflict INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN has_risk_conflict TINYINT UNSIGNED NOT NULL DEFAULT 0',
+    ),
+    (
+        'hx_mq_outbox',
+        'payload_sha256',
+        "ALTER TABLE hx_mq_outbox ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE hx_mq_outbox ADD COLUMN payload_sha256 CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
+    ),
+    (
+        'hx_mq_outbox',
+        'max_attempts',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 8',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN max_attempts INT UNSIGNED NOT NULL DEFAULT 8',
+    ),
+    (
+        'hx_mq_outbox',
+        'next_retry_at_ms',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN next_retry_at_ms INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN next_retry_at_ms BIGINT NOT NULL DEFAULT 0',
+    ),
+    (
+        'hx_mq_outbox',
+        'published_at',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN published_at TEXT NULL',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN published_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NULL',
     ),
 )
 
@@ -509,9 +605,14 @@ class _SQLiteDriver:
 
     def init_schema(self) -> None:
         with self._lock:
+            # 先对存量已存在老表执行补列，再执行 SQLITE_SCHEMA_DDL（避免在缺失增量列的老表上创建新索引时报错）
+            for table, column, sqlite_ddl, _mysql_ddl in SCHEMA_COLUMN_MIGRATIONS:
+                cols = {str(r['name']) for r in self._conn.execute(f'PRAGMA table_info({table})').fetchall()}
+                if cols and column not in cols:
+                    self._conn.execute(sqlite_ddl)
             self._conn.executescript(SQLITE_SCHEMA_DDL)
             for table, column, sqlite_ddl, _mysql_ddl in SCHEMA_COLUMN_MIGRATIONS:
-                cols = {r[1] for r in self._conn.execute(f'PRAGMA table_info({table})').fetchall()}
+                cols = {str(r['name']) for r in self._conn.execute(f'PRAGMA table_info({table})').fetchall()}
                 if column not in cols:
                     self._conn.execute(sqlite_ddl)
 
@@ -639,6 +740,35 @@ def parse_mysql_options_from_env(environ: dict[str, str] | None = None) -> dict:
     return opts
 
 
+def parse_mysql_server_version(version_str: str | None) -> tuple[tuple[int, int, int], str]:
+    """解析 MySQL 兼容数据库服务端版本字符串，返回 `((major, minor, patch), vendor)`。
+    识别旧版 MySQL 5.5/5.6/5.7、新版 MySQL 8.0/8.4+，以及 MariaDB / OceanBase / TiDB 等银行常用兼容引擎。
+    """
+    raw = str(version_str or '').strip()
+    low = raw.lower()
+    if 'mariadb' in low:
+        vendor = 'mariadb'
+    elif 'oceanbase' in low:
+        vendor = 'oceanbase'
+    elif 'tidb' in low:
+        vendor = 'tidb'
+    else:
+        vendor = 'mysql'
+    import re as _re
+    m = _re.match(r'^(\d+)\.(\d+)(?:\.(\d+))?', raw)
+    if not m:
+        return (0, 0, 0), vendor
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)), vendor
+
+
+def supports_mysql_odku_row_alias(version_str: str | None) -> bool:
+    """保守判断服务端是否原生支持 `INSERT ... VALUES (...) AS _new ON DUPLICATE KEY UPDATE` (MySQL 8.0.19+)。
+    对于低版本 MySQL 5.5/5.6/5.7/8.0.0~8.0.18、MariaDB、OceanBase、TiDB 或未知版本，一律保守返回 `False`（采用全版本通用 `VALUES(col)`）。
+    """
+    ver_tuple, vendor = parse_mysql_server_version(version_str)
+    return vendor == 'mysql' and ver_tuple >= (8, 0, 19)
+
+
 class _MySQLDriver:
     dialect = 'mysql'
 
@@ -649,12 +779,28 @@ class _MySQLDriver:
         connection_factory=None,
         pool_size: int = 12,
         legacy_odku_values: bool | None = None,
+        compat_mode: str | None = None,
     ) -> None:
         self._opts = dict(mysql_options or {})
-        if legacy_odku_values is None:
-            self._legacy_odku_values = (os.environ.get('MYSQL_LEGACY_ODKU_VALUES') or '').strip().lower() in ('1', 'true', 'yes')
+        eff_mode = (
+            compat_mode
+            if compat_mode is not None
+            else (os.environ.get('MYSQL_COMPAT_MODE') or 'auto')
+        ).strip().lower()
+        self.compat_mode = eff_mode
+        if legacy_odku_values is not None:
+            self._force_legacy_odku: bool | None = bool(legacy_odku_values)
+        elif eff_mode in ('legacy', 'conservative', '5.5', '5.6', '5.7', 'mariadb', 'oceanbase', 'tidb'):
+            self._force_legacy_odku = True
+        elif (os.environ.get('MYSQL_LEGACY_ODKU_VALUES') or '').strip().lower() in ('1', 'true', 'yes'):
+            self._force_legacy_odku = True
         else:
-            self._legacy_odku_values = bool(legacy_odku_values)
+            self._force_legacy_odku = None
+        # 保守默认使用旧版本通用的 VALUES(col)，仅当探测确认为原生 MySQL >= 8.0.19 且未强制 legacy 时才启用 AS _new 行别名
+        self._use_row_alias = False
+        self.server_version: str = ''
+        self.server_vendor: str = 'unknown'
+        self._version_probed = False
         self._pool: queue.LifoQueue = queue.LifoQueue(maxsize=max(2, int(pool_size)))
         self._all_conns: list = []
         self._lock = threading.Lock()
@@ -671,6 +817,40 @@ class _MySQLDriver:
                 conn_opts['password'] = conn_opts['password'].encode('utf-8')
             self._factory = lambda: pymysql.connect(**conn_opts)
 
+    def _probe_version_once(self, conn) -> None:
+        if self._version_probed:
+            return
+        with self._lock:
+            if self._version_probed:
+                return
+            self._version_probed = True
+            ver_str = ''
+            cur = None
+            try:
+                cur = conn.cursor()
+                cur.execute('SELECT VERSION() AS ver')
+                row = cur.fetchone()
+                if isinstance(row, dict):
+                    ver_str = str(row.get('ver') or next(iter(row.values()), '') or '')
+                elif isinstance(row, (tuple, list)) and row:
+                    ver_str = str(row[0] or '')
+            except Exception:
+                ver_str = ''
+            finally:
+                if cur is not None:
+                    try:
+                        cur.close()
+                    except Exception:
+                        pass
+            self.server_version = ver_str
+            _, self.server_vendor = parse_mysql_server_version(ver_str)
+            if self._force_legacy_odku is True:
+                self._use_row_alias = False
+            elif self._force_legacy_odku is False:
+                self._use_row_alias = True if not ver_str else supports_mysql_odku_row_alias(ver_str)
+            else:
+                self._use_row_alias = supports_mysql_odku_row_alias(ver_str)
+
     def _checkout(self):
         while True:
             try:
@@ -679,6 +859,7 @@ class _MySQLDriver:
                 conn = self._factory()
                 with self._lock:
                     self._all_conns.append(conn)
+                self._probe_version_once(conn)
                 return conn
             ping_fn = getattr(conn, 'ping', None)
             if callable(ping_fn):
@@ -721,6 +902,24 @@ class _MySQLDriver:
                     ).strip()
                     if cleaned:
                         cur.execute(cleaned)
+                # 兼容存量旧表增量升级（不使用 MySQL 8.0/MariaDB 差异化的 ADD COLUMN IF NOT EXISTS，采用 SHOW COLUMNS 探测以兼容 MySQL 5.6/5.7/8.0）
+                try:
+                    cur.execute('SHOW COLUMNS FROM hx_mq_outbox')
+                    col_rows = cur.fetchall() or ()
+                    col_names = {
+                        str(r.get('Field') if isinstance(r, dict) else r[0])
+                        for r in col_rows
+                        if r
+                    }
+                    for col_n, col_def in (
+                        ('send_time_ms', 'BIGINT NOT NULL DEFAULT 0'),
+                        ('kafka_partition', 'INT NULL'),
+                        ('kafka_offset', 'BIGINT NULL'),
+                    ):
+                        if col_names and col_n not in col_names:
+                            cur.execute(f'ALTER TABLE hx_mq_outbox ADD COLUMN {col_n} {col_def}')
+                except Exception:
+                    pass
             commit_fn = getattr(conn, 'commit', None)
             if callable(commit_fn):
                 commit_fn()
@@ -778,12 +977,15 @@ class _MySQLDriver:
         update_cols: list[str],
         coalesce_cols: tuple[str, ...] = (),
     ) -> str:
+        if not self._version_probed:
+            conn = self._checkout()
+            self._checkin(conn)
         col_list = ', '.join(cols)
         phs = ', '.join(['?'] * len(cols))
         if not update_cols and not coalesce_cols:
             first_pk = pk_cols[0]
             return f'INSERT INTO {table} ({col_list}) VALUES ({phs}) ON DUPLICATE KEY UPDATE {first_pk}={first_pk}'
-        if self._legacy_odku_values:
+        if not self._use_row_alias:
             updates = ', '.join(
                 [f'{c}=VALUES({c})' for c in update_cols]
                 + [f"{c}=COALESCE(NULLIF(VALUES({c}), ''), {c})" for c in coalesce_cols]
@@ -860,8 +1062,8 @@ def _extract_structured_inquiries(
                 v_val = inq.get('ofr_volume_wan') or inq.get('bid_volume_wan')
             inquiries_rows.append({
                 'domain': domain,
-                'session_id': session_id,
-                'inquiry_id': iid[:128],
+                'session_id': session_id[:110],
+                'inquiry_id': iid[:64],
                 'session_epoch': session_epoch,
                 'inquiry_status': str(inq.get('status') or ui_view.get('inquiry_status') or 'active')[:64],
                 'direction': str(inq.get('our_direction') or ui_view.get('our_direction') or '')[:64],
@@ -876,19 +1078,19 @@ def _extract_structured_inquiries(
                 'counterparty_institution': str(message.get('counterparty_name') or '')[:250],
                 'is_deal': is_d,
                 'version': int(inq.get('version') or 1),
-                'last_message_id': mid[:255],
+                'last_message_id': mid[:191],
                 'payload_json': _json_dumps(inq),
                 'now_s': now_s,
             })
 
         for d_idx, dl in enumerate(deals):
-            did_id = str(dl.get('deal_id') or dl.get('inquiry_id') or f'deal-{mid}-{d_idx + 1}').strip()[:128]
+            did_id = str(dl.get('deal_id') or dl.get('inquiry_id') or f'deal-{mid}-{d_idx + 1}').strip()[:64]
             if not did_id or did_id in seen_ids:
                 continue
             seen_ids.add(did_id)
             inquiries_rows.append({
                 'domain': domain,
-                'session_id': session_id,
+                'session_id': session_id[:110],
                 'inquiry_id': did_id,
                 'session_epoch': session_epoch,
                 'inquiry_status': str(dl.get('confirmation_stage') or 'formal_ticket')[:64],
@@ -904,7 +1106,7 @@ def _extract_structured_inquiries(
                 'counterparty_institution': str(dl.get('counterparty') or message.get('counterparty_name') or '')[:250],
                 'is_deal': 1,
                 'version': 1,
-                'last_message_id': mid[:255],
+                'last_message_id': mid[:191],
                 'payload_json': _json_dumps(dl),
                 'now_s': now_s,
             })
@@ -939,8 +1141,8 @@ def _extract_structured_inquiries(
             a_val = m_inq.get('amount_wan')
             inquiries_rows.append({
                 'domain': domain,
-                'session_id': session_id,
-                'inquiry_id': iid[:128],
+                'session_id': session_id[:110],
+                'inquiry_id': iid[:64],
                 'session_epoch': session_epoch,
                 'inquiry_status': str(m_inq.get('status') or '')[:64],
                 'direction': str(m_inq.get('huaxia_repo_direction') or m_inq.get('funding_direction') or '')[:64],
@@ -955,7 +1157,7 @@ def _extract_structured_inquiries(
                 'counterparty_institution': str(m_inq.get('counterparty_institution_raw') or message.get('counterparty_name') or '')[:250],
                 'is_deal': 0,
                 'version': int(m_inq.get('version') or 1),
-                'last_message_id': mid[:255],
+                'last_message_id': mid[:191],
                 'payload_json': _json_dumps(m_inq),
                 'now_s': now_s,
             })
@@ -963,7 +1165,7 @@ def _extract_structured_inquiries(
         for d_idx, r_dl in enumerate(engine_result.get('deal_results') or []):
             if not isinstance(r_dl, dict):
                 continue
-            rd_id = str(r_dl.get('deal_id') or f'rd-{mid}-{d_idx + 1}').strip()[:128]
+            rd_id = str(r_dl.get('deal_id') or f'rd-{mid}-{d_idx + 1}').strip()[:64]
             if not rd_id:
                 continue
             rdf = r_dl.get('fields') if isinstance(r_dl.get('fields'), dict) else r_dl
@@ -971,7 +1173,7 @@ def _extract_structured_inquiries(
             a_val = rdf.get('amount_wan')
             inquiries_rows.append({
                 'domain': domain,
-                'session_id': session_id,
+                'session_id': session_id[:110],
                 'inquiry_id': rd_id,
                 'session_epoch': session_epoch,
                 'inquiry_status': str(r_dl.get('status') or 'confirmed')[:64],
@@ -987,7 +1189,7 @@ def _extract_structured_inquiries(
                 'counterparty_institution': str(rdf.get('counterparty_institution_raw') or message.get('counterparty_name') or '')[:250],
                 'is_deal': 1,
                 'version': int(r_dl.get('version') or 1),
-                'last_message_id': mid[:255],
+                'last_message_id': mid[:191],
                 'payload_json': _json_dumps(r_dl),
                 'now_s': now_s,
             })
@@ -1216,7 +1418,7 @@ class UnifiedRelationalStore:
             msg_for_db = {k: v for k, v in message.items() if k not in ('original_images', 'verified_files')}
             rr = message.get('reply_reference') if isinstance(message.get('reply_reference'), dict) else {}
             snap = message.get('reply_snapshot') if isinstance(message.get('reply_snapshot'), dict) else None
-            reply_mid = str(message.get('reply_to_message_id') or rr.get('message_id') or (snap or {}).get('message_id') or '').strip()[:255]
+            reply_mid = str(message.get('reply_to_message_id') or rr.get('message_id') or (snap or {}).get('message_id') or '').strip()[:191]
             snap_json = _json_dumps(snap) if snap else None
             trace_json = _json_dumps(parser_trace) if isinstance(parser_trace, dict) else None
             sync_flags = [f for f in (review_flags or []) if isinstance(f, dict)]
@@ -2432,7 +2634,7 @@ class UnifiedRelationalStore:
                 (
                     meta['file_id'], meta['sha256'], int(meta.get('size') or 0), str(meta.get('mime') or '')[:128],
                     str(meta.get('type') or 'file')[:16], str(meta.get('name') or '')[:255], str(meta.get('storage_path') or '')[:512],
-                    str(meta.get('self_id') or '')[:128], str(meta.get('message_id') or '')[:255], now_s, now_s,
+                    str(meta.get('self_id') or '')[:128], str(meta.get('message_id') or '')[:191], now_s, now_s,
                 ),
             )
         return True
@@ -2812,57 +3014,175 @@ class UnifiedRelationalStore:
         return counts
 
     # ------------------------------------------------------------------
-    # 5b. MQ 待消费暂存队列 (hx_mq_outbox)
+    # 5b. 零篡改 MQ 消息队列与暂存 Outbox 表 (hx_mq_outbox：payload_json 与 payload_sha256 永不二次覆写)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _format_mq_outbox_row(row: dict) -> dict:
+        mq_id = str(row.get('mq_message_id') or row.get('event_id') or '')
+        ev_id = str(row.get('event_id') or mq_id)
+        payload_json = str(row.get('payload_json') or '{}')
+        payload_obj = _json_loads(payload_json, {})
+        payload_sha = str(row.get('payload_sha256') or '') or hashlib.sha256(payload_json.encode('utf-8')).hexdigest()
+        st_col = int(row.get('send_time_ms') or 0)
+        if st_col <= 0 and isinstance(payload_obj, dict):
+            raw_st = payload_obj.get('sendTime')
+            if isinstance(raw_st, (int, float)) and not isinstance(raw_st, bool) and raw_st > 0:
+                st_col = int(raw_st)
+            elif isinstance(raw_st, str) and raw_st.strip():
+                s_st = raw_st.strip()
+                if s_st.isdigit():
+                    st_col = int(s_st)
+                else:
+                    try:
+                        st_col = int(datetime.fromisoformat(s_st.replace('Z', '+00:00')).timestamp() * 1000)
+                    except ValueError:
+                        pass
+        fast_val = row.get('fast_path')
+        return {
+            'mq_message_id': mq_id,
+            'event_id': ev_id,
+            'topic': row['topic'],
+            'route': row.get('route') or '',
+            'parser_service': row.get('parser_service') or '',
+            'domain': row['domain'],
+            'session_id': row['session_id'],
+            'session_epoch': row.get('session_epoch') or '',
+            'turn_no': int(row.get('turn_no') or 0),
+            'message_id': row['message_id'],
+            'partition_key': row.get('partition_key') or '',
+            'send_time_ms': st_col,
+            'kafka_partition': int(row['kafka_partition']) if row.get('kafka_partition') is not None else None,
+            'kafka_offset': int(row['kafka_offset']) if row.get('kafka_offset') is not None else None,
+            'fast_path': True if fast_val is None else bool(int(fast_val) if isinstance(fast_val, (int, str)) and str(fast_val).isdigit() else fast_val),
+            'has_deal': bool(int(row['has_deal']) if isinstance(row.get('has_deal'), str) and str(row['has_deal']).isdigit() else row.get('has_deal')),
+            'has_risk_conflict': bool(int(row['has_risk_conflict']) if isinstance(row.get('has_risk_conflict'), str) and str(row['has_risk_conflict']).isdigit() else row.get('has_risk_conflict')),
+            'payload_json': payload_json,
+            'payload_sha256': payload_sha,
+            'payload': payload_obj,
+            'status': row['status'],
+            'attempts': int(row.get('attempts') or 0),
+            'max_attempts': int(row.get('max_attempts') or 8),
+            'next_retry_at_ms': int(row.get('next_retry_at_ms') or 0),
+            'last_error': row.get('last_error'),
+            'created_at': row['created_at'],
+            'published_at': row.get('published_at'),
+            'updated_at': row['updated_at'],
+        }
+
     def save_mq_outbox_record(self, rec: dict) -> None:
+        """首次持久化 MQ 消息：同时支持 mq_message_id 与 event_id，若主键已存在仅更新投递状态元数据，严禁覆写 payload_json 与 payload_sha256。"""
         now_s = utc_now_iso()
+        mq_id = str(rec.get('mq_message_id') or rec.get('event_id') or '').strip()[:96]
+        if not mq_id:
+            raise ValueError('MQ_MESSAGE_ID_OR_EVENT_ID_REQUIRED')
+        ev_id = str(rec.get('event_id') or mq_id).strip()[:96]
+        if 'payload_json' in rec and rec['payload_json'] is not None:
+            raw_payload_json = str(rec['payload_json'])
+        else:
+            raw_payload_json = _json_dumps(rec.get('payload') or {})
+        payload_sha = str(rec.get('payload_sha256') or '').strip() or hashlib.sha256(raw_payload_json.encode('utf-8')).hexdigest()
+
         sql = self._driver.upsert_sql(
             'hx_mq_outbox',
             [
-                'event_id', 'topic', 'parser_service', 'domain', 'session_id', 'session_epoch',
-                'turn_no', 'message_id', 'partition_key', 'fast_path', 'has_deal',
-                'has_risk_conflict', 'status', 'attempts', 'last_error', 'payload_json',
-                'created_at', 'updated_at',
+                'mq_message_id', 'event_id', 'topic', 'route', 'parser_service', 'domain',
+                'session_id', 'session_epoch', 'turn_no', 'message_id', 'partition_key',
+                'send_time_ms', 'kafka_partition', 'kafka_offset',
+                'fast_path', 'has_deal', 'has_risk_conflict',
+                'payload_json', 'payload_sha256', 'status', 'attempts', 'max_attempts',
+                'next_retry_at_ms', 'last_error', 'created_at', 'published_at', 'updated_at',
             ],
-            ['event_id'],
+            ['mq_message_id'],
             [
-                'turn_no', 'fast_path', 'has_deal', 'has_risk_conflict', 'status',
-                'attempts', 'last_error', 'payload_json', 'updated_at',
+                'kafka_partition', 'kafka_offset', 'status', 'attempts', 'max_attempts',
+                'next_retry_at_ms', 'last_error', 'published_at', 'updated_at',
             ],
         )
         with self._driver.transaction(write=True) as cur:
             cur.execute(
                 sql,
                 (
-                    str(rec['event_id'])[:64],
-                    str(rec.get('topic') or ''),
-                    str(rec.get('parser_service') or ''),
-                    str(rec.get('domain') or ''),
-                    str(rec.get('session_id') or ''),
-                    str(rec.get('session_epoch') or ''),
+                    mq_id,
+                    ev_id,
+                    str(rec.get('topic') or '')[:128],
+                    str(rec.get('route') or '')[:32],
+                    str(rec.get('parser_service') or '')[:32],
+                    str(rec.get('domain') or '')[:32],
+                    str(rec.get('session_id') or '')[:180],
+                    str(rec.get('session_epoch') or '')[:32],
                     int(rec.get('turn_no') or 0),
-                    str(rec.get('message_id') or ''),
-                    str(rec.get('partition_key') or ''),
+                    str(rec.get('message_id') or '')[:191],
+                    str(rec.get('partition_key') or '')[:191],
+                    int(rec.get('send_time_ms') or 0),
+                    rec.get('kafka_partition'),
+                    rec.get('kafka_offset'),
                     1 if rec.get('fast_path', True) else 0,
                     1 if rec.get('has_deal') else 0,
                     1 if rec.get('has_risk_conflict') else 0,
+                    raw_payload_json,
+                    payload_sha[:64],
                     str(rec.get('status') or 'staged')[:32],
                     int(rec.get('attempts') or 0),
+                    int(rec.get('max_attempts') or 8),
+                    int(rec.get('next_retry_at_ms') or 0),
                     (str(rec['last_error'])[:250] if rec.get('last_error') else None),
-                    _json_dumps(rec.get('payload') or {}),
                     str(rec.get('created_at') or now_s),
-                    now_s,
+                    rec.get('published_at'),
+                    str(rec.get('updated_at') or now_s),
                 ),
             )
+
+    def update_mq_outbox_delivery_state(self, rec: dict) -> None:
+        """更新 MQ 投递状态（SQL 语句物理层面不包含 payload_json / payload_sha256 列，100% 保证零篡改）。"""
+        now_s = rec.get('updated_at') or utc_now_iso()
+        mq_id = str(rec.get('mq_message_id') or rec.get('event_id') or '')
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(
+                'UPDATE hx_mq_outbox SET kafka_partition=?, kafka_offset=?, status=?, attempts=?, max_attempts=?, '
+                'next_retry_at_ms=?, last_error=?, published_at=?, updated_at=? WHERE mq_message_id=?',
+                (
+                    rec.get('kafka_partition'),
+                    rec.get('kafka_offset'),
+                    rec['status'],
+                    int(rec.get('attempts') or 0),
+                    int(rec.get('max_attempts') or 8),
+                    int(rec.get('next_retry_at_ms') or 0),
+                    (str(rec['last_error'])[:250] if rec.get('last_error') else None),
+                    rec.get('published_at'),
+                    now_s,
+                    mq_id,
+                ),
+            )
+
+    def get_mq_outbox_record(self, mq_message_id: str) -> dict | None:
+        with self._driver.transaction(write=False) as cur:
+            cur.execute('SELECT * FROM hx_mq_outbox WHERE mq_message_id=? OR event_id=? LIMIT 1', (mq_message_id, mq_message_id))
+            row = cur.fetchone()
+            return self._format_mq_outbox_row(row) if row else None
+
+    def claim_due_mq_outbox_records(self, *, limit: int = 100) -> list[dict]:
+        now_ms = epoch_ms_now()
+        lim = max(1, min(int(limit), 500))
+        with self._driver.transaction(write=False) as cur:
+            cur.execute(
+                "SELECT * FROM hx_mq_outbox WHERE route <> 'staging' AND status IN ('staged', 'retry_pending') AND next_retry_at_ms <= ? "
+                "ORDER BY send_time_ms ASC, turn_no ASC, created_at ASC LIMIT ?",
+                (now_ms, lim),
+            )
+            rows = cur.fetchall()
+        return [self._format_mq_outbox_row(r) for r in rows]
 
     def list_mq_outbox_records(
         self,
         *,
         domain: str | None = None,
         topic: str | None = None,
+        route: str | None = None,
+        exclude_route: str | None = None,
         session_id: str | None = None,
         status: str | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[dict]:
         clauses: list[str] = []
         args: list = []
@@ -2872,6 +3192,12 @@ class UnifiedRelationalStore:
         if topic:
             clauses.append('topic=?')
             args.append(topic)
+        if route:
+            clauses.append('route=?')
+            args.append(route)
+        if exclude_route:
+            clauses.append('route<>?')
+            args.append(exclude_route)
         if session_id:
             clauses.append('session_id=?')
             args.append(session_id)
@@ -2880,44 +3206,25 @@ class UnifiedRelationalStore:
             args.append(status)
         where_sql = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
         lim = max(1, min(int(limit), 500))
+        off = max(0, int(offset))
         with self._driver.transaction(write=False) as cur:
             cur.execute(
-                f'SELECT * FROM hx_mq_outbox{where_sql} ORDER BY turn_no ASC, created_at ASC LIMIT ?',
-                tuple([*args, lim]),
+                f'SELECT * FROM hx_mq_outbox{where_sql} ORDER BY send_time_ms ASC, turn_no ASC, created_at ASC LIMIT ? OFFSET ?',
+                tuple([*args, lim, off]),
             )
             rows = cur.fetchall()
-        out = []
-        for r in rows:
-            out.append({
-                'event_id': r['event_id'],
-                'topic': r['topic'],
-                'parser_service': r['parser_service'],
-                'domain': r['domain'],
-                'session_id': r['session_id'],
-                'session_epoch': r['session_epoch'],
-                'turn_no': int(r['turn_no'] or 0),
-                'message_id': r['message_id'],
-                'partition_key': r['partition_key'],
-                'fast_path': bool(r['fast_path']),
-                'has_deal': bool(r['has_deal']),
-                'has_risk_conflict': bool(r['has_risk_conflict']),
-                'status': r['status'],
-                'attempts': int(r['attempts'] or 0),
-                'last_error': r['last_error'],
-                'payload': _json_loads(r['payload_json'], {}),
-                'created_at': r['created_at'],
-                'updated_at': r['updated_at'],
-            })
-        return out
+        return [self._format_mq_outbox_row(r) for r in rows]
 
     def mq_outbox_counts_snapshot(self) -> dict[str, int]:
-        counts: dict[str, int] = {'total': 0}
+        counts: dict[str, int] = {}
+        total = 0
         with self._driver.transaction(write=False) as cur:
             cur.execute('SELECT topic, status, COUNT(*) AS cnt FROM hx_mq_outbox GROUP BY topic, status')
             for r in cur.fetchall():
                 c = int(r['cnt'] or 0)
                 counts[f"{r['topic']}:{r['status']}"] = c
-                counts['total'] += c
+                total += c
+        counts['total'] = total
         return counts
 
     # ------------------------------------------------------------------
@@ -2931,16 +3238,24 @@ class UnifiedRelationalStore:
                 table_counts[tbl] = int((cur.fetchone() or {}).get('cnt') or 0)
             cur.execute("SELECT status, COUNT(*) AS cnt FROM hx_downstream_outbox GROUP BY status")
             outbox_by_status = {r['status']: int(r['cnt'] or 0) for r in cur.fetchall()}
+            cur.execute("SELECT status, COUNT(*) AS cnt FROM hx_mq_outbox GROUP BY status")
+            mq_outbox_by_status = {r['status']: int(r['cnt'] or 0) for r in cur.fetchall()}
             cur.execute("SELECT status, COUNT(*) AS cnt FROM hx_qidian_messages GROUP BY status")
             qidian_queue = {r['status']: int(r['cnt'] or 0) for r in cur.fetchall()}
-        return {
+        out_stats = {
             'enabled': True,
             'dialect': self.dialect,
             'target': self.target_url,
             'tables': table_counts,
             'outbox_by_status': outbox_by_status,
+            'mq_outbox_by_status': mq_outbox_by_status,
             'qidian_queue_by_status': qidian_queue,
         }
+        if isinstance(self._driver, _MySQLDriver):
+            out_stats['server_version'] = self._driver.server_version
+            out_stats['server_vendor'] = self._driver.server_vendor
+            out_stats['odku_mode'] = 'row_alias_8019' if self._driver._use_row_alias else 'values_legacy_compat'
+        return out_stats
 
 
 def build_relational_store_from_env(

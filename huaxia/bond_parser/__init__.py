@@ -1,20 +1,62 @@
-"""现券解析服务包（huaxia.bond_parser）：面向现券询价、行情、独立成交六要素判定与业务可感知视图输出。"""
+"""现券解析服务包（huaxia.bond_parser）：统一支持现券询价/行情/独立成交六要素判定、森浦 Quebee 三接口规则提取、ES 模糊补全与不可变 MQ 报文构造。"""
 from __future__ import annotations
 
-from .business_view import (
+from huaxia.bond_parser.business_view import (
     BOND_BUSINESS_COLUMNS,
     BondIdentityResolver,
     build_bond_business_rows,
+    classify_settlement_form,
     complete_bond_identity,
+    format_business_price,
     format_price_2d,
 )
-from .driver import (
+from huaxia.bond_parser.driver import (
+    BondParserDriver,
+    BondParserUnavailable,
+    DriverRunResult,
     EmbeddedBondParserDriver,
     HttpBondParserDriver,
     build_bond_parser_driver,
 )
-from .pipeline import BOND_PARSER_SCHEMA_VERSION, BondPipeline, parse_bond_payload
-from .service import BondParserHTTPServer, build_bond_pipeline_from_env, make_bond_parser_handler
+from huaxia.bond_parser.extractors import (
+    extract_bargain_flag,
+    extract_bilateral_side_flags,
+    extract_broker_comp_id,
+    extract_oco_flag,
+    extract_price_type_and_value,
+    extract_private_quote_flag,
+    extract_quebee_side,
+    extract_quote_divided_flag,
+    extract_security_type,
+    extract_settlement_quebee,
+    extract_trade_conditions,
+    extract_yield_type,
+    format_epoch_ms,
+    format_quebee_number,
+    format_quebee_size,
+    format_trade_date_yyyymmdd,
+    format_transact_time_ms,
+)
+from huaxia.bond_parser.pipeline import (
+    BOND_PARSER_SCHEMA_VERSION,
+    BondParseResponse,
+    BondParserError,
+    BondPipeline,
+    BondTraceDict,
+    parse_bond_payload,
+)
+from huaxia.bond_parser.quebee import (
+    QUEBEE_TOPIC_DEAL_DEFAULT,
+    QUEBEE_TOPIC_INQUIRY_DEFAULT,
+    QUEBEE_TOPIC_QUOTE_DEFAULT,
+    build_quebee_mq_messages,
+    enrich_spot_result_with_quebee_fields,
+)
+from huaxia.bond_parser.service import (
+    BondParserHTTPServer,
+    build_bond_pipeline_from_env,
+    make_bond_parser_handler,
+)
 
 parse_bond_message = parse_bond_payload
 
@@ -22,15 +64,45 @@ __all__ = [
     'BOND_BUSINESS_COLUMNS',
     'BOND_PARSER_SCHEMA_VERSION',
     'BondIdentityResolver',
+    'BondParseResponse',
+    'BondParserDriver',
+    'BondParserError',
     'BondParserHTTPServer',
+    'BondParserUnavailable',
     'BondPipeline',
+    'BondTraceDict',
+    'DriverRunResult',
     'EmbeddedBondParserDriver',
     'HttpBondParserDriver',
+    'QUEBEE_TOPIC_DEAL_DEFAULT',
+    'QUEBEE_TOPIC_INQUIRY_DEFAULT',
+    'QUEBEE_TOPIC_QUOTE_DEFAULT',
     'build_bond_business_rows',
     'build_bond_parser_driver',
     'build_bond_pipeline_from_env',
+    'build_quebee_mq_messages',
+    'classify_settlement_form',
     'complete_bond_identity',
+    'enrich_spot_result_with_quebee_fields',
+    'extract_bargain_flag',
+    'extract_bilateral_side_flags',
+    'extract_broker_comp_id',
+    'extract_oco_flag',
+    'extract_price_type_and_value',
+    'extract_private_quote_flag',
+    'extract_quebee_side',
+    'extract_quote_divided_flag',
+    'extract_security_type',
+    'extract_settlement_quebee',
+    'extract_trade_conditions',
+    'extract_yield_type',
+    'format_business_price',
+    'format_epoch_ms',
     'format_price_2d',
+    'format_quebee_number',
+    'format_quebee_size',
+    'format_trade_date_yyyymmdd',
+    'format_transact_time_ms',
     'make_bond_parser_handler',
     'parse_bond_message',
     'parse_bond_payload',

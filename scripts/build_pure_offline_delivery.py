@@ -102,10 +102,22 @@ def trace_ast_closure(entry_files: list[Path]) -> tuple[list[str], list[str]]:
             mods: list[str] = []
             if isinstance(node, ast.Import):
                 mods = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                mods = [node.module]
-                if node.module in ('huaxia', 'scripts'):
-                    mods.extend(f'{node.module}.{a.name}' for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if getattr(node, 'level', 0) > 0:
+                    try:
+                        rel_parts = list(cur.resolve().relative_to(ROOT.resolve()).parts)
+                    except ValueError:
+                        rel_parts = []
+                    if len(rel_parts) > node.level:
+                        base_parts = rel_parts[: -node.level]
+                        if node.module:
+                            mods = ['.'.join([*base_parts, node.module])]
+                        else:
+                            mods = ['.'.join([*base_parts, a.name]) for a in node.names]
+                elif node.module:
+                    mods = [node.module]
+                    if node.module in ('huaxia', 'scripts'):
+                        mods.extend(f'{node.module}.{a.name}' for a in node.names)
             for m in mods:
                 top = m.split('.')[0]
                 if top == 'huaxia':
@@ -115,6 +127,12 @@ def trace_ast_closure(entry_files: list[Path]) -> tuple[list[str], list[str]]:
                         if cand.is_file():
                             huaxia_files.add(f'huaxia/{parts[1]}.py')
                             queue.append(cand)
+                        pkg_dir = ROOT / 'huaxia' / parts[1]
+                        if pkg_dir.is_dir() and (pkg_dir / '__init__.py').is_file():
+                            for sub_py in sorted(pkg_dir.rglob('*.py')):
+                                rel_sub = sub_py.relative_to(ROOT).as_posix()
+                                huaxia_files.add(rel_sub)
+                                queue.append(sub_py)
                 elif top == 'scripts':
                     script_files.add('scripts/__init__.py')
                     parts = m.split('.')
@@ -123,7 +141,7 @@ def trace_ast_closure(entry_files: list[Path]) -> tuple[list[str], list[str]]:
                         if cand.is_file():
                             script_files.add(f'scripts/{parts[1]}.py')
                             queue.append(cand)
-                elif top not in stdlib and top not in ('__future__', 'yaml'):
+                elif top not in stdlib and top not in ('__future__', 'yaml', 'pymysql', 'oracledb', 'cx_Oracle'):
                     raise RuntimeError(f'NON_STDLIB_DEPENDENCY_DETECTED: {cur} imports {m}')
     return sorted(huaxia_files), sorted(script_files)
 

@@ -1,7 +1,7 @@
-"""资金（回购）业务可感知输出提取与跑批表样标准化。"""
+"""资金（回购）业务可感知输出提取与跑批表样标准化（纯标准库）。"""
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 REPO_BUSINESS_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -63,8 +63,9 @@ def build_repo_business_rows(
     message: dict[str, Any] | None = None,
     parser_trace: dict[str, Any] | None = None,
     review_flags: list[dict[str, Any]] | None = None,
+    es_resolved: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """将资金单轮解析结果转化为精简业务可感知记录列表（行情 / 询价 / 成交 / 验券）。"""
+    """将资金单轮解析结果转化为精简业务可感知记录列表（含模糊匹配标准化产品户、资管计划、机构、债券代码）。"""
     msg = message or {}
     direction = str(msg.get('message_direction') or 'received').strip().lower()
     is_sent = (direction == 'sent')
@@ -72,6 +73,14 @@ def build_repo_business_rows(
     mid = str(msg.get('message_id') or engine_result.get('message_id') or '')
     changes = list(engine_result.get('changes') or [])
     collaterals = list(engine_result.get('collateral_results') or [])
+
+    es_info = es_resolved or engine_result.get('es_entity_recognitions') or {}
+    our_ent = es_info.get('our_account_entity') if isinstance(es_info.get('our_account_entity'), dict) else {}
+    cp_ent = es_info.get('counterparty_account_entity') if isinstance(es_info.get('counterparty_account_entity'), dict) else {}
+    cp_inst_ent = es_info.get('counterparty_institution_entity') if isinstance(es_info.get('counterparty_institution_entity'), dict) else {}
+
+    our_std_code = str(our_ent.get('code') or '')
+    cp_std_code = str(cp_ent.get('code') or cp_inst_ent.get('code') or '')
 
     trace = parser_trace or {}
     fast_path = bool(trace.get('fast_path', True))
@@ -124,8 +133,10 @@ def build_repo_business_rows(
             'inquiry_id': d.get('inquiry_id') or '',
             'deal_amount_wan': amt_v,
             'deal_rate_pct': rate_v,
-            'our_account': df.get('our_account_raw') or '',
-            'counterparty_name': cp_disp,
+            'our_account': df.get('our_account_raw') or str(our_ent.get('full_name') or ''),
+            'our_account_code': our_std_code,
+            'counterparty_name': cp_disp or str(cp_ent.get('full_name') or cp_inst_ent.get('full_name') or ''),
+            'counterparty_code': cp_std_code,
             'settlement_speed': df.get('settlement_speed') or 'T+0',
             'collateral_summary': df.get('collateral_summary') or _summarize_collateral(df, collaterals),
             'fast_path': fast_path,
@@ -150,7 +161,6 @@ def build_repo_business_rows(
         if not is_touched:
             continue
         if iid in deal_inq_ids and ev_kind != 'cancel':
-            # 本轮已输出该询价对应的独立成交记录，不重复输出冗余询价行
             continue
         inf = inq.get('fields') or {}
         st_val = str(inq.get('status') or 'draft')
@@ -182,8 +192,10 @@ def build_repo_business_rows(
             'inquiry_id': iid,
             'deal_amount_wan': None,
             'deal_rate_pct': None,
-            'our_account': inf.get('our_account_raw') or '',
-            'counterparty_name': inf.get('counterparty_account_raw') or inf.get('counterparty_institution_raw') or '',
+            'our_account': inf.get('our_account_raw') or str(our_ent.get('full_name') or ''),
+            'our_account_code': our_std_code,
+            'counterparty_name': inf.get('counterparty_account_raw') or inf.get('counterparty_institution_raw') or str(cp_ent.get('full_name') or ''),
+            'counterparty_code': cp_std_code,
             'settlement_speed': inf.get('settlement_speed') or 'T+0',
             'collateral_summary': _summarize_collateral(inf, collaterals),
             'fast_path': fast_path,
@@ -217,7 +229,9 @@ def build_repo_business_rows(
             'deal_amount_wan': None,
             'deal_rate_pct': None,
             'our_account': '',
+            'our_account_code': '',
             'counterparty_name': '',
+            'counterparty_code': '',
             'settlement_speed': 'T+0',
             'collateral_summary': _summarize_collateral(qf),
             'fast_path': fast_path,

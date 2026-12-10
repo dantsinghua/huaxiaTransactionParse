@@ -39,9 +39,19 @@ export const MONEY_PASTE_SAMPLE = [
 
 export const ES_QUERY_PRESETS = [
   '请问中信证券的华泰鸿利3号用华夏纯债30天A买110066.IB能做2000万吗',
+  '国泰海通的君德利A、',
+  '刚招银谈得共建02优不给福临广盈了，出给海通证券的优得利短债',
+  '国泰海通、海通证券、国泰证券、国君；中信-福临广盈7、福临7、广盈-7、福临广盈7',
   '汇盈2号借7天1.5亿发海岳信托锦程8号，押券1105001、1680102.IB、24首旅MTN011B',
-  '中讯证券股份有限公司与日照经济技术开发区书法家协会申购金能转责和7082.IB',
 ];
+
+export function formatSendTimeMs(epochMs) {
+  const n = Number(epochMs);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  const d = new Date(n);
+  const pad = (x, len = 2) => String(x).padStart(len, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+}
 
 export const ES_TYPE_NAMES_CN = {
   institution: '机构',

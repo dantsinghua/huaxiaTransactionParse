@@ -40,6 +40,26 @@ export class BackendApiClient {
     return `${base}${sep}api_key=${encodeURIComponent(this.apiKey)}`;
   }
 
+  buildWsUrl(path = '/v1/mq/ws', params = {}) {
+    let base = this.baseUrl;
+    if (!base && typeof window !== 'undefined' && window.location) {
+      base = `${window.location.protocol}//${window.location.host}`;
+    }
+    const wsBase = String(base || 'http://127.0.0.1:18181')
+      .replace(/^https:\/\//i, 'wss://')
+      .replace(/^http:\/\//i, 'ws://')
+      .replace(/\/+$/, '');
+    const qs = new URLSearchParams();
+    Object.entries(params || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    });
+    if (this.apiKey) {
+      qs.set('api_key', this.apiKey);
+    }
+    const qStr = qs.toString();
+    return `${wsBase}${path}${qStr ? '?' + qStr : ''}`;
+  }
+
   _headers(extra = {}) {
     const h = { Accept: 'application/json', ...extra };
     if (this.apiKey) {
@@ -182,13 +202,25 @@ export class BackendApiClient {
     return this.requestJson('POST', '/v1/workflows/probe', payload);
   }
 
-  // ES 主数据模糊匹配与同步
+  // ES 主数据模糊匹配与同步（支持文件定时 file_schedule / 数据库定时抽取 db_schedule / 数据库实时直查 db_direct）
   getEsStatus(preview = 20) {
     return this.requestJson('GET', `/v1/entities/es-status?preview=${encodeURIComponent(preview)}`);
   }
 
   updateEsConfig(payload) {
     return this.requestJson('POST', '/v1/entities/es-config', payload);
+  }
+
+  probeMasterDb(masterDb) {
+    return this.requestJson('POST', '/v1/entities/db-probe', { master_db: masterDb });
+  }
+
+  lookupEntityByPk(entityType, primaryKey) {
+    const q = new URLSearchParams({
+      entity_type: String(entityType || ''),
+      primary_key: String(primaryKey || ''),
+    });
+    return this.requestJson('GET', `/v1/entities/by-pk?${q.toString()}`);
   }
 
   syncEs(payload) {
@@ -202,5 +234,28 @@ export class BackendApiClient {
 
   fuzzyMatch(payload) {
     return this.requestJson('POST', '/v1/entities/fuzzy-match', payload);
+  }
+
+  // 标准采集端原始消息上报接口（即收即写入 huaxia.repo.message）
+  postCollectorMessage(payload, { parse = true } = {}) {
+    return this.requestJson('POST', `/v1/messages?parse=${parse ? '1' : '0'}`, payload);
+  }
+
+  // Kafka MQ 队列消息按 sendTime 查询与手工重推
+  listMqMessages({ domain = '', sessionId = '', topic = '', status = '', limit = 200 } = {}) {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (domain) params.set('domain', domain);
+    if (sessionId) params.set('session_id', sessionId);
+    if (topic) params.set('topic', topic);
+    if (status) params.set('status', status);
+    return this.requestJson('GET', `/v1/mq/messages?${params.toString()}`);
+  }
+
+  drainMq(limit = 100) {
+    return this.requestJson('POST', '/v1/mq/drain', { limit });
+  }
+
+  retryMqMessage(mqMessageId) {
+    return this.requestJson('POST', `/v1/mq/messages/${encodeURIComponent(mqMessageId)}/retry`, {});
   }
 }

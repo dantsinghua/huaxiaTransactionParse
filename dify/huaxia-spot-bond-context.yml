@@ -2558,7 +2558,10 @@ workflow:
           s*\\d+(?:\\.\\d+)?\\s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|\\s*\\d{3,6})?\\s*[!！。.~～]*$',\n                    ln,\n   \
           \                 re.I,\n                )\n            )\n        )\n        has_take_confirm = (\n           \
           \ not line_had_conditional_stripped\n            and (\n                (is_sent and bool(re.search(r'给我[吧了呀ba~～]*|给偶[吧了呀~～]*|要了|收了|给你[吧了呀~～]*|(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
-          \ ln, re.I)))\n                or (not is_sent and bool(re.search(r'(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
+          \ ln, re.I)))\n                or (\n                    is_sent\n                    and yield_pct is None\n  \
+          \                  and not decimal_yields\n                    and not digit_tokens\n                    and not\
+          \ CONFIRM_NEGATION_GUARD_RE.search(ln)\n                    and bool(re.search(r'(?<![0-9.])(?:点吧|点了吧|点一下|那我点)',\
+          \ ln))\n                )\n                or (not is_sent and bool(re.search(r'(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
           \ ln, re.I)))\n            )\n        )\n\n        is_standalone_trade_tuple = bool(\n            not state.get('bond_anchors')\n\
           \            and not state.get('inquiries')\n            and '继续' not in ln\n            and (yield_pct is not None\
           \ or net_price is not None or full_price is not None)\n            and (volume_wan is not None or settlement_raw\
@@ -6248,7 +6251,10 @@ workflow:
           s*\\d+(?:\\.\\d+)?\\s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|\\s*\\d{3,6})?\\s*[!！。.~～]*$',\n                    ln,\n   \
           \                 re.I,\n                )\n            )\n        )\n        has_take_confirm = (\n           \
           \ not line_had_conditional_stripped\n            and (\n                (is_sent and bool(re.search(r'给我[吧了呀ba~～]*|给偶[吧了呀~～]*|要了|收了|给你[吧了呀~～]*|(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
-          \ ln, re.I)))\n                or (not is_sent and bool(re.search(r'(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
+          \ ln, re.I)))\n                or (\n                    is_sent\n                    and yield_pct is None\n  \
+          \                  and not decimal_yields\n                    and not digit_tokens\n                    and not\
+          \ CONFIRM_NEGATION_GUARD_RE.search(ln)\n                    and bool(re.search(r'(?<![0-9.])(?:点吧|点了吧|点一下|那我点)',\
+          \ ln))\n                )\n                or (not is_sent and bool(re.search(r'(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
           \ ln, re.I)))\n            )\n        )\n\n        is_standalone_trade_tuple = bool(\n            not state.get('bond_anchors')\n\
           \            and not state.get('inquiries')\n            and '继续' not in ln\n            and (yield_pct is not None\
           \ or net_price is not None or full_price is not None)\n            and (volume_wan is not None or settlement_raw\
@@ -10026,7 +10032,10 @@ workflow:
           s*\\d+(?:\\.\\d+)?\\s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|\\s*\\d{3,6})?\\s*[!！。.~～]*$',\n                    ln,\n   \
           \                 re.I,\n                )\n            )\n        )\n        has_take_confirm = (\n           \
           \ not line_had_conditional_stripped\n            and (\n                (is_sent and bool(re.search(r'给我[吧了呀ba~～]*|给偶[吧了呀~～]*|要了|收了|给你[吧了呀~～]*|(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
-          \ ln, re.I)))\n                or (not is_sent and bool(re.search(r'(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
+          \ ln, re.I)))\n                or (\n                    is_sent\n                    and yield_pct is None\n  \
+          \                  and not decimal_yields\n                    and not digit_tokens\n                    and not\
+          \ CONFIRM_NEGATION_GUARD_RE.search(ln)\n                    and bool(re.search(r'(?<![0-9.])(?:点吧|点了吧|点一下|那我点)',\
+          \ ln))\n                )\n                or (not is_sent and bool(re.search(r'(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
           \ ln, re.I)))\n            )\n        )\n\n        is_standalone_trade_tuple = bool(\n            not state.get('bond_anchors')\n\
           \            and not state.get('inquiries')\n            and '继续' not in ln\n            and (yield_pct is not None\
           \ or net_price is not None or full_price is not None)\n            and (volume_wan is not None or settlement_raw\
@@ -13598,7 +13607,10 @@ workflow:
           s*\\d+(?:\\.\\d+)?\\s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|\\s*\\d{3,6})?\\s*[!！。.~～]*$',\n                    ln,\n   \
           \                 re.I,\n                )\n            )\n        )\n        has_take_confirm = (\n           \
           \ not line_had_conditional_stripped\n            and (\n                (is_sent and bool(re.search(r'给我[吧了呀ba~～]*|给偶[吧了呀~～]*|要了|收了|给你[吧了呀~～]*|(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
-          \ ln, re.I)))\n                or (not is_sent and bool(re.search(r'(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
+          \ ln, re.I)))\n                or (\n                    is_sent\n                    and yield_pct is None\n  \
+          \                  and not decimal_yields\n                    and not digit_tokens\n                    and not\
+          \ CONFIRM_NEGATION_GUARD_RE.search(ln)\n                    and bool(re.search(r'(?<![0-9.])(?:点吧|点了吧|点一下|那我点)',\
+          \ ln))\n                )\n                or (not is_sent and bool(re.search(r'(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
           \ ln, re.I)))\n            )\n        )\n\n        is_standalone_trade_tuple = bool(\n            not state.get('bond_anchors')\n\
           \            and not state.get('inquiries')\n            and '继续' not in ln\n            and (yield_pct is not None\
           \ or net_price is not None or full_price is not None)\n            and (volume_wan is not None or settlement_raw\
@@ -17277,7 +17289,10 @@ workflow:
           s*\\d+(?:\\.\\d+)?\\s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|\\s*\\d{3,6})?\\s*[!！。.~～]*$',\n                    ln,\n   \
           \                 re.I,\n                )\n            )\n        )\n        has_take_confirm = (\n           \
           \ not line_had_conditional_stripped\n            and (\n                (is_sent and bool(re.search(r'给我[吧了呀ba~～]*|给偶[吧了呀~～]*|要了|收了|给你[吧了呀~～]*|(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
-          \ ln, re.I)))\n                or (not is_sent and bool(re.search(r'(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
+          \ ln, re.I)))\n                or (\n                    is_sent\n                    and yield_pct is None\n  \
+          \                  and not decimal_yields\n                    and not digit_tokens\n                    and not\
+          \ CONFIRM_NEGATION_GUARD_RE.search(ln)\n                    and bool(re.search(r'(?<![0-9.])(?:点吧|点了吧|点一下|那我点)',\
+          \ ln))\n                )\n                or (not is_sent and bool(re.search(r'(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])',\
           \ ln, re.I)))\n            )\n        )\n\n        is_standalone_trade_tuple = bool(\n            not state.get('bond_anchors')\n\
           \            and not state.get('inquiries')\n            and '继续' not in ln\n            and (yield_pct is not None\
           \ or net_price is not None or full_price is not None)\n            and (volume_wan is not None or settlement_raw\

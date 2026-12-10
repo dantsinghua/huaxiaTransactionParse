@@ -18,11 +18,22 @@ import urllib.request
 from huaxia.entity_resolution import normalize_entity_code, normalize_entity_name, _critical_tokens
 from huaxia.es_sync_fuzzy import (
     ATTACHED_SERIAL_IN_TEXT_RE,
+    CONNECTOR_SPLIT_RE,
+    DASH_CONNECTOR_RE,
+    DECORATIVE_SYMBOL_RE,
+    FOLLOWING_PRODUCT_MODIFIER_RE,
     HARD_PUNCT_BOUNDARY_RE,
     HORIZONTAL_SPACE_RE,
+    INSTITUTION_GENEALOGY_ALIASES,
+    LEADING_CLAUSE_ADVERB_RE,
+    PURE_CONNECTOR_TOKEN_RE,
     PURE_TENOR_TOKEN_RE,
+    ZERO_WIDTH_RE,
     _compatible_entity_tokens,
+    _extract_non_unit_brand_cjk,
     align_span_to_field,
+    apply_contextual_nlp_disambiguation,
+    decompose_institution_name,
     extract_financial_features,
     is_generic_boilerplate_span,
 )
@@ -70,12 +81,11 @@ SOURCE_FIELDS = (
     'metadata', 'status', 'active',
 )
 INACTIVE = {'inactive', 'deleted', 'disabled', 'retired'}
-BOUNDARY = re.compile(r'[\s,，。！？、；：;:!?\n\r\t（）()【】\[\]《》<>“”"\'‘’/\\|]+')
-PAREN_SPAN_RE = re.compile(r'[A-Za-z0-9\u4e00-\u9fff_-]+(?:[（(][A-Za-z0-9\u4e00-\u9fff_-]{1,20}[)）][A-Za-z0-9\u4e00-\u9fff_-]*)+')
-CONNECTOR_RE = re.compile(
-    r'(?:请问一下|帮我看下|帮我查下|查一下|看一下|询一下|请问|以及|或者|能不能|可以买|可以做|'
-    r'买入|卖出|融出|融入|出给|借入|的|和|与|及|或|用|买|卖|吗|呢|吧)+'
+BOUNDARY = re.compile(r'[\s,，。！？、；：;:!?\n\r\t（）()【】\[\]〔〕〖〗「」『』《》<>“”"\'‘’/\\|★☆※◆●▲▪▫]+')
+PAREN_SPAN_RE = re.compile(
+    r'[A-Za-z0-9\u4e00-\u9fff_\-—–―−~～·•・]+(?:[（(【\[][A-Za-z0-9\u4e00-\u9fff_\-—–―~～·•・]{1,24}[)）】\]][A-Za-z0-9\u4e00-\u9fff_\-—–―−~～·•・]*)+'
 )
+CONNECTOR_RE = CONNECTOR_SPLIT_RE
 COMPOSITE_CODE_TOKEN = re.compile(r'(?<![A-Za-z0-9._-])[A-Za-z0-9]{2,24}\.[A-Za-z]{2,6}(?![A-Za-z0-9])')
 CODE_TOKEN = re.compile(r'(?<![A-Za-z0-9.])[A-Za-z0-9_-]{4,32}(?![A-Za-z0-9.])')
 QUANTITY_UNIT_RE = re.compile(r'^\s*(?:(?:bp|BP|[kKwWeE])(?![A-Za-z0-9])|万|亿|元|块|%|天|日|个月|月|年|点|折|手|张)')
@@ -180,7 +190,8 @@ class EsCatalog:
         spans, truncated = candidate_spans(text)
         queries = [(span, entity_type) for span in spans for entity_type in requested]
         found = self._search(queries) if queries else []
-        collapsed = _collapse(found, requested)
+        disambiguated = apply_contextual_nlp_disambiguation(text, found, requested)
+        collapsed = _collapse(disambiguated, requested)
         response = {
             'protocol': 'huaxia.entity-fuzzy.v1',
             'enabled_types': list(self.types.keys()),
@@ -242,6 +253,10 @@ class EsCatalog:
                     contains_bodies.append(body)
             if hits or span.get('code_token'):
                 continue
+            if entity_type in ('plan', 'product') and span.get('trailing_prod_mod'):
+                qf_sp = extract_financial_features(span['text'], entity_type)
+                if not qf_sp['serials'] and not qf_sp['tenors']:
+                    continue
             fuzzy = _fuzzy_query(span['text'], entity_type, kinds, self.size)
             if fuzzy is not None:
                 fuzzy_keys.append(key)
@@ -334,6 +349,8 @@ def candidate_spans(text):
                 return True
             if any(start < ser_s and max(start + 2, ser_s - 3) <= end < ser_e for ser_s, ser_e in attached_serial_ranges):
                 return True
+            if any(ser_s < start < ser_e for ser_s, ser_e in attached_serial_ranges):
+                return True
         key = (start, end)
         if key in located:
             if code_tok:
@@ -342,12 +359,27 @@ def candidate_spans(text):
         if len(spans) >= MAX_SPANS:
             truncated = True
             return False
-        item = {'start': start, 'end': end, 'text': text[start:end]}
+        item = {
+            'start': start,
+            'end': end,
+            'text': text[start:end],
+            'trailing_prod_mod': bool(FOLLOWING_PRODUCT_MODIFIER_RE.match(text[end:end + 16])),
+        }
         if code_tok:
             item['code_token'] = True
         spans.append(item)
         located[key] = item
         return True
+
+    if len(text.strip()) <= 40 and DECORATIVE_SYMBOL_RE.search(text):
+        s0, e0 = 0, len(text)
+        while s0 < e0 and text[s0].isspace():
+            s0 += 1
+        while e0 > s0 and text[e0 - 1].isspace():
+            e0 -= 1
+        if 2 <= e0 - s0 <= 40:
+            if not push(s0, e0):
+                return spans, True
 
     # Priority 1: extract all COMPOSITE_CODE_TOKEN and CODE_TOKEN across the entire text first
     comp_ranges = []
@@ -396,6 +428,7 @@ def candidate_spans(text):
             bool(text[ts:te].strip())
             and (te - ts) <= 20
             and text[ts:te].strip() not in space_verb_stop
+            and not PURE_CONNECTOR_TOKEN_RE.match(text[ts:te].strip())
             and not re.match(r'^(?:借|出|押|收)\d', text[ts:te].strip())
             and not any(cs <= ts and te <= ce for cs, ce in comp_ranges)
             and not any(ms < te and ts < me for ms, me in monetary_ranges)
@@ -403,11 +436,17 @@ def candidate_spans(text):
             and not CONNECTOR_RE.search(text[ts:te])
             for ts, te in space_toks
         ]
+        bridge_flags = [
+            bool(PURE_CONNECTOR_TOKEN_RE.match(text[ts:te].strip()))
+            for ts, te in space_toks
+        ]
         n_toks = len(space_toks)
-        for cnt in range(min(6, n_toks), 1, -1):
+        for cnt in range(min(8, n_toks), 1, -1):
             for i_s in range(0, n_toks - cnt + 1):
                 i_e = i_s + cnt
-                if all(valid_flags[i_s:i_e]):
+                if not (valid_flags[i_s] and valid_flags[i_e - 1]):
+                    continue
+                if all(valid_flags[k] or bridge_flags[k] for k in range(i_s, i_e)):
                     cs_p, ce_p = space_toks[i_s][0], space_toks[i_e - 1][1]
                     if ce_p - cs_p <= 40 and re.search(r'[\u4e00-\u9fff]', text[cs_p:ce_p]):
                         if not push(cs_p, ce_p):
@@ -420,7 +459,7 @@ def candidate_spans(text):
         if not push(seg_s, min(seg_e, seg_s + 40)):
             return False
         sub = text[seg_s:seg_e]
-        first_open = next((idx for idx, ch in enumerate(sub) if ch in '(（'), -1)
+        first_open = next((idx for idx, ch in enumerate(sub) if ch in '(（【['), -1)
         ascii_lead = -1
         if first_open > 0 and not sub[0].isascii():
             for idx in range(1, first_open):
@@ -431,7 +470,7 @@ def candidate_spans(text):
             if not push(ascii_lead, min(seg_e, ascii_lead + 40)):
                 return False
         for idx, ch in enumerate(sub):
-            if ch in ')）':
+            if ch in ')）】]':
                 rp = seg_s + idx + 1
                 if rp < seg_e:
                     if not push(seg_s, rp):
@@ -467,6 +506,17 @@ def candidate_spans(text):
     if last < len(text):
         pieces.append((last, len(text)))
 
+    def _push_with_trimmed_adverb(seg_s, seg_e):
+        if not push(seg_s, min(seg_e, seg_s + 40)):
+            return False
+        m_adv = LEADING_CLAUSE_ADVERB_RE.match(text[seg_s:seg_e])
+        if m_adv and seg_e - (seg_s + m_adv.end()) >= 2:
+            adv_s = seg_s + m_adv.end()
+            sub_segments.append((adv_s, seg_e))
+            if not push(adv_s, min(seg_e, adv_s + 40)):
+                return False
+        return True
+
     sub_segments = []
     for start, end in pieces:
         if not push(start, min(end, start + 40)):
@@ -479,16 +529,22 @@ def candidate_spans(text):
             if conn.start() > c_last:
                 seg_s, seg_e = start + c_last, start + conn.start()
                 sub_segments.append((seg_s, seg_e))
-                if not push(seg_s, min(seg_e, seg_s + 40)):
+                if not _push_with_trimmed_adverb(seg_s, seg_e):
                     return spans, True
             c_last = conn.end()
         if has_conn and c_last < len(clause):
             seg_s, seg_e = start + c_last, end
             sub_segments.append((seg_s, seg_e))
-            if not push(seg_s, min(seg_e, seg_s + 40)):
+            if not _push_with_trimmed_adverb(seg_s, seg_e):
                 return spans, True
         elif not has_conn:
             sub_segments.append((start, end))
+            m_adv0 = LEADING_CLAUSE_ADVERB_RE.match(clause)
+            if m_adv0 and end - (start + m_adv0.end()) >= 2:
+                adv_s0 = start + m_adv0.end()
+                sub_segments.append((adv_s0, end))
+                if not push(adv_s0, min(end, adv_s0 + 40)):
+                    return spans, True
 
     # Priority 3: supplement n-gram sliding windows across sub-segments (longest windows first across clauses)
     for seg_s, seg_e in sub_segments:
@@ -630,9 +686,11 @@ def _fuzzy_query(text, entity_type, kinds, size):
     fields = []
     should = []
     patterns = []
-    nfkc = unicodedata.normalize('NFKC', text)
-    comp = re.sub(r'\s+', '', nfkc)
-    for cand in dict.fromkeys([text, nfkc, comp]):
+    nfkc = ZERO_WIDTH_RE.sub('', unicodedata.normalize('NFKC', text))
+    clean_nfkc = DECORATIVE_SYMBOL_RE.sub('', nfkc).strip()
+    comp = re.sub(r'\s+', '', clean_nfkc or nfkc)
+    no_dash = DASH_CONNECTOR_RE.sub('', comp)
+    for cand in dict.fromkeys([text, nfkc, comp, no_dash]):
         if 2 <= len(cand) <= 32:
             sub_pat = '*' + _wildcard_literal(cand) + '*'
             if sub_pat not in patterns:
@@ -640,14 +698,94 @@ def _fuzzy_query(text, entity_type, kinds, size):
         for ocr_pat in _ocr_wildcards(cand):
             if ocr_pat not in patterns:
                 patterns.append(ocr_pat)
+
+    def _add_pat(p):
+        if p and p not in patterns:
+            patterns.append(p)
+
+    if entity_type == 'institution':
+        g_key = no_dash.casefold()
+        if g_key in INSTITUTION_GENEALOGY_ALIASES:
+            _, _, es_prefs = INSTITUTION_GENEALOGY_ALIASES[g_key]
+            for ep in es_prefs:
+                _add_pat(_wildcard_literal(ep) + '*')
+                _add_pat('*' + _wildcard_literal(ep) + '*')
+        else:
+            qi = decompose_institution_name(text)
+            if qi['stem'] and len(qi['stem']) >= 2:
+                st_lit = _wildcard_literal(qi['stem'])
+                if qi['license'] == '资管':
+                    _add_pat(f'*{st_lit}*资管*')
+                    _add_pat(f'*{st_lit}*资产管理*')
+                elif qi['license']:
+                    _add_pat(f'*{st_lit}*{_wildcard_literal(qi["license"])}*')
+
+    cn_small = {
+        1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '七', 8: '八', 9: '九', 10: '十',
+        11: '十一', 12: '十二', 13: '十三', 14: '十四', 15: '十五', 16: '十六', 17: '十七', 18: '十八', 19: '十九', 20: '二十',
+    }
     qf = extract_financial_features(text, entity_type)
-    cjk = [ch for ch in re.findall(r'[\u4e00-\u9fff]', qf['cleaned']) if ch not in {'号', '期', '款', '类', '天', '年', '月'}]
-    if len(cjk) >= 2 and qf['serials']:
-        ser = qf['serials'][0]
+    cjk = _extract_non_unit_brand_cjk(text, qf)
+    if len(cjk) >= 2:
         head2 = _wildcard_literal(''.join(cjk[:2]))
-        for sk_pat in (f'{head2}*{_wildcard_literal(ser)}*', f'*{head2}*{_wildcard_literal(ser)}*'):
-            if sk_pat not in patterns:
-                patterns.append(sk_pat)
+        head_full = _wildcard_literal(''.join(cjk[:4]))
+        b_heads = list(dict.fromkeys([head2, head_full]))
+        if qf['serials']:
+            ser = qf['serials'][0]
+            ser_toks = [ser]
+            if ser.isdigit():
+                iv = int(ser)
+                if 1 <= iv <= 9:
+                    ser_toks.append(f'{iv:02d}')
+                if iv in cn_small:
+                    ser_toks.append(cn_small[iv])
+            for bh in b_heads:
+                for st in dict.fromkeys(ser_toks):
+                    st_lit = _wildcard_literal(st)
+                    _add_pat(f'{bh}*{st_lit}*')
+                    _add_pat(f'*{bh}*{st_lit}*')
+            inst_filler = {'信', '托', '理', '财', '资', '管', '证', '券', '基', '金', '银', '行', '公', '司', '有', '限'}
+            brand_tail = [ch for ch in cjk[2:] if ch not in inst_filler]
+            for bch in brand_tail[:2]:
+                for st in dict.fromkeys(ser_toks):
+                    _add_pat(f'{head2}*{_wildcard_literal(bch)}*{_wildcard_literal(st)}*')
+        if qf['tenors']:
+            t_code = qf['tenors'][0]
+            t_toks = []
+            if '-' in t_code:
+                m_rg = re.match(r'^(\d+-\d+)', t_code)
+                if m_rg:
+                    t_toks.append(m_rg.group(1))
+            else:
+                m_tn = re.match(r'^(\d+)([DMY])$', t_code)
+                if m_tn:
+                    iv = int(m_tn.group(1))
+                    t_toks.append(str(iv))
+                    if iv in cn_small:
+                        t_toks.append(cn_small[iv])
+                        if iv == 2:
+                            t_toks.append('两')
+                    if t_code == '6M':
+                        t_toks.extend(['半年', '六个月'])
+                    elif t_code == '2M':
+                        t_toks.extend(['双月', '两个月'])
+                    elif t_code == '1Y':
+                        t_toks.extend(['一年', '12个月'])
+                    elif t_code == '2Y':
+                        t_toks.extend(['两年', '24个月'])
+                    elif t_code == '14D':
+                        t_toks.extend(['十四', '双周'])
+                    elif t_code == '18M':
+                        t_toks.append('十八')
+                    elif t_code == '30D':
+                        t_toks.append('三十')
+            for bh in b_heads:
+                for tn in list(dict.fromkeys(t_toks))[:4]:
+                    _add_pat(f'*{bh}*{_wildcard_literal(tn)}*')
+        if 3 <= len(cjk) <= 6:
+            c_lits = [_wildcard_literal(ch) for ch in cjk]
+            for idx_c in range(len(c_lits)):
+                _add_pat('*' + ''.join(c_lits[:idx_c]) + '?' + ''.join(c_lits[idx_c + 1:]) + '*')
     if 'name' in kinds:
         fields.append('name^3')
         should.extend({'wildcard': {'name.keyword': {'value': pattern, 'case_insensitive': True}}} for pattern in patterns)
@@ -670,7 +808,7 @@ def _fuzzy_query(text, entity_type, kinds, size):
             'fuzzy_transpositions': True,
         }
     })
-    return _search_body(size, {
+    return _search_body(max(size, 20), {
         'filter': [_type_filter(entity_type)],
         'should': should,
         'minimum_should_match': 1,
@@ -897,27 +1035,61 @@ def _collapse(found, requested):
             for idx in reversed(overlapping_idxs[1:]):
                 del kept[idx]
     strong_covers = [item for item in kept if item['score'] >= 0.80]
+    best_by_span_and_type = {}
+    best_prod_plan_by_span = {}
+    for item in kept:
+        if item.get('matched_on') == 'code':
+            continue
+        k_st = (item['start'], item['end'], item['entity_type'])
+        if item['score'] > best_by_span_and_type.get(k_st, 0.0):
+            best_by_span_and_type[k_st] = item['score']
+        if item['entity_type'] in ('plan', 'product'):
+            k_sp = (item['start'], item['end'])
+            if item['score'] > best_prod_plan_by_span.get(k_sp, 0.0):
+                best_prod_plan_by_span[k_sp] = item['score']
+
     cleaned = []
     for item in kept:
         item_len = item['end'] - item['start']
         is_code_hit = item.get('matched_on') == 'code'
         suppressed = False
         if not is_code_hit:
-            for cov in strong_covers:
-                if cov is item:
-                    continue
-                cov_len = cov['end'] - cov['start']
-                if cov['start'] <= item['start'] and item['end'] <= cov['end'] and cov_len > item_len:
-                    if item['score'] < 1.0:
-                        suppressed = True
-                        break
-                    if cov['score'] >= 0.93 or (
-                        cov['entity_type'] in ('plan', 'product', 'bond')
-                        and item['entity_type'] == 'institution'
-                        and cov['score'] >= 0.80
-                    ):
-                        suppressed = True
-                        break
+            top_same = best_by_span_and_type.get((item['start'], item['end'], item['entity_type']), 0.0)
+            if top_same >= 0.93 and item['score'] <= top_same - 0.035:
+                suppressed = True
+            elif top_same >= 0.84 and item['score'] <= 0.83 and item['score'] <= top_same - 0.02:
+                suppressed = True
+            elif top_same >= 0.86 and item['score'] <= top_same - 0.05:
+                suppressed = True
+
+            if not suppressed and item['entity_type'] in ('plan', 'product'):
+                top_pp = best_prod_plan_by_span.get((item['start'], item['end']), 0.0)
+                if top_pp >= 0.93 and item['score'] <= top_pp - 0.045:
+                    suppressed = True
+                elif top_pp >= 0.86 and item['score'] <= 0.83:
+                    suppressed = True
+                elif (
+                    item['score'] <= 0.75
+                    and best_by_span_and_type.get((item['start'], item['end'], 'institution'), 0.0) >= 0.90
+                ):
+                    suppressed = True
+
+            if not suppressed:
+                for cov in strong_covers:
+                    if cov is item:
+                        continue
+                    cov_len = cov['end'] - cov['start']
+                    if cov['start'] <= item['start'] and item['end'] <= cov['end'] and cov_len > item_len:
+                        if item['score'] < 1.0:
+                            suppressed = True
+                            break
+                        if cov['score'] >= 0.92 or (
+                            cov['entity_type'] in ('plan', 'product', 'bond')
+                            and item['entity_type'] == 'institution'
+                            and cov['score'] >= 0.80
+                        ):
+                            suppressed = True
+                            break
         if not suppressed:
             cleaned.append(item)
     cleaned.sort(key=lambda row: (row['start'], order[row['entity_type']], row['entity_id']))

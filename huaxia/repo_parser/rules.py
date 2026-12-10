@@ -1,12 +1,12 @@
-"""确定性资金（回购）规则引擎与独立成交状态机（签发独立成交 ID `rd-...` != `i-...`）。"""
+"""确定性资金（回购）规则引擎与独立成交状态机（签发独立成交 ID `rd-...` != `i-...`，零修改冻结内核）。"""
 from __future__ import annotations
 
 import copy
 import dataclasses
 import hashlib
 import json
-import re
 from pathlib import Path
+import re
 from typing import Any
 
 from huaxia.context_workflow import prepare_context
@@ -175,18 +175,17 @@ def sync_repo_deals(
             else:
                 old_f = existing_deal.get('fields') or {}
                 changed = any(not _num_same(old_f.get(k), new_fields.get(k)) for k in _DEAL_COMPARE_KEYS)
-                if changed:
-                    existing_deal['fields'] = new_fields
-                    existing_deal['version'] = int(existing_deal.get('version') or 1) + 1
-                    existing_deal['is_modified'] = True
-                    existing_deal['updated_message_id'] = mid
-                    deal_results.append(copy.deepcopy(existing_deal))
-                elif is_oral_deal and existing_deal.get('confirmation_stage') != 'oral_done':
-                    existing_deal['confirmation_stage'] = 'oral_done'
+                promoted_oral = bool(is_oral_deal and existing_deal.get('confirmation_stage') != 'oral_done')
+                if changed or promoted_oral:
+                    if changed:
+                        existing_deal['fields'] = new_fields
+                        existing_deal['version'] = int(existing_deal.get('version') or 1) + 1
+                        existing_deal['is_modified'] = True
+                    if promoted_oral:
+                        existing_deal['confirmation_stage'] = 'oral_done'
                     existing_deal['updated_message_id'] = mid
                     deal_results.append(copy.deepcopy(existing_deal))
         elif is_oral_deal and existing_deal is None:
-            # 口头拍板：四项核心交易条件（方向、期限、金额、利率）均已具备且无活跃成交单
             if all(inf.get(k) is not None for k in ('funding_direction', 'tenor', 'amount_wan', 'rate_pct')):
                 live_oral_candidates.append(inq)
 
@@ -233,7 +232,7 @@ def sync_repo_deals(
         if any(d.get('status') == 'withdrawn' for d in deal_results):
             if 'CANCEL_DEAL' not in intents and 'CANCEL' not in intents:
                 intents.append('CANCEL')
-        elif 'DEAL_CONFIRMED' not in intents:
+        elif 'MODIFY' not in intents and 'DEAL_CONFIRMED' not in intents:
             intents.append('DEAL_CONFIRMED')
         result['message_intents'] = intents
     return deal_results
@@ -250,11 +249,11 @@ class RepoRuleOutcome:
 
 
 class RepoRuleEngine:
-    """确定性资金规则引擎：支持纯规则快路径判定（fast_path）与独立成交单生成。"""
+    """确定性资金规则引擎：保持冻结 Dify 内核零篡改，在外部编排层执行快路径与独立成交单生成。"""
 
-    def __init__(self, dsl_path: Path | str | None = None) -> None:
+    def __init__(self, dsl_path: Path | str | None = None, *, dsl_executor: Any | None = None) -> None:
         self._dsl_path = Path(dsl_path) if dsl_path else (ROOT / 'dify' / 'huaxia-context.yml')
-        self._dsl_executor = None
+        self._dsl_executor = dsl_executor
 
     def _executor(self):
         if self._dsl_executor is None:
@@ -316,9 +315,7 @@ class RepoRuleEngine:
         )
         res['state'] = st_after
 
-        # 4. 判定是否真正需要大模型介入：
-        #    - pre 节点已标记 fast=='yes'（安全拦截、撤回、对券清单、明确报价/改价/确认/日常寒暄） -> fast_path=True
-        #    - 虽未走 pre 极速分支，但 grounded 本地规则已确定性产出 quote/inquiry/collateral 变更且无待澄清异常、非无文本图片 -> fast_path=True
+        # 4. 判定是否真正需要大模型介入
         has_untranscribed_image = bool(raw_img and not eff_ocr)
         grounded_resolved = bool(
             res.get('processing_status') == 'ok'

@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import threading
-from pathlib import Path
 from typing import Any
 
 from huaxia.spot_bond_parser import (
@@ -26,21 +26,21 @@ from huaxia.spot_bond_parser import (
 ROOT = Path(__file__).resolve().parents[2]
 
 BOND_BUSINESS_COLUMNS: tuple[tuple[str, str], ...] = (
-    ('intent_category', '意图分类'),
+    ('intent_category', '意图大类'),
     ('sub_intent', '子意图'),
-    ('bond_name', '涉及债券简称'),
-    ('bond_code', '涉及债券代码'),
-    ('our_direction', '我方交易方向'),
+    ('bond_name', '债券简称'),
+    ('bond_code', '债券代码'),
+    ('our_direction', '我方方向'),
     ('our_price', '我方报价'),
     ('our_price_form', '我方报价形式'),
     ('our_volume_wan', '我方报量(万)'),
     ('counter_price', '对手方报价'),
     ('counter_price_form', '对手方报价形式'),
     ('counter_volume_wan', '对手方报量(万)'),
-    ('deal_id', '成交ID'),
-    ('inquiry_id', '询价ID'),
+    ('deal_id', '独立成交编号'),
+    ('inquiry_id', '关联询价编号'),
     ('deal_volume_wan', '成交量(万)'),
-    ('deal_price_display', '成交价(含形式)'),
+    ('deal_price_display', '成交价'),
     ('counterparty_name', '对手方'),
     ('exercise_type', '行权/非行权'),
     ('settlement_date', '清算日'),
@@ -59,6 +59,19 @@ def format_business_price(val: float | int | None, *, price_notation: str | None
     if price_notation == 'VALUATION_BP':
         return round_half_up_2(val)
     return format_yield_tick(val)
+
+
+def classify_settlement_form(settlement_raw: str | None) -> str:
+    s = re.sub(r'\s+', '', str(settlement_raw or '')).upper()
+    if not s:
+        return ''
+    if '交易所' in s:
+        return '交易所竞价/固收平台'
+    if s in ('+0', 'T+0', '今天+0') or s.endswith('+0'):
+        return 'T+0'
+    if s in ('+1', 'T+1', '今天+1', '明天+0') or s.endswith('+1'):
+        return 'T+1'
+    return s
 
 
 def _current_text_exercise_flag(raw_text: str | None) -> str:
@@ -127,9 +140,9 @@ def _is_safe_fuzzy_bond_match(query_name: str | None, hit_name: str | None, scor
 
 
 class BondIdentityResolver:
-    """支持只给代码补简称、只给简称补代码的双向债券主数据与 ES 模糊匹配补全器。"""
+    """基于会话上下文、离线主数据快照及可选 ES 模糊匹配服务（EsFuzzyService）双向补全债券代码与简称。"""
 
-    def __init__(self, *, fuzzy_service: Any | None = None, entity_index_path: Path | str | None = None) -> None:
+    def __init__(self, *, fuzzy_service: Any | None = None, entity_index_path: Path | None = None) -> None:
         self.fuzzy_service = fuzzy_service
         self._code_to_name: dict[str, tuple[str, str]] = {}
         self._name_to_code: dict[str, str] = {}
@@ -144,29 +157,31 @@ class BondIdentityResolver:
             if self._loaded:
                 return
             self._loaded = True
-            candidates = [
-                self._index_path,
-                ROOT / 'datasets' / 'spot_bond' / 'badcase_benchmark_v2.json',
-            ]
-            if candidates[0].is_file():
+            if self._index_path.is_file():
                 try:
-                    raw = json.loads(candidates[0].read_text(encoding='utf-8'))
+                    raw = json.loads(self._index_path.read_text(encoding='utf-8'))
                     items = raw if isinstance(raw, list) else (raw.get('entities') or raw.get('items') or [])
                     for it in items:
                         if not isinstance(it, dict):
+                            continue
+                        if str(it.get('entity_type') or 'bond') not in ('bond', ''):
                             continue
                         code_raw = str(it.get('code') or it.get('bond_code') or it.get('entity_code') or '').strip()
                         name_raw = str(it.get('short_name') or it.get('name') or it.get('bond_name') or it.get('entity_name') or '').strip()
                         if not code_raw or not name_raw:
                             continue
                         c_clean, mkt = split_code_market(code_raw)
-                        if not re.fullmatch(r'\d{5,9}', c_clean):
+                        if not re.fullmatch(r'\d{4,9}', c_clean):
                             continue
-                        full_c = f'{c_clean}.{mkt}' if mkt else (f'{c_clean}.{infer_market(c_clean)}' if infer_market(c_clean) else c_clean)
+                        eff_m = mkt or infer_market(c_clean)
+                        full_c = f'{c_clean}.{eff_m}' if eff_m else c_clean
                         self._code_to_name.setdefault(c_clean, (name_raw, full_c))
-                        nk = _norm_short_name_strict(name_raw)
-                        if nk:
-                            self._name_to_code.setdefault(nk, full_c)
+                        nk_strict = _norm_short_name_strict(name_raw)
+                        if nk_strict:
+                            self._name_to_code.setdefault(nk_strict, full_c)
+                        nk_loose = _norm_short_name(name_raw)
+                        if nk_loose:
+                            self._name_to_code.setdefault(nk_loose, full_c)
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -184,26 +199,41 @@ class BondIdentityResolver:
         name_str = str(bond_name or '').strip() or None
         clean_code, code_mkt = split_code_market(code_str) if code_str else ('', None)
         eff_mkt = code_mkt or (str(market).strip().upper() if market else None) or (infer_market(clean_code) if clean_code else None)
-        full_code = (f'{clean_code}.{eff_mkt}' if (clean_code and eff_mkt) else (clean_code or None))
+        full_code = f'{clean_code}.{eff_mkt}' if (clean_code and eff_mkt) else (clean_code or None)
 
-        # 1. 会话内 bond_anchors 双向记忆优先
-        if isinstance(state, dict):
-            for anc in (state.get('bond_anchors') or {}).values():
-                if not isinstance(anc, dict):
-                    continue
-                ac, am = split_code_market(str(anc.get('bond_code') or ''))
-                an = str(anc.get('bond_name') or '').strip()
-                if clean_code and ac == clean_code and not name_str and an:
-                    name_str = an
-                    if not eff_mkt and (am or anc.get('market')):
-                        eff_mkt = am or anc.get('market')
-                        full_code = f'{clean_code}.{eff_mkt}'
+        # 1. 从会话状态缓存（market_quotes / inquiries）优先精确继承
+        if state and (not full_code or not name_str):
+            pool: list[dict[str, Any]] = []
+            for q in state.get('market_quotes') or []:
+                if isinstance(q, dict):
+                    pool.append(q.get('fields') or q)
+            for inq in state.get('inquiries') or []:
+                if isinstance(inq, dict):
+                    pool.append(inq.get('fields') or inq)
+            for pf in reversed(pool):
+                pc, pm = split_code_market(str(pf.get('bond_code') or ''))
+                pn = str(pf.get('bond_name') or '').strip()
+                pm_eff = pm or str(pf.get('market') or '').strip().upper() or infer_market(pc)
+                if clean_code and pc == clean_code and pn and not name_str:
+                    name_str = pn
+                    if not eff_mkt and pm_eff:
+                        full_code = f'{clean_code}.{pm_eff}'
                     break
-                if name_str and not clean_code and an and _norm_short_name(an) == _norm_short_name(name_str) and ac:
-                    clean_code = ac
-                    eff_mkt = am or anc.get('market') or infer_market(ac)
-                    full_code = f'{ac}.{eff_mkt}' if eff_mkt else ac
+                if name_str and pn and _norm_short_name(pn) == _norm_short_name(name_str) and pc and not clean_code:
+                    clean_code = pc
+                    eff_mkt = pm_eff
+                    full_code = f'{clean_code}.{eff_mkt}' if eff_mkt else clean_code
                     break
+            st_aliases = state.get('bond_aliases') or {}
+            if name_str and not clean_code and isinstance(st_aliases, dict):
+                nkey = _norm_short_name(name_str)
+                for ak, av in st_aliases.items():
+                    if _norm_short_name(ak) == nkey and av:
+                        ac, am = split_code_market(str(av))
+                        clean_code = ac
+                        eff_mkt = am or infer_market(ac)
+                        full_code = f'{ac}.{eff_mkt}' if eff_mkt else ac
+                        break
 
         # 2. 本地离线实体索引双向精确/规范化补全
         if clean_code and not name_str and clean_code in self._code_to_name:
@@ -215,8 +245,8 @@ class BondIdentityResolver:
             if nk in self._name_to_code:
                 full_code = self._name_to_code[nk]
 
-        # 3. ES 模糊匹配服务补全（若已挂载 EsFuzzyService）
-        if self.fuzzy_service is not None and (not full_code or not name_str):
+        # 3. ES 模糊匹配服务补全（若已挂载 EsFuzzyService，含裸代码补齐 .MARKET 后缀）
+        if self.fuzzy_service is not None and (not full_code or not name_str or (full_code and '.' not in full_code)):
             query = full_code or clean_code or name_str
             if query:
                 try:
@@ -225,6 +255,9 @@ class BondIdentityResolver:
                         if best_hit is None and clean_code and query != clean_code:
                             best_hit = self.fuzzy_service.lookup_best_entity(clean_code, ('bond',))
                         hits = [best_hit] if isinstance(best_hit, dict) else []
+                    elif hasattr(self.fuzzy_service, 'fuzzy_match'):
+                        fm = self.fuzzy_service.fuzzy_match({'text': query, 'entity_types': ['bond'], 'size': 3})
+                        hits = (fm.get('matches') or []) if isinstance(fm, dict) else []
                     elif hasattr(self.fuzzy_service, 'search_entities'):
                         hits = self.fuzzy_service.search_entities(query, entity_types=['bond'], top_k=1)
                     elif hasattr(self.fuzzy_service, 'search'):
@@ -238,10 +271,12 @@ class BondIdentityResolver:
                         if score >= 0.72:
                             hc = str(top.get('code') or top.get('bond_code') or top.get('entity_code') or '').strip()
                             hn = str(top.get('short_name') or top.get('name') or top.get('bond_name') or top.get('full_name') or top.get('entity_name') or '').strip()
-                            if hc and not full_code:
-                                if not name_str or _is_safe_fuzzy_bond_match(name_str, hn, score):
-                                    cc, cm = split_code_market(hc)
-                                    em = cm or infer_market(cc)
+                            if hc and (not full_code or '.' not in full_code):
+                                cc, cm = split_code_market(hc)
+                                code_ok = (not clean_code) or (cc == clean_code)
+                                name_ok = (not name_str) or _is_safe_fuzzy_bond_match(name_str, hn, score)
+                                if code_ok and name_ok:
+                                    em = cm or eff_mkt or infer_market(cc)
                                     full_code = f'{cc}.{em}' if (cc and em) else (cc or hc)
                             if hn and not name_str:
                                 if not clean_code or (hc and split_code_market(hc)[0] == clean_code):
@@ -330,12 +365,16 @@ def build_bond_business_rows(
 
     all_flags = list(review_flags or []) + list(trace.get('risk_flags') or [])
     seen_fcodes: list[str] = []
-    for fl in all_flags:
-        if isinstance(fl, dict) and fl.get('code'):
-            c_str = str(fl['code'])
-            if fl.get('field'):
-                c_str = f"{c_str}({fl['field']})"
-            if c_str not in seen_fcodes:
+    for f in all_flags:
+        if isinstance(f, dict):
+            code = str(f.get('code') or f.get('flag') or '').strip()
+            fld = str(f.get('field') or '').strip()
+            lbl = f'{code}({fld})' if (code and fld) else code
+            if lbl and lbl not in seen_fcodes:
+                seen_fcodes.append(lbl)
+        elif f:
+            c_str = str(f).strip()
+            if c_str and c_str not in seen_fcodes:
                 seen_fcodes.append(c_str)
     risk_text = '; '.join(seen_fcodes)
 
@@ -354,14 +393,6 @@ def build_bond_business_rows(
         if not isinstance(d, dict):
             continue
         df = d.get('fields') or {}
-        d_status = str(d.get('status') or 'confirmed')
-        if d_status in ('withdrawn', 'cancelled'):
-            sub = '撤销成交'
-        elif int(d.get('version') or 1) > 1 or d.get('is_modified'):
-            sub = '修改成交'
-        else:
-            sub = '新增成交'
-
         bcode, bname = complete_bond_identity(
             df.get('bond_code'),
             df.get('bond_name'),
@@ -369,6 +400,15 @@ def build_bond_business_rows(
             state=state,
             fuzzy_service=fuzzy_service,
         )
+        d_status = str(d.get('status') or 'confirmed')
+        d_ver = int(d.get('version') or 1)
+        if d_status == 'cancelled':
+            sub = '撤销成交'
+        elif d_ver > 1:
+            sub = '修改成交'
+        else:
+            sub = '新增成交'
+
         p_form, p_val, p_disp = format_deal_price_display(
             df.get('yield_pct'),
             net_price=df.get('net_price'),
@@ -577,7 +617,6 @@ def build_bond_business_rows(
         has_trailing_phrase = (not is_sent and bool(qf.get('has_trailing_phrase')))
 
         if is_side_supplement:
-            # 对手方前轮发无方向多券/单券报价后紧跟 "ofr"/"bid" 补充方向：整体升级为询价（对方新增询价）并逐笔填对手方报价/报量
             intent_cls = '询价'
             sub = '对方新增询价'
             our_p, our_v = None, None
@@ -590,7 +629,6 @@ def build_bond_business_rows(
                 cnt_v = qf.get('ofr_volume_wan') if qf.get('ofr_volume_wan') is not None else qf.get('volume_wan')
                 our_dir_q = 'bid' if q_side == 'ofr' else ''
         elif has_trailing_phrase:
-            # 对手方一条消息内「结构化行情报价 + 非标准参考短语（如 2.01成交价出2k / 市场成交2.30）」：按短语保留方向与对手方报价/报量
             intent_cls = '行情'
             sub = '撤销行情' if q_status == 'cancelled' else '对方发布行情'
             our_p, our_v = None, None
@@ -598,7 +636,6 @@ def build_bond_business_rows(
             cnt_v = qf.get('ofr_volume_wan') if qf.get('ofr_volume_wan') is not None else (qf.get('bid_volume_wan') or qf.get('volume_wan'))
             our_dir_q = 'bid' if q_side == 'ofr' else ('ofr' if q_side == 'bid' else '')
         else:
-            # 纯行情（开启上下文或切换新券，我方尚未就该券发起带方向询价）：交由行情解析负责，询价方向与双方量价均留空
             intent_cls = '行情'
             sub = '撤销行情' if q_status == 'cancelled' else ('我方发布行情' if is_sent else '对方发布行情')
             our_p, our_v = None, None

@@ -4068,6 +4068,14 @@ def _process_utterance_text(
             not line_had_conditional_stripped
             and (
                 (is_sent and bool(re.search(r'给我[吧了呀ba~～]*|给偶[吧了呀~～]*|要了|收了|给你[吧了呀~～]*|(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])', ln, re.I)))
+                or (
+                    is_sent
+                    and yield_pct is None
+                    and not decimal_yields
+                    and not digit_tokens
+                    and not CONFIRM_NEGATION_GUARD_RE.search(ln)
+                    and bool(re.search(r'(?<![0-9.])(?:点吧|点了吧|点一下|那我点)', ln))
+                )
                 or (not is_sent and bool(re.search(r'(?<![A-Za-z])(?:tkn|taken|gvn|given)(?![A-Za-z])', ln, re.I)))
             )
         )
